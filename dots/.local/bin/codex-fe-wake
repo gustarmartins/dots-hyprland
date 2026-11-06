@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 /home/user/.local/libexec/codex-fe-wake.py "$@"
