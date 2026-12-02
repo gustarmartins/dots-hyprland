@@ -2,7 +2,7 @@
 """Verify Light Mode Material 3 contrast and ComboBox hover/highlight readability in Settings.
 
 Run: xvfb-run -a -s '-screen 0 1400x950x24' dbus-run-session -- python3 tests/settings_light_mode_ui.py
-Uses a disposable home and private X/D-Bus session with Gustavo's real Light Mode Material palette.
+Uses a disposable home and private X/D-Bus session with a Light Mode Material palette.
 """
 import json
 import os

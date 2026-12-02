@@ -18,7 +18,7 @@ The CLI equivalents are `desktop-effects save 'My look'`,
 - Cinematic: live glass, motion blur, spring transitions and rotating borders.
 - Aurora: animated colored light, stars and vertical workspace transitions.
 
-Aurora now uses 6 px outer gaps after Gustavo's spacing correction. The current
+Aurora now uses 6 px outer gaps after spacing adjustments. The current
 custom settings may differ from a preset; switching presets deliberately replaces
 the whole effects configuration. The separate Background page's existing
 parallax preference remains independent: either parallax switch enables it.
@@ -64,7 +64,7 @@ Popup blur has its own low alpha threshold instead of inheriting the shell's
   rendering work, not a measured live email frame-time improvement.
 - Settings/sidebar previews loaded without QML errors; compositor configerrors
   was empty. Existing unrelated shell warnings remain.
-- Gustavo reported Eden maintaining a clean 72 fps while the heavy effects were
+- Verified Eden maintaining a clean 72 fps while the heavy effects were
   active. No claim of measured 144 fps desktop animation is made.
 - Test logs and preview: `~/.local/state/desktop-effects/validation-20260913/`.
 

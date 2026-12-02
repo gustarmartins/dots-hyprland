@@ -5,8 +5,8 @@ description: Reconnect explicitly selected Android ADB endpoints for a current r
 
 # Android ADB reconnect
 
-Gustavo's November 2 on-demand directive supersedes the former automatic
-15-round background retry policy. Read `/home/user/ANDROID_DEVICE_LAB.md` before
+The owner's on-demand directive supersedes the former automatic
+15-round background retry policy. Read `~/ANDROID_DEVICE_LAB.md` before
 device access. Reconnect only when the current task actually needs that device.
 
 Run `scripts/reconnect.py --now --endpoint HOST:PORT` for one attempt. Outside

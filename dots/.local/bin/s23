@@ -7,50 +7,44 @@
 
 set -euo pipefail
 
-# Known S23 targets
-USB_SERIAL=""
-WIFI_TARGET="192.168.1.100:6666"
-WIFI_FALLBACK="192.168.1.100:5555"
+# Optional S23 targets (set via environment variables, or auto-detect over USB)
+USB_SERIAL="${S23_SERIAL:-}"
+WIFI_TARGET="${S23_WIFI_TARGET:-}"
+WIFI_FALLBACK="${S23_WIFI_FALLBACK:-}"
 
 # Auto-detect target
 find_target() {
-    if [[ -n "${S23_SERIAL:-}" ]]; then
-        echo "$S23_SERIAL"
+    if [[ -n "$USB_SERIAL" ]]; then
+        echo "$USB_SERIAL"
         return 0
     fi
 
     local devices
     devices=$(adb devices -l)
 
-    if echo "$devices" | grep -q "$USB_SERIAL"; then
-        echo "$USB_SERIAL"
-        return 0
-    fi
-
-    if echo "$devices" | grep -q "$WIFI_TARGET"; then
-        echo "$WIFI_TARGET"
-        return 0
-    fi
-
-    # Try connecting over Wi-Fi if USB is not connected
-    echo "[*] USB S23 not detected, attempting wireless ADB connection..." >&2
-    if adb connect "$WIFI_TARGET" >/dev/null 2>&1; then
-        echo "$WIFI_TARGET"
-        return 0
-    fi
-
-    if adb connect "$WIFI_FALLBACK" >/dev/null 2>&1; then
-        echo "$WIFI_FALLBACK"
-        return 0
-    fi
-
-    # Fallback to single USB device flag or prompt
     if echo "$devices" | grep -q "model:SM_S918B"; then
         echo "$devices" | grep "model:SM_S918B" | awk '{print $1}' | head -n 1
         return 0
     fi
 
-    echo "$USB_SERIAL"
+    if [[ -n "$WIFI_TARGET" ]]; then
+        if echo "$devices" | grep -q "$WIFI_TARGET"; then
+            echo "$WIFI_TARGET"
+            return 0
+        fi
+        echo "[*] USB S23 not detected, attempting wireless ADB connection..." >&2
+        if adb connect "$WIFI_TARGET" >/dev/null 2>&1; then
+            echo "$WIFI_TARGET"
+            return 0
+        fi
+    fi
+
+    if [[ -n "$WIFI_FALLBACK" ]] && adb connect "$WIFI_FALLBACK" >/dev/null 2>&1; then
+        echo "$WIFI_FALLBACK"
+        return 0
+    fi
+
+    echo "$devices" | awk 'NR>1 && $2=="device" {print $1; exit}'
 }
 
 TARGET=$(find_target)

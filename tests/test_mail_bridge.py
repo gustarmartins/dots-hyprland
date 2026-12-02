@@ -108,7 +108,7 @@ class Extraction(unittest.TestCase):
             ('Melhores vagas da semana', 'Application links'),
             ('Jobs for you', 'Your application could stand out'),
             ('Your receipt', 'Your payment was received'),
-            ('Gustavo, confirme seu novo dispositivo', 'Security verification'),
+            ('Alex, confirme seu novo dispositivo', 'Security verification'),
             ('Sale today', 'New products available'),
         ]:
             self.assertFalse(bridge.career_update('News <news@example.invalid>', subject, body), subject)

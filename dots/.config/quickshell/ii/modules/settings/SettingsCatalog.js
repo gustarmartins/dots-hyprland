@@ -10,7 +10,7 @@ var pages = [
     "description": "Color, animation, GPU effects and typography — one place to shape your desktop."
   },
   {"id":"storage", "title":"Disk space & cleanup", "icon":"hard_drive", "description":"Available space, early warnings, build caches and trash."},
-  {"id":"company", "title":"Company accounts", "icon":"manage_accounts", "description":"PC reconnection alerts, password recovery and private audit history."},
+  {"id":"company", "title":"Remote PC alerts", "icon":"manage_accounts", "description":"PC reconnection alerts and pinned SSH watcher."},
   {
     "id": "home",
     "title": "Your desktop",
@@ -498,7 +498,6 @@ var destinations = [
     {page:"storage", title:"Disk space alerts & build cleanup", description:"storage disk disks NVMe SSD SATA HDD Btrfs btrfs-stat capacity free space full warning forecast Gradle compiler caches trash cleanup preview master off"},
     {page:"cryod", title:"CryoD desktop integration", description:"memory foreground focus mode cpu priority gpu latency boost visible windows monitor workload protection session bridge master off app application launcher groups freeze freezer allow deny preference consent"},
     {page:"company", title:"PC reconnection alerts", description:"remote Windows PC SSH online reconnect connection monitor polling desktop notification watcher arm stop"},
-    {page:"company", title:"Company password reset alerts", description:"Microsoft 365 Entra SSPR password reset recovery registration audit logs notifications master toggle"},
     {page:"memory", title:"OOM kill notifications", description:"memory pressure kernel systemd-oomd PID killed LMKD log notifications alerts history"},
     {page:"audio", title:"Boost current app (+12 dB)", description:"current app focused window active audio press hold +12 dB boost volume loud loudness preset reset eden"},
     {page:"audio", title:"Music loudness controls", description:"Eden automatic +10 dB default quiet songs gain boost volume plus minus limiter EasyEffects match LUFS target step reset master off app picker Firefox browser selected application auto match loudness automatic normalization normalisation interval"},

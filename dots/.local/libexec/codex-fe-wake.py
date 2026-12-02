@@ -19,9 +19,9 @@ import sys
 import time
 import uuid
 
-ROOT = Path(os.environ.get("CODEX_FE_WAKE_STATE", "/home/user/.local/state/codex-fe-wake"))
+ROOT = Path(os.environ.get("CODEX_FE_WAKE_STATE", str(Path.home() / ".local/state/codex-fe-wake")))
 TIMER = "codex-fe-wake.timer"
-CODEX = "/home/user/.local/bin/codex"
+CODEX = str(Path.home() / ".local/bin/codex")
 
 
 def stamp():
@@ -48,7 +48,7 @@ def systemctl(*args):
 
 
 def writer_present(thread):
-    path = Path("/home/user/.codex/thread-writer-locks") / (thread + ".lock")
+    path = Path.home() / ".codex/thread-writer-locks" / (thread + ".lock")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -66,11 +66,13 @@ def writer_present(thread):
 
 def terminal_goal(thread):
     """Completed/archived tasks stay completed; read-only, never edit Codex DBs."""
-    with sqlite3.connect("file:/home/user/.codex/goals_1.sqlite?mode=ro", uri=True) as c:
+    goals_db = Path.home() / ".codex/goals_1.sqlite"
+    with sqlite3.connect(f"file:{goals_db}?mode=ro", uri=True) as c:
         row = c.execute("SELECT status FROM thread_goals WHERE thread_id=?", (thread,)).fetchone()
         if row and row[0] in ["complete", "paused", "usageLimited", "budgetLimited", "usage_limited", "budget_limited"]:
             return True
-    with sqlite3.connect("file:/home/user/.codex/state_5.sqlite?mode=ro", uri=True) as c:
+    state_db = Path.home() / ".codex/state_5.sqlite"
+    with sqlite3.connect(f"file:{state_db}?mode=ro", uri=True) as c:
         row = c.execute("SELECT archived FROM threads WHERE id=?", (thread,)).fetchone()
         return bool(row and row[0])
 
@@ -80,7 +82,7 @@ def resume_native_goal(thread, config):
     pane = config["threads"][thread].get("pane")
     if not pane:
         return False
-    command = [sys.executable, "/home/user/.local/libexec/codex-native-goal-resume.py",
+    command = [sys.executable, str(Path.home() / ".local/libexec/codex-native-goal-resume.py"),
                "--thread", thread, "--pane", pane]
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
