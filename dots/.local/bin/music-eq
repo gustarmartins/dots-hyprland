@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local MPRIS -> EasyEffects preset selection. No network or player controls."""
+"""Modular MPRIS -> EasyEffects AutoEQ (James Control parity, MusicBrainz + offline)."""
 import argparse
 import fcntl
 import json
@@ -10,30 +10,120 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-import unicodedata
-from urllib.parse import urlparse, unquote
+from typing import NamedTuple
+
+_LIB_DIR = Path(__file__).resolve().parents[1] / 'lib' / 'music-eq'
+if _LIB_DIR.is_dir() and str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
+from catalog import (  # noqa: E402
+    POOLS,
+    POOL_IDS,
+    artist_choice_key,
+    build_qcy_catalog_from_manifest,
+    device_daily_preset,
+    file_preset_for_track,
+    load_catalog_entries,
+    preset_belongs_to_other_device,
+    resolve_device_profile,
+    resolve_mode_preset,
+    select_smart,
+    song_choice_key,
+)
+from musicbrainz import MusicBrainzClient  # noqa: E402
+from styles import (  # noqa: E402
+    STYLES,
+    norm,
+    recover_local_metadata,
+    split_artists,
+)
 
 HOME = Path.home()
-CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', HOME/'.config'))/'music-eq/config.json'
-STATE = Path(os.environ.get('XDG_STATE_HOME', HOME/'.local/state'))/'music-eq/state.json'
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config')) / 'music-eq/config.json'
+STATE = Path(os.environ.get('XDG_STATE_HOME', HOME / '.local/state')) / 'music-eq/state.json'
 RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
-PRESETS = Path(os.environ.get('XDG_DATA_HOME', HOME/'.local/share'))/'easyeffects/output'
+PRESETS = Path(os.environ.get('XDG_DATA_HOME', HOME / '.local/share')) / 'easyeffects/output'
 UNIT = 'music-eq.service'
-SESSION = RUNTIME/'music-eq-session.json'
-MANUAL = RUNTIME/'music-eq-manual.json'
-DEFAULT = dict(spotify=True, jukebox=True, mpv=True, osu=True, artists=True, genres=True, tracks=[], artist_rules={}, genre_rules={}, fallback='', osu_preset='astra-osu', route='')
+SESSION = RUNTIME / 'music-eq-session.json'
+MANUAL = RUNTIME / 'music-eq-manual.json'
+PAUSE_FILE = RUNTIME / 'music-eq-pause.json'
+DEFAULT_LOW_LATENCY_APPS = ['osu!', 'osu!.exe', 'osu.appimage', 'sh.ppy.osulazer', 'osulazer']
+OSU_TOKENS = ('osu!', 'osu!.exe', 'osu.appimage', 'sh.ppy.osulazer', 'osulazer')
+ALLOWED_LL_QUANTUMS = (0, 48, 64, 96, 128, 144, 192, 256)
+ALLOWED_LL_RATES = (0, 44100, 48000, 88200, 96000)
+DEFAULT = dict(
+    schema=2,
+    spotify=True,
+    jukebox=True,
+    mpv=True,
+    osu=True,
+    artists=True,
+    genres=True,
+    device_baseline=True,
+    online_lookup=True,
+    settle_ms=750,
+    cooldown_ms=120000,
+    pause_minutes=30,
+    tracks=[],
+    artist_rules={},
+    genre_rules={},
+    file_rules={},
+    fallback='',
+    osu_preset='astra-osu',
+    low_latency_apps=list(DEFAULT_LOW_LATENCY_APPS),
+    low_latency_quantum=0,
+    low_latency_rate=0,
+    route='',
+    routes={},
+    devices=[],
+)
 
 
-def audio_graph_state():
-    """Inspect PipeWire playback nodes once: returns (osu_active, spatial_sink_present, mpv_running)."""
+def _match_low_latency_app(name, app, binary, desc, tokens):
+    combined = f'{name} {app} {binary} {desc}'.lower()
+    for raw_tok in tokens or ():
+        tok = (raw_tok or '').strip().lower()
+        if not tok:
+            continue
+        if tok in combined or name.lower() == f'alsa_playback.{tok}':
+            return app or binary or name or raw_tok
+    return ''
+
+
+class PlaybackState(NamedTuple):
+    low_latency_app: str = ''
+    spatial_sink: bool = False
+    mpv_running: bool = False
+    emulator_session: str = ''
+
+
+def emulator_session(props):
+    for key in ('application.name', 'application.process.binary', 'node.name'):
+        label = str(props.get(key) or '').casefold().removeprefix('alsa_playback.')
+        if label.startswith(('pipewire alsa [', 'alsa plug-in [')) and label.endswith(']'):
+            label = label.split('[', 1)[1][:-1]
+        if re.fullmatch(r'(?:eden|eglantine)(?:[-_.][a-z0-9_.-]+)?', Path(label).name):
+            return str(props.get('application.process.id') or props.get('object.serial') or label)
+    return ''
+
+
+def emulator_preset(device):
+    return (device.get('emulator_presets') or {}).get(device.get('mode') or 'default', '')
+
+
+def audio_graph_state(low_latency_apps=None):
+    """Inspect running playback streams and the spatial sink in a single graph snapshot."""
+    tokens = list(DEFAULT_LOW_LATENCY_APPS if low_latency_apps is None else low_latency_apps)
     try:
         res = run('pw-dump', 'Node')
         if res.returncode == 0:
             nodes = json.loads(res.stdout)
-            osu_active = False
+            matched_ll = ''
             spatial_present = False
             mpv_running = False
+            emulator = ''
             for n in nodes:
                 info = n.get('info', {})
                 props = info.get('props', {})
@@ -48,46 +138,174 @@ def audio_graph_state():
                 app = props.get('application.name', '')
                 binary = props.get('application.process.binary', '')
                 desc = props.get('node.description', '')
-                combined = f"{name} {app} {binary} {desc}".lower()
                 if state == 'running':
-                    targets = ('osu!', 'osu!.exe', 'osu.appimage', 'sh.ppy.osulazer', 'osulazer')
-                    if any(t in combined for t in targets) or name == 'alsa_playback.osu!':
-                        osu_active = True
+                    emulator = emulator or emulator_session(props)
+                    if not matched_ll and tokens:
+                        matched_ll = _match_low_latency_app(name, app, binary, desc, tokens)
                     if binary == 'mpv' or name == 'mpv' or app == 'mpv':
                         mpv_running = True
-            return osu_active, spatial_present, mpv_running
+            return PlaybackState(matched_ll, spatial_present, mpv_running, emulator)
     except Exception:
         pass
     try:
-        res = run('pactl', 'list', 'sink-inputs')
+        res = run('pactl', '--format=json', 'list', 'sink-inputs')
         if res.returncode == 0:
-            for inp in res.stdout.split('Sink Input #'):
-                if not inp.strip():
+            matched_ll = emulator = ''
+            for stream in json.loads(res.stdout):
+                if stream.get('corked') is not False:
                     continue
-                inp_lower = inp.lower()
-                if any(t in inp_lower for t in ('osu!', 'osu!.exe', 'osulazer', 'alsa_playback.osu!')):
-                    if 'corked: no' in inp_lower:
-                        return True, False, False
-            return False, False, False
+                props = stream.get('properties', {})
+                emulator = emulator or emulator_session(props)
+                matched_ll = matched_ll or _match_low_latency_app(
+                    props.get('node.name', ''), props.get('application.name', ''),
+                    props.get('application.process.binary', ''), props.get('node.description', ''), tokens)
+            return PlaybackState(matched_ll, emulator_session=emulator)
     except Exception:
         pass
-    return False, False, False
+    return PlaybackState()
+
+
+def list_running_audio_apps(exclude_tokens=None):
+    """Return sorted unique playback app names in PipeWire not already matched by `exclude_tokens`."""
+    apps = set()
+    try:
+        res = run('pw-dump', 'Node')
+        if res.returncode == 0:
+            for n in json.loads(res.stdout):
+                info = n.get('info', {})
+                props = info.get('props', {})
+                if props.get('media.class') != 'Stream/Output/Audio':
+                    continue
+                name = props.get('node.name', '')
+                raw_app = props.get('application.name', '')
+                binary = props.get('application.process.binary', '')
+                desc = props.get('node.description', '')
+                if exclude_tokens and _match_low_latency_app(name, raw_app, binary, desc, exclude_tokens):
+                    continue
+                app = (raw_app or binary or name or '').strip()
+                if not app or app.lower() in ('speech-dispatcher-dummy', 'easyeffects'):
+                    continue
+                apps.add(app)
+    except Exception:
+        pass
+    return sorted(apps, key=str.casefold)
+
+
+def _read_force_quantum():
+    try:
+        res = run('pw-metadata', '-n', 'settings')
+        if res.returncode == 0:
+            m = re.search(r"key:'clock\.force-quantum'\s+value:'(\d+)'", res.stdout)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
+def _set_force_quantum(quantum):
+    try:
+        res = run('pw-metadata', '-n', 'settings', '0', 'clock.force-quantum', str(int(quantum)))
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _read_force_rate():
+    try:
+        res = run('pw-metadata', '-n', 'settings')
+        if res.returncode == 0:
+            m = re.search(r"key:'clock\.force-rate'\s+value:'(\d+)'", res.stdout)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
+def _set_force_rate(rate):
+    try:
+        res = run('pw-metadata', '-n', 'settings', '0', 'clock.force-rate', str(int(rate)))
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _matching_running_stream_nodes(low_latency_apps):
+    """Return PipeWire node.name values for running playback streams matching `low_latency_apps`."""
+    tokens = list(DEFAULT_LOW_LATENCY_APPS if low_latency_apps is None else low_latency_apps)
+    found = []
+    try:
+        res = run('pw-dump', 'Node')
+        if res.returncode == 0:
+            for n in json.loads(res.stdout):
+                info = n.get('info', {})
+                props = info.get('props', {})
+                if info.get('state') != 'running' or props.get('media.class') != 'Stream/Output/Audio':
+                    continue
+                name = props.get('node.name', '')
+                app = props.get('application.name', '')
+                binary = props.get('application.process.binary', '')
+                desc = props.get('node.description', '')
+                if name and _match_low_latency_app(name, app, binary, desc, tokens):
+                    if name not in found:
+                        found.append(name)
+    except Exception:
+        pass
+    return found
+
+
+def _relink_stream_ports(stream_node, from_sink, to_sink):
+    """Move a stereo PipeWire playback stream between sinks via pw-link."""
+    ok = False
+    for ch in ('FL', 'FR'):
+        if from_sink:
+            run('pw-link', '-d', f'{stream_node}:output_{ch}', f'{from_sink}:playback_{ch}')
+        if to_sink:
+            res = run('pw-link', f'{stream_node}:output_{ch}', f'{to_sink}:playback_{ch}')
+            if res.returncode == 0:
+                ok = True
+    return ok
+
+
+def list_hardware_sinks():
+    """Return physical PipeWire Audio/Sink descriptors for Super+I device onboarding."""
+    sinks = []
+    try:
+        res = run('pw-dump', 'Node')
+        if res.returncode == 0:
+            for n in json.loads(res.stdout):
+                props = n.get('info', {}).get('props', {})
+                if props.get('media.class') != 'Audio/Sink':
+                    continue
+                name = props.get('node.name', '')
+                if not name or name == 'easyeffects_sink' or name.startswith('effect_input.'):
+                    continue
+                desc = props.get('node.description') or props.get('node.nick') or name
+                # Strip profile suffix (.analog-stereo / .pro-output-0 / .iec958-stereo) for stable device prefix
+                prefix = re.sub(r'\.(analog|digital|iec958|hdmi|pro-output)[^.]*$', '.', name)
+                sinks.append(dict(name=name, description=desc, prefix=prefix))
+    except Exception:
+        pass
+    return sinks
 
 
 def osu_stream_active():
     """Detect whether osu! has an active (running/uncorked) audio stream."""
-    return audio_graph_state()[0]
+    return bool(audio_graph_state()[0])
 
 
 def read(path, default):
-    try: return json.loads(path.read_text())
-    except FileNotFoundError: return default.copy()
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return default.copy()
 
 
 def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
     tmp.chmod(0o600)
     tmp.replace(path)
 
@@ -96,108 +314,189 @@ def run(*args):
     return subprocess.run(args, capture_output=True, text=True, timeout=4)
 
 
-def norm(s):
-    return ' '.join(unicodedata.normalize('NFKC', s).casefold().split())
-
-
 def file_preset(track, cfg):
-    if track.get('source') not in ('jukebox', 'mpv'): return None
-    url=urlparse(track.get('url',''))
-    if url.scheme != 'file' or url.netloc not in ('', 'localhost'): return None
-    return cfg.get('file_rules',{}).get(unquote(url.path))
+    return file_preset_for_track(track, cfg)
 
 
-def select(track, cfg):
-    exact=file_preset(track,cfg)
-    if exact: return exact, 'local recording rule'
-    artists = {norm(a) for a in track['artists']}
-    artists.add(norm('; '.join(track['artists'])))
-    for rule in cfg['tracks']:
-        if norm(rule['artist']) in artists and norm(rule['title']) == norm(track['title']):
-            return rule['preset'], 'song rule'
-    if cfg['artists']:
-        for artist, preset in cfg['artist_rules'].items():
-            if norm(artist) in artists: return preset, 'artist fallback'
-    if cfg['genres']:
-        for genre in track['genres']:
-            for key, preset in cfg['genre_rules'].items():
-                if norm(key) == norm(genre): return preset, 'genre fallback'
-    return cfg['fallback'], 'baseline (unmapped song)'
+def installed_presets():
+    try:
+        return {p.stem for p in PRESETS.glob('*.json')}
+    except OSError:
+        return set()
+
+
+def select_detailed(track, cfg, device=None, evidence=None, available_presets=None):
+    dev = device
+    if dev is None:
+        dev = cfg
+    return select_smart(
+        track,
+        cfg,
+        dev,
+        CONFIG.parent,
+        evidence=evidence,
+        available_presets=available_presets,
+    )
+
+
+def select(track, cfg, device=None, evidence=None):
+    info = select_detailed(track, cfg, device=device, evidence=evidence)
+    return info['preset'], info['reason']
 
 
 def exchange(command):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(2)
-        s.connect(str(RUNTIME/'EasyEffectsServer'))
-        s.sendall((command+'\n').encode()); s.shutdown(socket.SHUT_WR)
-        chunks=[]
-        while chunk := s.recv(65536): chunks.append(chunk)
+        s.connect(str(RUNTIME / 'EasyEffectsServer'))
+        s.sendall((command + '\n').encode())
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while chunk := s.recv(65536):
+            chunks.append(chunk)
         return b''.join(chunks).decode().strip()
 
 
 def preset_path(name):
-    if not name or not re.fullmatch(r'[^/\n\r]{1,100}', name): raise ValueError('Invalid preset name')
-    p = PRESETS/(name+'.json')
-    if not p.is_file(): raise ValueError('Missing preset: '+name)
+    if not name or not re.fullmatch(r'[^/\n\r]{1,100}', name):
+        raise ValueError('Invalid preset name')
+    p = PRESETS / (name + '.json')
+    if not p.is_file():
+        raise ValueError('Missing preset: ' + name)
     return p
 
 
+def _live_easyeffects_output():
+    """Return the physical PipeWire Audio/Sink linked from Easy Effects when active."""
+    try:
+        res = run('pw-dump')
+        if res.returncode != 0:
+            return ''
+        objs = json.loads(res.stdout)
+        nodes = {}
+        for o in objs:
+            if o.get('type') != 'PipeWire:Interface:Node':
+                continue
+            props = o.get('info', {}).get('props', {})
+            nodes[o.get('id')] = (props.get('node.name', ''), props.get('media.class', ''))
+        for o in objs:
+            if o.get('type') != 'PipeWire:Interface:Link':
+                continue
+            props = o.get('info', {}).get('props', {})
+            out_name, _ = nodes.get(props.get('link.output.node'), ('', ''))
+            in_name, in_class = nodes.get(props.get('link.input.node'), ('', ''))
+            if out_name.startswith('ee_soe_') and in_class == 'Audio/Sink' and in_name and not in_name.startswith('ee_soe_') and in_name != 'easyeffects_sink' and not in_name.startswith('effect_input.'):
+                return in_name
+    except Exception:
+        pass
+    return ''
+
+
 def route():
-    result = run('wpctl','inspect','@DEFAULT_AUDIO_SINK@')
-    match = re.search(r'node.name = "([^"]+)"', result.stdout)
-    return match[1] if match else ''
+    # Easy Effects uses the default PipeWire output unless useDefaultOutputDevice=false;
+    # prefer live PipeWire routing and non-virtual default sinks before stale outputDevice=.
+    source = Path(os.environ.get('XDG_CONFIG_HOME', HOME / '.config')) / 'easyeffects/db/easyeffectsrc'
+    output_device = ''
+    use_default = True
+    try:
+        for line in source.read_text().splitlines():
+            if line.startswith('outputDevice='):
+                output_device = line.split('=', 1)[1].strip()
+            elif line.startswith('useDefaultOutputDevice='):
+                use_default = line.split('=', 1)[1].strip().lower() != 'false'
+    except OSError:
+        pass
+    if not use_default and output_device:
+        return output_device
+    live_sink = _live_easyeffects_output()
+    if live_sink:
+        return live_sink
+    result = run('wpctl', 'inspect', '@DEFAULT_AUDIO_SINK@')
+    stdout = result.stdout if isinstance(getattr(result, 'stdout', None), str) else ''
+    match = re.search(r'node\.name = "([^"]+)"', stdout)
+    default_sink = match[1] if match else ''
+    if default_sink and default_sink != 'easyeffects_sink' and not default_sink.startswith('effect_input.'):
+        return default_sink
+    return output_device or default_sink
+
+
+def route_config(cfg):
+    """Resolve active device profile overlay for the physical target behind Easy Effects."""
+    current = route()
+    dev, matched = resolve_device_profile(cfg, current)
+    if not matched or dev is None:
+        return cfg
+    merged = dict(cfg)
+    merged.update(dev)
+    return merged
 
 
 def controls(name):
-    """Read live exposed properties; retain raw enums for exact restoration."""
-    out={}
-    data=json.loads(preset_path(name).read_text())['output']
+    """Read live exposed properties; skip unexposed plugin fields so complex presets still switch."""
+    out = {}
+    data = json.loads(preset_path(name).read_text())['output']
     for plugin, settings in data.items():
-        if not isinstance(settings,dict): continue
-        base='output:'+plugin.replace('#',':')+':'
-        for key,value in settings.items():
-            camel=lambda k: re.sub(r'-([a-z])',lambda m:m[1].upper(),k)
-            props={}
-            if isinstance(value,dict):
+        if not isinstance(settings, dict):
+            continue
+        base = 'output:' + plugin.replace('#', ':') + ':'
+        for key, value in settings.items():
+            camel = lambda k: re.sub(r'-([a-z])', lambda m: m[1].upper(), k)
+            props = {}
+            if isinstance(value, dict):
                 # This EasyEffects socket exposes EQ L/R, but not M/S channels.
-                if plugin.startswith('equalizer#') and key in ('left','right'):
-                    for band,values in value.items():
+                if plugin.startswith('equalizer#') and key in ('left', 'right'):
+                    for band, values in value.items():
                         for prop in values:
-                            c=camel(prop); props[key+':'+band+c[0].upper()+c[1:]]=None
-            else: props[camel(key)]=None
+                            c = camel(prop)
+                            props[key + ':' + band + c[0].upper() + c[1:]] = None
+            else:
+                props[camel(key)] = None
             for prop in props:
-                command=base+prop
-                actual=exchange('get_property:'+command)
-                if not actual or actual.startswith('error'): raise RuntimeError('Unreadable live property: '+command)
-                out[command]=actual
+                command = base + prop
+                actual = exchange('get_property:' + command)
+                if not actual or actual.startswith('error') or 'unknown' in actual.lower():
+                    continue
+                out[command] = actual
     return out
 
 
-def apply(name, gain):
-    data=json.loads(preset_path(name).read_text())['output']
-    if 'limiter#0' not in data:
+def _parse_output_gain(raw):
+    if raw is None:
+        return None
+    try:
+        float(raw)
+        return str(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def apply(name, gain, *, require_limiter=True):
+    data = json.loads(preset_path(name).read_text())['output']
+    if require_limiter and 'limiter#0' not in data:
         raise RuntimeError('Preset must contain limiter#0')
-    target_gain=float(gain)  # Reject missing/error IPC replies before changing anything.
-    exchange('load_preset:output:'+name)
+    target_gain = float(gain) if gain is not None else None
+    exchange('load_preset:output:' + name)
     for _ in range(30):
         try:
-            if exchange('get_last_loaded_preset:output') == name: break
+            if exchange('get_last_loaded_preset:output') == name:
+                break
         except (TimeoutError, ConnectionResetError, OSError):
             pass
         time.sleep(.1)
-    else: raise RuntimeError('Preset load was not confirmed')
-    # Bank presets end with limiter#0. Keep the listener output trim, not input drive.
-    if 'limiter#0' not in json.loads(preset_path(name).read_text())['output']:
+    else:
+        raise RuntimeError('Preset load was not confirmed')
+    reloaded = json.loads(preset_path(name).read_text())['output']
+    if require_limiter and 'limiter#0' not in reloaded:
         raise RuntimeError('Preset must contain limiter#0')
-    exchange('set_property:output:limiter:0:outputGain:'+gain)
-    actual_gain=exchange('get_property:output:limiter:0:outputGain')
-    try:
-        if abs(float(actual_gain) - target_gain) > 1e-4:
+    if target_gain is not None and 'limiter#0' in reloaded:
+        exchange('set_property:output:limiter:0:outputGain:' + gain)
+        actual_gain = exchange('get_property:output:limiter:0:outputGain')
+        try:
+            if abs(float(actual_gain) - target_gain) > 1e-4:
+                raise RuntimeError('Output gain readback failed')
+        except ValueError:
             raise RuntimeError('Output gain readback failed')
-    except ValueError:
-        raise RuntimeError('Output gain readback failed')
-    expected=json.loads(preset_path(name).read_text())['output'].get('equalizer#0',{}).get('input-gain')
-    if expected is not None and abs(float(exchange('get_property:output:equalizer:0:inputGain'))-expected)>1e-5:
+    expected = reloaded.get('equalizer#0', {}).get('input-gain')
+    if expected is not None and abs(float(exchange('get_property:output:equalizer:0:inputGain')) - expected) > 1e-5:
         raise RuntimeError('Equalizer readback failed')
 
 
@@ -206,338 +505,1287 @@ def track_key(track, previous=None):
     identity = track.get('url') or track.get('track_id')
     if identity and identity != '/org/mpris/MediaPlayer2/TrackList/NoTrack':
         return [track['source'], identity]
-    if previous and len(previous)==2 and previous[0]==track['source']:
+    if previous and len(previous) == 2 and previous[0] == track['source']:
         return None  # Do not turn a temporarily missing URI into a new song.
-    if track['title'] and track['artists']:
+    if track.get('title') and track.get('artists'):
         return [track['source'], sorted(norm(a) for a in track['artists']), norm(track['title'])]
     return None
+
+
+def pause_remaining_s(now_wall=None, now_mono=None):
+    data = read(PAUSE_FILE, {})
+    if not data:
+        return 0
+    wall_until = float(data.get('wall_until') or 0)
+    mono_until = float(data.get('mono_until') or 0)
+    now_wall = time.time() if now_wall is None else now_wall
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    rem = 0.0
+    if mono_until > 0 and data.get('boot_id') == _boot_id():
+        rem = mono_until - now_mono
+    elif wall_until > 0:
+        rem = wall_until - now_wall
+    if rem <= 0:
+        try:
+            PAUSE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+    return int(rem) + (1 if rem > int(rem) else 0)
+
+
+def _boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return ''
+
+
+def set_timed_pause(minutes):
+    minutes = int(minutes)
+    if minutes <= 0:
+        raise ValueError('Pause duration must be positive')
+    dur = minutes * 60.0
+    write(PAUSE_FILE, dict(
+        minutes=minutes,
+        wall_until=time.time() + dur,
+        mono_until=time.monotonic() + dur,
+        boot_id=_boot_id(),
+    ))
+    wake_service()
+
+
+def clear_timed_pause():
+    try:
+        PAUSE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    wake_service()
+
+
+def wake_service():
+    try:
+        run('systemctl', '--user', 'kill', '--kill-whom=main', '--signal=SIGUSR1', UNIT)
+    except Exception:
+        pass
 
 
 class Watcher:
     def __init__(self):
         import gi
-        gi.require_version('Playerctl','2.0')
+        gi.require_version('Playerctl', '2.0')
         from gi.repository import Playerctl, GLib, GLibUnix, Gio
-        self.P,self.G,self.bus=Playerctl,GLib,Gio.bus_get_sync(Gio.BusType.SESSION,None)
-        self.manager=Playerctl.PlayerManager()
-        self.manager.connect('name-appeared',lambda m,n:self.add(n))
-        self.manager.connect('player-vanished',lambda *a:self.schedule())
-        self.pending=0; self.key=None; self.last=None; self.before=None; self.held=False
-        self.observed=None; self.manual_id=None
-        self.audio_proc=None; self.audio_listener=None; self.stopping=False
-        self._last_spatial_release=0.0
+        self.P, self.G, self.bus = Playerctl, GLib, Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.manager = Playerctl.PlayerManager()
+        self.manager.connect('name-appeared', lambda m, n: self.add(n))
+        self.manager.connect('player-vanished', lambda *a: self.schedule())
+        self.pending = 0
+        self.key = None
+        self.last = None
+        self.before = None
+        self.held = False
+        self.observed = None
+        self.manual_id = None
+        self.override_device = None
+        self.active_device = None
+        self.ll_quantum_owned = 0
+        self.ll_rate_owned = 0
+        self.ll_bypass_owned = False
+        self.ll_direct_links = []
+        self._resume_requested = False
+        self.audio_proc = None
+        self.audio_listener = None
+        self.stopping = False
+        self._last_spatial_release = 0.0
+        self._mb_client = MusicBrainzClient()
+        self._mb_lock = threading.Lock()
+        self._mb_gen = 0
+        self._mb_inflight_key = None
+        self._last_auto_scope = None
+        self._last_auto_fallback = False
+        self._last_auto_mono = 0.0
+        self._enrichment_busy = False
         self.load_session()
-        self.loop=GLib.MainLoop()
-        for name in self.manager.props.player_names: self.add(name)
-        GLib.timeout_add_seconds(5,self.tick)
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM,self.stop)
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT,self.stop)
+        self.loop = GLib.MainLoop()
+        for name in self.manager.props.player_names:
+            self.add(name)
+        GLib.timeout_add_seconds(5, self.tick)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.stop)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.stop)
         GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.wake)
         self.start_audio_listener()
         self.schedule()
 
-    def check_audio_graph(self):
-        return audio_graph_state()
+    def check_audio_graph(self, low_latency_apps=None):
+        return audio_graph_state(low_latency_apps)
 
     def check_osu_active(self):
         return osu_stream_active()
 
+    def _activate_low_latency_quantum(self, target_q):
+        target_q = int(target_q or 0)
+        if target_q <= 0:
+            self._release_low_latency_quantum()
+            return
+        owned = int(getattr(self, 'll_quantum_owned', 0) or 0)
+        if owned == target_q:
+            return
+        cur = _read_force_quantum()
+        if cur == 0 or cur == owned:
+            if _set_force_quantum(target_q):
+                self.ll_quantum_owned = target_q
+
+    def _release_low_latency_quantum(self):
+        owned = int(getattr(self, 'll_quantum_owned', 0) or 0)
+        if not owned:
+            return
+        cur = _read_force_quantum()
+        if cur != owned or _set_force_quantum(0):
+            self.ll_quantum_owned = 0
+
+    def _activate_low_latency_bypass(self):
+        if getattr(self, 'll_bypass_owned', False):
+            return
+        if exchange('get_global_bypass') != '1':
+            if run('easyeffects', '-b', '1').returncode == 0:
+                self.ll_bypass_owned = True
+
+    def _release_low_latency_bypass(self):
+        if not getattr(self, 'll_bypass_owned', False):
+            return
+        if exchange('get_global_bypass') == '1':
+            run('easyeffects', '-b', '2')
+        self.ll_bypass_owned = False
+
+    def _activate_low_latency_rate(self, target_rate):
+        target_rate = int(target_rate or 0)
+        if target_rate <= 0:
+            self._release_low_latency_rate()
+            return
+        owned = int(getattr(self, 'll_rate_owned', 0) or 0)
+        if owned == target_rate:
+            return
+        cur = _read_force_rate()
+        if cur == 0 or cur == owned:
+            if _set_force_rate(target_rate):
+                self.ll_rate_owned = target_rate
+
+    def _release_low_latency_rate(self):
+        owned = int(getattr(self, 'll_rate_owned', 0) or 0)
+        if not owned:
+            return
+        cur = _read_force_rate()
+        if cur != owned or _set_force_rate(0):
+            self.ll_rate_owned = 0
+
+    def _activate_low_latency_direct(self, ll_apps, hw_sink):
+        if not hw_sink or hw_sink == 'easyeffects_sink' or hw_sink.startswith('effect_input.'):
+            return
+        nodes = _matching_running_stream_nodes(ll_apps)
+        owned = list(getattr(self, 'll_direct_links', None) or [])
+        for stream_node in nodes:
+            pair = [stream_node, hw_sink]
+            _relink_stream_ports(stream_node, 'easyeffects_sink', hw_sink)
+            if pair not in owned:
+                owned.append(pair)
+        self.ll_direct_links = owned
+
+    def _release_low_latency_direct(self):
+        owned = list(getattr(self, 'll_direct_links', None) or [])
+        if not owned:
+            return
+        for stream_node, hw_sink in owned:
+            _relink_stream_ports(stream_node, hw_sink, 'easyeffects_sink')
+        self.ll_direct_links = []
+
+    def _release_all_low_latency(self):
+        self._release_low_latency_quantum()
+        self._release_low_latency_rate()
+        self._release_low_latency_bypass()
+        self._release_low_latency_direct()
+
     def cleanup_idle_spatial_sink(self):
-        now=time.monotonic()
+        now = time.monotonic()
         if now - getattr(self, '_last_spatial_release', 0.0) < 5.0:
             return
-        helper=HOME/'.local/bin/mpv-spatial'
+        helper = HOME / '.local/bin/mpv-spatial'
         if not os.access(helper, os.X_OK):
             return
-        self._last_spatial_release=now
+        self._last_spatial_release = now
         try:
             subprocess.Popen([str(helper), 'release'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
 
     def start_audio_listener(self):
-        import shutil, threading
-        if not shutil.which('pactl'): return
+        import shutil
+        if not shutil.which('pactl'):
+            return
+
         def listen():
             while not self.stopping:
-                proc=None
+                proc = None
                 try:
-                    proc=subprocess.Popen(['pactl','subscribe'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-                    self.audio_proc=proc
+                    proc = subprocess.Popen(
+                        ['pactl', 'subscribe'],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    self.audio_proc = proc
                     for line in proc.stdout:
-                        if self.stopping: break
-                        if ("'new'" in line or "'remove'" in line or "'change'" in line) and ('sink-input' in line or ' on sink ' in line or ' on server ' in line):
+                        if self.stopping:
+                            break
+                        if ("'new'" in line or "'remove'" in line or "'change'" in line) and (
+                            'sink-input' in line or ' on sink ' in line or ' on server ' in line
+                        ):
                             self.G.idle_add(lambda: (self.schedule(), False)[1])
                 except Exception:
                     pass
                 finally:
                     if proc and proc.poll() is None:
-                        try: proc.terminate()
-                        except Exception: pass
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
                 if not self.stopping:
                     time.sleep(2)
-        t=threading.Thread(target=listen,daemon=True); t.start()
-        self.audio_listener=t
+
+        t = threading.Thread(target=listen, daemon=True)
+        t.start()
+        self.audio_listener = t
 
     def wake(self):
-        self.schedule()
+        self.schedule(delay_ms=100)
         return True
 
     def load_session(self):
-        saved=read(SESSION,{})
-        if saved.get('schema') == 1:
-            for attr in ('key','last','before','held','observed','manual_id'):
-                if attr in saved: setattr(self,attr,saved[attr])
+        saved = read(SESSION, {})
+        if saved.get('schema') in (1, 2):
+            for attr in (
+                'key', 'last', 'before', 'held', 'observed', 'manual_id',
+                'override_device', 'active_device', 'll_quantum_owned', 'll_rate_owned',
+                'll_bypass_owned', 'll_direct_links',
+            ):
+                if attr in saved:
+                    setattr(self, attr, saved[attr])
 
     def save_session(self):
-        write(SESSION,dict(schema=1,**{attr:getattr(self,attr,None)
-              for attr in ('key','last','before','held','observed','manual_id')}))
+        write(SESSION, dict(
+            schema=2,
+            **{attr: getattr(self, attr, None)
+               for attr in (
+                   'key', 'last', 'before', 'held', 'observed', 'manual_id',
+                   'override_device', 'active_device', 'll_quantum_owned', 'll_rate_owned',
+                   'll_bypass_owned', 'll_direct_links',
+               )},
+        ))
 
-    def add(self,name):
-        p=self.P.Player.new_from_name(name)
-        for event in ('metadata','playback-status'): p.connect(event,lambda *a:self.schedule())
+    def add(self, name):
+        p = self.P.Player.new_from_name(name)
+        for event in ('metadata', 'playback-status'):
+            p.connect(event, lambda *a: self.schedule())
         self.manager.manage_player(p)
         self.schedule()
 
-    def schedule(self):
-        if self.pending: self.G.source_remove(self.pending)
-        self.pending=self.G.timeout_add(400,self.event_tick)
+    def schedule(self, delay_ms=None):
+        if self.pending:
+            self.G.source_remove(self.pending)
+        if delay_ms is None:
+            cfg = read(CONFIG, DEFAULT)
+            delay_ms = max(150, min(int(cfg.get('settle_ms', 750)), 5000))
+        self.pending = self.G.timeout_add(int(delay_ms), self.event_tick)
 
-    def source(self,p):
-        name=p.props.player_instance
-        if name == 'spotify' or name.startswith('spotify.'): return 'spotify'
-        if not name.startswith(('mpv','jukebox')): return None
+    def source(self, p):
+        name = p.props.player_instance
+        if name == 'spotify' or name.startswith('spotify.'):
+            return 'spotify'
+        if not name.startswith(('mpv', 'jukebox')):
+            return None
         try:
             from gi.repository import GLib
-            G=getattr(self,'G',GLib)
-            pid=self.bus.call_sync('org.freedesktop.DBus','/org/freedesktop/DBus','org.freedesktop.DBus',
-                'GetConnectionUnixProcessID',G.Variant('(s)',('org.mpris.MediaPlayer2.'+name,)),None,0,1000,None).unpack()[0]
-            args=Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-            if any(a.startswith(b'--input-ipc-server=') and b'jukebox' in a for a in args): return 'jukebox'
-        except Exception: pass
+            G = getattr(self, 'G', GLib)
+            pid = self.bus.call_sync(
+                'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                'GetConnectionUnixProcessID', G.Variant('(s)', ('org.mpris.MediaPlayer2.' + name,)),
+                None, 0, 1000, None,
+            ).unpack()[0]
+            args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+            if any(a.startswith(b'--input-ipc-server=') and b'jukebox' in a for a in args):
+                return 'jukebox'
+        except Exception:
+            pass
         return 'mpv'
 
-    def tracks(self,cfg):
-        result=[]
+    def tracks(self, cfg):
+        result = []
         for p in self.manager.props.players:
-            source=self.source(p)
-            if not source or not cfg.get(source,False): continue
-            m=p.props.metadata.unpack()
-            artists=m.get('xesam:artist',[])
-            if isinstance(artists,str): artists=[artists]
-            artists=[part.strip() for a in artists for part in a.split(';') if part.strip()]
-            genres=m.get('xesam:genre',[])
-            if isinstance(genres,str): genres=[genres]
-            result.append(dict(source=source,player=p.props.player_instance,artists=artists,
-                title=m.get('xesam:title',''), genres=genres, url=m.get('xesam:url',''),
+            source = self.source(p)
+            if not source or not cfg.get(source, False):
+                continue
+            m = p.props.metadata.unpack()
+            artists = split_artists(m.get('xesam:artist', []))
+            genres = m.get('xesam:genre', [])
+            if isinstance(genres, str):
+                genres = [genres]
+            length_us = m.get('mpris:length', 0) or 0
+            try:
+                duration_ms = int(length_us) // 1000 if int(length_us) > 0 else 0
+            except (TypeError, ValueError):
+                duration_ms = 0
+            raw = dict(
+                source=source,
+                player=p.props.player_instance,
+                artists=artists,
+                title=m.get('xesam:title', ''),
+                album=m.get('xesam:album', ''),
+                genres=list(genres),
+                url=m.get('xesam:url', ''),
+                duration_ms=duration_ms,
                 playing=p.props.playback_status == self.P.PlaybackStatus.PLAYING,
-                track_id=m.get('mpris:trackid','')))
+                track_id=m.get('mpris:trackid', ''),
+            )
+            result.append(recover_local_metadata(raw))
         return result
 
-    def status(self,message,**extra):
+    def status(self, message, **extra):
         self.save_session()
-        write(STATE,dict(message=message,manual_override=self.held,
-                        updated=time.time(),pid=os.getpid(),**extra))
+        mb = getattr(self, '_mb_client', None)
+        online = mb.status_summary() if mb else {'cached_entries': 0, 'backoff_remaining_s': 0, 'last_status': 'Offline'}
+        if getattr(self, '_enrichment_busy', False):
+            online = dict(online, busy=True, last_status='Checking MusicBrainz in background · local match active')
+        else:
+            online = dict(online, busy=False)
+        payload = dict(
+            message=message,
+            manual_override=self.held,
+            paused_remaining_s=pause_remaining_s(),
+            online=online,
+            updated=time.time(),
+            pid=os.getpid(),
+            **extra,
+        )
+        write(STATE, payload)
 
     def observe_manual(self):
-        current=exchange('get_last_loaded_preset:output')
-        if not current: raise RuntimeError('No live preset readback')
-        receipt=read(MANUAL,{})
-        explicit=False
+        current = exchange('get_last_loaded_preset:output')
+        if not current:
+            raise RuntimeError('No live preset readback')
+        receipt = read(MANUAL, {})
+        explicit = False
         if receipt.get('id') and receipt['id'] != self.manual_id:
-            self.manual_id=receipt['id']
-            explicit=receipt.get('key') == self.key and receipt.get('preset') == current
-        self.manual_event=bool(self.key and ((self.observed is not None and current != self.observed) or explicit))
+            self.manual_id = receipt['id']
+            if receipt.get('action') == 'resume':
+                self.held = False
+                self.last = None
+                self.observed = current
+                self.manual_event = False
+                self._resume_requested = True
+                return current
+            explicit = receipt.get('key') == self.key and receipt.get('preset') == current
+        self.manual_event = bool(self.key and ((self.observed is not None and current != self.observed) or explicit))
         if self.manual_event:
-            self.held=True; self.last=None; self.before=None
-        self.observed=current
+            self.held = True
+            self.last = None
+            self.before = None
+        self.observed = current
         return current
 
     def restore(self):
         if self.before and self.last and not self.held:
             if exchange('get_last_loaded_preset:output') == self.last:
-                gain=exchange('get_property:output:limiter:0:outputGain')
-                apply(self.before['preset'],gain)
-                for prop,value in self.before['controls'].items():
-                    if prop != 'output:limiter:0:outputGain': exchange('set_property:'+prop+':'+value)
-        self.before=None; self.last=None
-        self.observed=exchange('get_last_loaded_preset:output')
+                gain = _parse_output_gain(exchange('get_property:output:limiter:0:outputGain'))
+                if gain is not None:
+                    apply(self.before['preset'], gain)
+                else:
+                    apply(self.before['preset'], None, require_limiter=False)
+                for prop, value in self.before['controls'].items():
+                    if prop != 'output:limiter:0:outputGain':
+                        exchange('set_property:' + prop + ':' + value)
+        self.before = None
+        self.last = None
+        self.observed = exchange('get_last_loaded_preset:output')
 
     def stop(self):
-        self.stopping=True
-        if hasattr(self,'audio_proc') and self.audio_proc:
-            try: self.audio_proc.terminate()
-            except Exception: pass
+        self.stopping = True
+        if hasattr(self, 'audio_proc') and self.audio_proc:
+            try:
+                self.audio_proc.terminate()
+            except Exception:
+                pass
         try:
-            with (RUNTIME/'easyeffects-qs.lock').open('w') as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX)
+            with (RUNTIME / 'easyeffects-qs.lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
                 self.observe_manual()
+                self._release_all_low_latency()
                 self.restore()
-                self.status('Stopped; song override retained' if self.held else 'Stopped; prior preset restored when still owned')
-        except Exception as e: self.status('Restore needs attention: '+str(e))
-        self.loop.quit(); return False
+                self.status(
+                    'Stopped; song override retained' if self.held
+                    else 'Stopped; prior preset restored when still owned'
+                )
+        except Exception as e:
+            self.status('Restore needs attention: ' + str(e))
+        self.loop.quit()
+        return False
 
     def event_tick(self):
-        self.pending=0
+        self.pending = 0
         self.tick()
         return False
 
     def tick(self):
         try:
-            with (RUNTIME/'easyeffects-qs.lock').open('w') as lock:
-                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (RUNTIME / 'easyeffects-qs.lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.update()
-        except BlockingIOError: pass  # The manual picker currently owns the action lock.
-        except Exception as e: self.status('Waiting: '+str(e))
+        except BlockingIOError:
+            pass  # The manual picker currently owns the action lock.
+        except Exception as e:
+            self.status('Waiting: ' + str(e))
         return True
 
-    def apply_target(self, name, reason, key, current, track=None):
-        target=json.loads(preset_path(name).read_text())['output']
-        if 'limiter#0' not in target: raise RuntimeError('Preset requires limiter#0')
-        if current!=name:
-            if self.before is None:
-                self.before=dict(preset=current,controls=controls(current))
-                write(STATE.parent/'before.json',self.before)
-            gain=exchange('get_property:output:limiter:0:outputGain')
-            self.last=name
+    def _trigger_musicbrainz_async(self, track, key):
+        mb = getattr(self, '_mb_client', None)
+        if mb is None or not hasattr(self, 'G'):
+            return
+        if mb.cached(track) is not None:
+            return
+        with self._mb_lock:
+            if self._mb_inflight_key == key:
+                return
+            self._mb_gen += 1
+            gen = self._mb_gen
+            self._mb_inflight_key = key
+            self._enrichment_busy = True
+
+        def worker():
             try:
-                apply(name,gain)
+                mb.lookup(track)
+            finally:
+                with self._mb_lock:
+                    if self._mb_gen == gen:
+                        self._mb_inflight_key = None
+                        self._enrichment_busy = False
+                if not getattr(self, 'stopping', False) and hasattr(self, 'G'):
+                    self.G.idle_add(lambda: (self.schedule(delay_ms=50), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _can_use_style_enrichment(self, device):
+        return bool(device.get('style_presets') or device.get('presets_catalog') or device.get('catalog'))
+
+    def _selection_scope(self, key, device):
+        dev_id = device.get('id', 'default')
+        mode = device.get('mode', '')
+        pool = device.get('pool', 'smart')
+        return (tuple(key) if isinstance(key, list) else key, dev_id, mode, pool)
+
+    def apply_target(self, name, reason, key, current, track=None, device=None, selection=None, is_fallback=False, record_before=True):
+        target = json.loads(preset_path(name).read_text())['output']
+        has_limiter = 'limiter#0' in target
+        if current != name:
+            if record_before and self.before is None:
+                self.before = dict(preset=current, controls=controls(current))
+                write(STATE.parent / 'before.json', self.before)
+            gain = _parse_output_gain(exchange('get_property:output:limiter:0:outputGain')) if has_limiter else None
+            self.last = name
+            try:
+                if has_limiter:
+                    apply(name, gain)
+                else:
+                    apply(name, None, require_limiter=False)
             except Exception:
                 self.restore()
                 raise
-        self.key=key
-        self.last=name
-        self.observed=name
-        extra=dict(track=track) if track else {}
-        self.status('Applied '+name+' — '+reason,preset=name,reason=reason,**extra)
+            self._last_auto_mono = time.monotonic()
+            if device is not None:
+                self._last_auto_scope = self._selection_scope(key, device)
+                self._last_auto_fallback = bool(is_fallback)
+        self.key = key
+        self.last = name
+        self.observed = name
+        extra = {}
+        if track:
+            extra['track'] = track
+        if device:
+            extra['device'] = dict(id=device.get('id', ''), name=device.get('name', ''), mode=device.get('mode', ''), pool=device.get('pool', 'smart'))
+        if selection:
+            extra['selection'] = selection
+        self.status('Applied ' + name + ' — ' + reason, preset=name, reason=reason, **extra)
 
     def update(self):
-        cfg=read(CONFIG,DEFAULT)
-        if run('systemctl','--user','is-active','astra-profiled.service').returncode == 0:
-            self.status('Paused: astra-profiled owns preset selection'); return
-        current=self.observe_manual()  # Before idle/restore: pause must not swallow a click.
-        tracks=self.tracks(cfg)
-        playing=[t for t in tracks if t['playing']]
+        raw_cfg = read(CONFIG, DEFAULT)
+        current_sink = route()
+        device, route_matched = resolve_device_profile(raw_cfg, current_sink)
+        active_cfg = dict(raw_cfg)
+        if device is not None:
+            active_cfg.update(device)
 
-        if len(playing)>1:
-            self.restore()
-            if self.key == ['osu','active']:
-                self.key=None; self.held=False
-            self.status('Paused: multiple players are playing')
+        if run('systemctl', '--user', 'is-active', 'astra-profiled.service').returncode == 0:
+            self.status('Paused: astra-profiled owns preset selection', sink=current_sink)
             return
 
-        if len(playing)==1:
-            t=playing[0]
-            key=track_key(t,self.key)
-            if key is None or ((not t['title'] or not t['artists']) and not file_preset(t,cfg)):
-                self.status('Waiting for metadata; song override retained'); return
-            changed=key != self.key
-            if changed:
-                self.key=key; self.held=False
+        current = self.observe_manual()  # Before idle/restore: pause must not swallow a click.
+
+        # Detect output device profile switch (e.g. HyperX P2 -> QCY H3 USB after wake/hotplug)
+        dev_id = device.get('id', '') if (route_matched and device) else ''
+        prev_active_dev = getattr(self, 'active_device', None)
+        device_changed = bool(dev_id and prev_active_dev and prev_active_dev != dev_id)
+        if device_changed:
+            self.before = None
+            self.last = None
+            self.held = False
+            self.override_device = None
+            if isinstance(self.key, list) and len(self.key) == 2 and self.key[0] == 'device':
+                self.key = None
+        if dev_id:
+            self.active_device = dev_id
+
+        # Clear per-song manual override when output device family changes (James Control parity)
+        prev_override_dev = getattr(self, 'override_device', None)
+        if self.held and dev_id and prev_override_dev and prev_override_dev != dev_id:
+            self.held = False
+            self.override_device = None
+        elif self.held and dev_id and not prev_override_dev:
+            self.override_device = dev_id
+
+        # Check timed pause (does not stop service, holds current preset until expiry/resume)
+        rem_s = pause_remaining_s()
+        if rem_s > 0:
+            self._release_all_low_latency()
+            mins = (rem_s - 1) // 60 + 1
+            self.status(f'Automatic paused · {mins} min left', preset=current, sink=current_sink)
+            return
+
+        # A per-device emulator selection owns the shared output during game audio.
+        # Keep the previous preset available for a paused player or an idle desktop.
+        ll_apps = raw_cfg.get('low_latency_apps')
+        graph = None
+        game_preset = emulator_preset(device) if route_matched and device else ''
+        if game_preset:
+            graph = self.check_audio_graph(ll_apps)
+        if graph and graph.emulator_session and game_preset in installed_presets():
+            self._release_all_low_latency()
+            key = ['emulator', dev_id, device.get('mode', ''), graph.emulator_session]
+            if key != self.key:
+                self.key = key
+                self.held = False
+                self.override_device = None
             if self.held:
-                self.status('Manual preset held until next song',track=t,preset=current); return
-            if cfg['route'] and route()!=cfg['route']:
-                self.restore(); self.status('Paused: different audio output'); return
-            if exchange('get_global_bypass') == '1':
-                self.status('Paused: EasyEffects bypassed'); return
-            if not changed and self.last == current:
-                self.status('Automatic preset active',track=t,preset=current); return
-            name,reason=select(t,cfg)
-            if not name: self.status('Unmapped song; keeping current preset',track=t); return
-            self.apply_target(name,reason,key,current,track=t)
+                self.status('Manual preset held for this emulator session', preset=current, sink=current_sink)
+            elif exchange('get_global_bypass') == '1':
+                self.status('Paused: EasyEffects bypassed', preset=current, sink=current_sink)
+            else:
+                self.apply_target(game_preset, 'Eden / Eglantine audio', key, current, device=device)
+            return
+        if self.key and self.key[0] == 'emulator':
+            if device and self.key[1] == dev_id and self.key[2] != device.get('mode', '') and self.last == current and not self.held:
+                previous = self.before['preset'] if self.before else device.get('fallback', '')
+                matching = resolve_mode_preset(previous, device, installed_presets())
+                if matching and (matching != previous or not self.before):
+                    self.before = dict(preset=matching, controls={})
+            self.restore()
+            current = self.observed or current
+            self.key = None
+            self.held = False
+            self.override_device = None
+
+        tracks = self.tracks(active_cfg)
+        playing = [t for t in tracks if t['playing']]
+
+        if len(playing) > 1:
+            self._release_all_low_latency()
+            self.restore()
+            if self.key == ['osu', 'active'] or (isinstance(self.key, list) and len(self.key) == 2 and self.key[0] == 'low_latency'):
+                self.key = None
+                self.held = False
+            self.status('Paused: multiple players are playing', preset=current, sink=current_sink)
             return
 
-        spatial_present=False; mpv_running=False
+        if len(playing) == 1:
+            self._release_all_low_latency()
+            t = recover_local_metadata(playing[0])
+            key = track_key(t, self.key)
+            if key is None or ((not t.get('title') or not t.get('artists')) and not file_preset(t, active_cfg)):
+                self.status(
+                    'Waiting for metadata; song override retained' if self.held
+                    else 'Waiting for metadata; song override retained',
+                    preset=current,
+                    sink=current_sink,
+                )
+                return
+
+            changed = key != self.key
+            if changed:
+                self.key = key
+                self.held = False
+                self.override_device = None
+
+            if self.held:
+                self.status('Manual preset held until next song', track=t, preset=current, sink=current_sink)
+                return
+
+            if not route_matched or device is None:
+                self.restore()
+                self.status('Paused: different audio output', track=t, preset=current, sink=current_sink)
+                return
+
+            if exchange('get_global_bypass') == '1':
+                self.status('Paused: EasyEffects bypassed', track=t, preset=current, sink=current_sink)
+                return
+
+            mb = getattr(self, '_mb_client', None)
+            online_enabled = bool(raw_cfg.get('online_lookup', True))
+            evidence = mb.cached(t) if (mb is not None and online_enabled) else None
+            avail = installed_presets() if (device.get('presets_catalog') or device.get('catalog') or device.get('mode')) else None
+            info = select_detailed(t, active_cfg, device=device, evidence=evidence, available_presets=avail)
+
+            # Non-blocking MusicBrainz background lookup when enabled and useful
+            if online_enabled and info.get('wants_online_lookup') and self._can_use_style_enrichment(device):
+                self._trigger_musicbrainz_async(t, key)
+
+            name = info['preset']
+            reason = info['reason']
+            selection_summary = dict(
+                preset=name,
+                reason=reason,
+                style=info.get('style'),
+                evidence_source=info.get('evidence_source', ''),
+                is_fallback=info.get('is_fallback', False),
+                device_id=device.get('id', ''),
+                device_name=device.get('name', ''),
+                sink=current_sink,
+            )
+
+            if not name:
+                self.status('Unmapped song; keeping current preset', track=t, preset=current, selection=selection_summary, sink=current_sink)
+                return
+
+            if not changed and self.last == current and name == current:
+                self.status('Automatic preset active', track=t, preset=current, reason=reason, selection=selection_summary, sink=current_sink)
+                return
+
+            # Anti-churn cooldown on same song+device+mode+pool (bypassed when refining from Daily fallback!)
+            scope = self._selection_scope(key, device)
+            cooldown_ms = int(raw_cfg.get('cooldown_ms', 120000))
+            last_scope = getattr(self, '_last_auto_scope', None)
+            last_fallback = getattr(self, '_last_auto_fallback', False)
+            last_mono = getattr(self, '_last_auto_mono', 0.0)
+            if (
+                not changed
+                and last_scope == scope
+                and current != name
+                and not (last_fallback and not info.get('is_fallback'))
+                and cooldown_ms > 0
+                and (time.monotonic() - last_mono) * 1000.0 < cooldown_ms
+            ):
+                self.status('Automatic preset active', track=t, preset=current, reason=reason, selection=selection_summary, sink=current_sink)
+                return
+
+            self.apply_target(
+                name, reason, key, current,
+                track=t, device=device, selection=selection_summary, is_fallback=info.get('is_fallback', False),
+            )
+            return
+
+        spatial_present = False
+        mpv_running = False
+        if ll_apps is None:
+            ll_apps = list(DEFAULT_LOW_LATENCY_APPS)
         if 'check_osu_active' in getattr(self, '__dict__', {}):
-            osu_active=self.check_osu_active()
+            ll_match = 'osu!' if self.check_osu_active() else ''
         else:
-            osu_active, spatial_present, mpv_running=self.check_audio_graph()
+            graph = graph or self.check_audio_graph(ll_apps)
+            ll_raw, spatial_present, mpv_running = graph.low_latency_app, graph.spatial_sink, graph.mpv_running
+            ll_match = 'osu!' if ll_raw is True else (ll_raw or '')
         if spatial_present and not mpv_running:
             self.cleanup_idle_spatial_sink()
-        osu_is_active=cfg.get('osu',True) and osu_active
+        ll_is_active = bool(active_cfg.get('osu', True) and ll_match)
 
-        if osu_is_active:
-            key=['osu','active']
-            changed=self.key != key
+        if ll_is_active:
+            is_osu_match = any(t in ll_match.lower() for t in OSU_TOKENS)
+            key = ['osu', 'active'] if is_osu_match else ['low_latency', ll_match.lower()]
+            changed = self.key != key
             if changed:
-                self.key=key; self.held=False
+                self.key = key
+                self.held = False
+                self.override_device = None
             if self.held:
-                self.status('Manual preset held for osu!',preset=current); return
-            if cfg['route'] and route()!=cfg['route']:
-                self.restore(); self.status('Paused: different audio output'); return
+                self._release_all_low_latency()
+                self.status(f'Manual preset held for {ll_match}', preset=current, sink=current_sink, low_latency_active_app=ll_match)
+                return
+            if not route_matched or device is None:
+                self._release_all_low_latency()
+                self.restore()
+                self.status('Paused: different audio output', preset=current, sink=current_sink)
+                return
+            avail = installed_presets() if (device.get('presets_catalog') or device.get('catalog') or device.get('mode')) else None
+            raw_ll_preset = (device.get('low_latency_preset') or '').strip()
+            if not raw_ll_preset:
+                raw_ll_preset = (active_cfg.get('osu_preset') or 'astra-osu').strip()
+            target_preset = (
+                raw_ll_preset if raw_ll_preset in ('__bypass__', '__direct__')
+                else resolve_mode_preset(raw_ll_preset, device, avail)
+            )
+            ll_quantum = int(device.get('low_latency_quantum') or raw_cfg.get('low_latency_quantum') or 0)
+            ll_rate = int(device.get('low_latency_rate') or raw_cfg.get('low_latency_rate') or 0)
+            self._activate_low_latency_rate(ll_rate)
+            self._activate_low_latency_quantum(ll_quantum)
+            notes = []
+            if ll_quantum > 0:
+                notes.append(f'Q={ll_quantum}')
+            if ll_rate > 0:
+                notes.append(f'{ll_rate // 1000:g}kHz' if ll_rate % 1000 == 0 else f'{ll_rate / 1000:.1f}kHz')
+            q_note = (' · ' + ' · '.join(notes)) if notes else ''
+            if target_preset == '__direct__':
+                self._release_low_latency_bypass()
+                self._activate_low_latency_direct(ll_apps, current_sink)
+                self.key = key
+                self.status(
+                    f'Direct-to-hardware low latency — {ll_match}{q_note}',
+                    preset=current,
+                    reason=f'{ll_match} direct hardware route',
+                    low_latency_active_app=ll_match,
+                    low_latency_quantum_active=int(getattr(self, 'll_quantum_owned', 0) or 0),
+                    low_latency_rate_active=int(getattr(self, 'll_rate_owned', 0) or 0),
+                    sink=current_sink,
+                )
+                return
+            self._release_low_latency_direct()
+            if target_preset == '__bypass__':
+                self._activate_low_latency_bypass()
+                self.key = key
+                self.status(
+                    f'Low-latency bypass active — {ll_match}{q_note}',
+                    preset=current,
+                    reason=f'{ll_match} low-latency policy',
+                    low_latency_active_app=ll_match,
+                    low_latency_quantum_active=int(getattr(self, 'll_quantum_owned', 0) or 0),
+                    low_latency_rate_active=int(getattr(self, 'll_rate_owned', 0) or 0),
+                    sink=current_sink,
+                )
+                return
+            self._release_low_latency_bypass()
             if exchange('get_global_bypass') == '1':
-                self.status('Paused: EasyEffects bypassed'); return
-            target_preset=cfg.get('osu_preset') or 'astra-osu'
-            if not changed and self.last == current:
-                self.status('Applied '+target_preset+' — osu! active audio',preset=current,reason='osu! active audio'); return
-            self.apply_target(target_preset,'osu! active audio',key,current)
+                self.status('Paused: EasyEffects bypassed', preset=current, sink=current_sink)
+                return
+            reason = f'{ll_match} active audio{q_note}'
+            if not changed and self.last == current and current == target_preset:
+                self.status(
+                    'Applied ' + target_preset + ' — ' + reason,
+                    preset=current,
+                    reason=reason,
+                    low_latency_active_app=ll_match,
+                    low_latency_quantum_active=int(getattr(self, 'll_quantum_owned', 0) or 0),
+                    low_latency_rate_active=int(getattr(self, 'll_rate_owned', 0) or 0),
+                    sink=current_sink,
+                )
+                return
+            self.apply_target(target_preset, reason, key, current, device=device)
             return
 
-        # Leaving osu! must always restore the prior preset before adopting any
-        # background paused player, otherwise osu!'s preset sticks permanently.
-        if self.key == ['osu','active']:
+        # Leaving low-latency mode (osu! or any user low-latency app) must always
+        # release forced quantum/rate/bypass/direct-link and restore the prior preset
+        # before adopting any background paused player, otherwise low-latency settings stick.
+        self._release_all_low_latency()
+        if self.key == ['osu', 'active'] or (isinstance(self.key, list) and len(self.key) == 2 and self.key[0] == 'low_latency'):
             self.restore()
-            self.key=None
-            self.held=False
+            self.key = None
+            self.held = False
+            self.override_device = None
 
-        if not playing and len(tracks)==1:
-            paused_key=track_key(tracks[0],self.key)
+        if not playing and len(tracks) == 1:
+            paused_key = track_key(tracks[0], self.key)
             if paused_key is not None and paused_key != self.key:
-                self.key=paused_key
-                self.held=self.manual_event
-                self.last=None
-        paused_same=(not playing and len(tracks)==1 and track_key(tracks[0],self.key) == self.key)
+                self.key = paused_key
+                self.held = self.manual_event
+                self.last = None
+        paused_same = (not playing and len(tracks) == 1 and track_key(tracks[0], self.key) == self.key)
         if not paused_same:
             self.restore()
-        self.status('Manual preset held through pause/interruption' if self.held else
-                    'Waiting for playback')
+            if self.observed:
+                current = self.observed
+
+        resume_req = getattr(self, '_resume_requested', False)
+        self._resume_requested = False
+
+        # Auto-switch to the active device's Daily baseline when output device changes
+        # or another device's preset is still loaded (covers games, browsers & all apps).
+        if (
+            not paused_same
+            and raw_cfg.get('device_baseline', True)
+            and route_matched
+            and device is not None
+            and raw_cfg.get('devices')
+        ):
+            avail = installed_presets() if (device.get('presets_catalog') or device.get('catalog') or device.get('mode')) else None
+            target_daily = device_daily_preset(device, CONFIG.parent, avail)
+            dev_key = ['device', dev_id]
+            other_dev_preset = (
+                False if current == target_daily
+                else preset_belongs_to_other_device(current, device, raw_cfg, CONFIG.parent, avail)
+            )
+            manual_on_this_device = bool(self.held and (not self.override_device or self.override_device == dev_id))
+            if target_daily and not manual_on_this_device:
+                should_apply = (
+                    device_changed
+                    or other_dev_preset
+                    or resume_req
+                    or (self.key == dev_key and current != target_daily)
+                )
+                if should_apply:
+                    if exchange('get_global_bypass') == '1':
+                        self.status('Paused: EasyEffects bypassed', preset=current, sink=current_sink)
+                        return
+                    reason = (
+                        'Output device switched · Daily baseline' if device_changed
+                        else 'Switched from another device preset · Daily baseline' if other_dev_preset
+                        else 'Device Daily baseline'
+                    )
+                    dev_name = device.get('name') or dev_id
+                    selection_summary = dict(
+                        preset=target_daily,
+                        reason=reason,
+                        style=None,
+                        evidence_source='Device baseline',
+                        is_fallback=True,
+                        device_id=dev_id,
+                        device_name=dev_name,
+                        sink=current_sink,
+                    )
+                    self.apply_target(
+                        target_daily, reason, dev_key, current,
+                        device=device, selection=selection_summary, is_fallback=True,
+                        record_before=not (device_changed or other_dev_preset),
+                    )
+                    return
+                if current == target_daily and self.key is None:
+                    self.key = dev_key
+                    self.last = target_daily
+                    self.observed = target_daily
+
+        if self.held and isinstance(self.key, list) and len(self.key) == 2 and self.key[0] == 'device':
+            dev_name = (device.get('name') if device else '') or dev_id or 'current output'
+            msg = f'Manual preset held on {dev_name}'
+        elif self.held:
+            msg = 'Manual preset held through pause/interruption'
+        elif isinstance(self.key, list) and len(self.key) == 2 and self.key[0] == 'device' and device:
+            msg = f"Device baseline active · {device.get('name') or dev_id}"
+        else:
+            msg = 'Waiting for playback'
+        self.status(msg, preset=current, sink=current_sink)
+
+
+def _find_or_create_device_entry(cfg, device_id):
+    devices = cfg.setdefault('devices', [])
+    for d in devices:
+        if d.get('id') == device_id:
+            return d
+    raise ValueError(f'Unknown device profile: {device_id}')
+
+
+def _slugify(text):
+    slug = re.sub(r'[^a-z0-9]+', '-', (text or '').casefold()).strip('-')
+    return slug[:48] or 'device'
+
+
+def _build_status_payload(cfg):
+    state = read(STATE, {})
+    current_sink = route()
+    active_dev, matched = resolve_device_profile(cfg, current_sink)
+    avail = installed_presets()
+    live_preset = state.get('preset', '')
+    try:
+        live_preset = exchange('get_last_loaded_preset:output') or live_preset
+    except Exception:
+        pass
+
+    devices_meta = []
+    for d in cfg.get('devices') or ():
+        entries = load_catalog_entries(d, CONFIG.parent, avail)
+        collections = sorted({e.get('category', '') for e in entries if e.get('category') and not e.get('archived')})
+        devices_meta.append(dict(
+            id=d.get('id', ''),
+            name=d.get('name', d.get('id', '')),
+            match_prefixes=d.get('match_prefixes', []),
+            fallback=d.get('fallback', ''),
+            emulator_preset=emulator_preset(d),
+            low_latency_preset=d.get('low_latency_preset', ''),
+            low_latency_quantum=int(d.get('low_latency_quantum') or 0),
+            low_latency_rate=int(d.get('low_latency_rate') or 0),
+            mode=d.get('mode', ''),
+            mode_labels=d.get('mode_labels', {}),
+            pool=d.get('pool', 'smart'),
+            pool_prefer=bool(d.get('pool_prefer', False)),
+            style_presets=d.get('style_presets', {}),
+            has_catalog=bool(entries),
+            catalog_count=len(entries),
+            collections=collections,
+            remembered_songs_count=len(d.get('remembered_songs') or {}),
+            remembered_artists_count=len(d.get('remembered_artists') or {}),
+        ))
+
+    track = state.get('track') or {}
+    can_remember_song = bool(track.get('title') and track.get('artists') and active_dev and live_preset)
+    can_remember_artist = bool(track.get('artists') and active_dev and live_preset)
+    song_remembered = False
+    artist_remembered = False
+    if active_dev and track:
+        skey = song_choice_key(track)
+        akey = artist_choice_key(track)
+        song_remembered = skey in (active_dev.get('remembered_songs') or {})
+        artist_remembered = bool(akey and akey in (active_dev.get('remembered_artists') or {}))
+
+    mb_summary = MusicBrainzClient().status_summary()
+    if state.get('online', {}).get('busy'):
+        mb_summary['busy'] = True
+        mb_summary['last_status'] = state['online'].get('last_status', mb_summary['last_status'])
+    else:
+        mb_summary['busy'] = False
+
+    out = dict(state)
+    out.update(
+        enabled=run('systemctl', '--user', 'is-enabled', UNIT).returncode == 0,
+        running=run('systemctl', '--user', 'is-active', UNIT).returncode == 0,
+        current_sink=current_sink,
+        current_preset=live_preset,
+        route_matched=matched,
+        active_device_id=active_dev.get('id', '') if active_dev else '',
+        active_device_name=active_dev.get('name', '') if active_dev else '',
+        paused_remaining_s=pause_remaining_s(),
+        can_remember_song=can_remember_song,
+        can_remember_artist=can_remember_artist,
+        song_remembered=song_remembered,
+        artist_remembered=artist_remembered,
+        devices=devices_meta,
+        available_sinks=list_hardware_sinks(),
+        low_latency_apps=list(cfg.get('low_latency_apps') if cfg.get('low_latency_apps') is not None else DEFAULT_LOW_LATENCY_APPS),
+        running_audio_apps=list_running_audio_apps(
+            cfg.get('low_latency_apps') if cfg.get('low_latency_apps') is not None else DEFAULT_LOW_LATENCY_APPS
+        ),
+        low_latency_quantums=list(ALLOWED_LL_QUANTUMS),
+        styles=list(STYLES),
+        pools=[dict(id=pid, label=plabel) for pid, plabel in POOLS],
+        musicbrainz=mb_summary,
+        config=cfg,
+    )
+    return out
+
+
+def _ensure_devices_initialized(cfg):
+    if cfg.get('devices'):
+        return
+    # Promote legacy top-level config into a default device profile when user mutates device prefs
+    dev = dict(
+        id='default',
+        name='Default output',
+        match_prefixes=[cfg['route']] if cfg.get('route') else ['*'],
+        fallback=cfg.get('fallback', ''),
+        inherit_top_level=True,
+        style_presets={},
+        remembered_songs={},
+        remembered_artists={},
+        pool='smart',
+        pool_prefer=False,
+    )
+    cfg['devices'] = [dev]
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['status','enable','disable','run','set','set-osu-preset','explain'])
-    p.add_argument('values',nargs='*'); a=p.parse_args()
-    cfg=read(CONFIG,DEFAULT)
-    if a.action=='status':
-        state=read(STATE,{})
-        print(json.dumps(dict(**state,enabled=run('systemctl','--user','is-enabled',UNIT).returncode==0,
-            running=run('systemctl','--user','is-active',UNIT).returncode==0,config=cfg),ensure_ascii=False)); return
-    if a.action=='set-osu-preset':
-        preset=a.values[0]
-        preset_path(preset)
-        cfg['osu_preset']=preset; write(CONFIG,cfg)
-        if run('systemctl','--user','is-active',UNIT).returncode==0:
-            r=run('systemctl','--user','restart',UNIT)
-            if r.returncode: raise RuntimeError(r.stderr)
-        return
-    if a.action=='set':
-        key,value=a.values
-        if key in ('spotify','jukebox','mpv','osu','artists','genres'):
-            if value not in ('true','false'): raise ValueError('Expected true/false')
-            cfg[key]=value=='true'
-        elif key in ('osu_preset','osu-preset'):
-            preset_path(value)
-            cfg['osu_preset']=value
-        else: raise ValueError('Unknown switch')
-        write(CONFIG,cfg)
-        if run('systemctl','--user','is-active',UNIT).returncode==0:
-            r=run('systemctl','--user','restart',UNIT)
-            if r.returncode: raise RuntimeError(r.stderr)
-        return
-    if a.action in ('enable','disable'):
-        if a.action=='enable':
-            if not CONFIG.exists(): raise RuntimeError('Configure song rules and baseline first: '+str(CONFIG))
-            preset_path(cfg['fallback'])
-        r=run('systemctl','--user',a.action,'--now',UNIT)
-        if r.returncode: raise RuntimeError(r.stderr)
-        return
-    if a.action=='explain':
-        artist,title=a.values
-        print(json.dumps(select(dict(artists=[artist],title=title,genres=[]),cfg))); return
-    lock=(RUNTIME/'music-eq.lock').open('w')
-    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    watcher=Watcher(); watcher.loop.run()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action', choices=[
+        'status', 'enable', 'disable', 'run', 'set', 'set-osu-preset', 'explain',
+        'pause', 'resume', 'apply-now',
+        'remember-song', 'forget-song', 'remember-artist', 'forget-artist',
+        'add-device', 'remove-device', 'set-device-pref', 'set-style',
+        'add-low-latency-app', 'remove-low-latency-app',
+        'clear-cache', 'import-qcy-manifest',
+    ])
+    p.add_argument('values', nargs='*')
+    a = p.parse_args()
+    cfg = read(CONFIG, DEFAULT)
 
-if __name__=='__main__':
-    try: main()
-    except Exception as e: print(str(e),file=sys.stderr); sys.exit(1)
+    if a.action == 'status':
+        print(json.dumps(_build_status_payload(cfg), ensure_ascii=False))
+        return
+
+    if a.action == 'pause':
+        minutes = int(a.values[0]) if a.values else int(cfg.get('pause_minutes', 30))
+        set_timed_pause(minutes)
+        return
+
+    if a.action == 'resume':
+        clear_timed_pause()
+        return
+
+    if a.action == 'apply-now':
+        clear_timed_pause()
+        write(MANUAL, dict(id=time.time_ns(), action='resume'))
+        wake_service()
+        return
+
+    if a.action == 'clear-cache':
+        MusicBrainzClient().clear_cache()
+        wake_service()
+        return
+
+    if a.action == 'import-qcy-manifest':
+        manifest_path = Path(a.values[0]).expanduser()
+        out_path = Path(a.values[1]).expanduser()
+        entries = build_qcy_catalog_from_manifest(manifest_path)
+        write(out_path, entries)
+        print(json.dumps(dict(imported=len(entries), output=str(out_path))))
+        return
+
+    if a.action in ('remember-song', 'forget-song', 'remember-artist', 'forget-artist'):
+        state = read(STATE, {})
+        track = state.get('track') or {}
+        current_sink = route()
+        _ensure_devices_initialized(cfg)
+        active_dev, matched = resolve_device_profile(cfg, current_sink)
+        if not matched or not active_dev:
+            raise RuntimeError('No active device profile matched for current audio output')
+        dev = _find_or_create_device_entry(cfg, active_dev['id'])
+        if a.action in ('remember-song', 'forget-song'):
+            if not track.get('title') or not track.get('artists'):
+                raise RuntimeError('No playing song metadata to remember')
+            skey = song_choice_key(track)
+            songs = dev.setdefault('remembered_songs', {})
+            if a.action == 'forget-song':
+                songs.pop(skey, None)
+            else:
+                preset = a.values[0] if a.values else exchange('get_last_loaded_preset:output')
+                preset_path(preset)
+                songs[skey] = preset
+        else:
+            akey = artist_choice_key(track)
+            if not akey:
+                raise RuntimeError('No playing artist metadata to remember')
+            artists_map = dev.setdefault('remembered_artists', {})
+            if a.action == 'forget-artist':
+                artists_map.pop(akey, None)
+            else:
+                preset = a.values[0] if a.values else exchange('get_last_loaded_preset:output')
+                preset_path(preset)
+                artists_map[akey] = preset
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'add-device':
+        if len(a.values) < 3:
+            raise ValueError('Usage: add-device NAME SINK_PREFIX FALLBACK [ID]')
+        name, prefix, fallback = a.values[0].strip(), a.values[1].strip(), a.values[2].strip()
+        if not name:
+            raise ValueError('Device name required')
+        if fallback:
+            preset_path(fallback)
+        dev_id = _slugify(a.values[3] if len(a.values) >= 4 else name)
+        devices = cfg.setdefault('devices', [])
+        if any(d.get('id') == dev_id for d in devices):
+            raise ValueError(f'Device profile already exists: {dev_id}')
+        devices.append(dict(
+            id=dev_id,
+            name=name,
+            match_prefixes=[prefix] if prefix else ['*'],
+            fallback=fallback,
+            style_presets={},
+            remembered_songs={},
+            remembered_artists={},
+            pool='smart',
+            pool_prefer=False,
+        ))
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'remove-device':
+        dev_id = a.values[0]
+        devices = cfg.get('devices') or []
+        kept = [d for d in devices if d.get('id') != dev_id]
+        if len(kept) == len(devices):
+            raise ValueError(f'Unknown device profile: {dev_id}')
+        cfg['devices'] = kept
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'set-device-pref':
+        if len(a.values) < 3:
+            raise ValueError('Usage: set-device-pref DEVICE_ID KEY VALUE')
+        dev_id, key, value = a.values[0], a.values[1], a.values[2]
+        _ensure_devices_initialized(cfg)
+        dev = _find_or_create_device_entry(cfg, dev_id)
+        if key == 'fallback':
+            if value:
+                preset_path(value)
+            dev['fallback'] = value
+        elif key == 'emulator_preset':
+            mode = dev.get('mode') or 'default'
+            presets = dev.setdefault('emulator_presets', {})
+            if value:
+                preset_path(value)
+                presets[mode] = value
+            else:
+                presets.pop(mode, None)
+        elif key == 'low_latency_preset':
+            if value and value not in ('__bypass__', '__direct__'):
+                preset_path(value)
+            dev['low_latency_preset'] = value
+        elif key == 'low_latency_quantum':
+            q = int(value)
+            if q not in ALLOWED_LL_QUANTUMS:
+                raise ValueError(f'Unsupported quantum: {q}')
+            dev['low_latency_quantum'] = q
+        elif key == 'low_latency_rate':
+            r = int(value)
+            if r not in ALLOWED_LL_RATES:
+                raise ValueError(f'Unsupported sample rate: {r}')
+            dev['low_latency_rate'] = r
+        elif key == 'mode':
+            labels = dev.get('mode_labels') or {}
+            if value and labels and value not in labels:
+                raise ValueError(f'Unknown mode: {value}')
+            dev['mode'] = value
+            if dev.get('fallback'):
+                dev['fallback'] = resolve_mode_preset(dev['fallback'], dev, installed_presets())
+            if dev.get('low_latency_preset') and dev.get('low_latency_preset') not in ('__bypass__', '__direct__'):
+                dev['low_latency_preset'] = resolve_mode_preset(dev['low_latency_preset'], dev, installed_presets())
+        elif key == 'pool':
+            if value not in POOL_IDS and not value.startswith('collection:'):
+                raise ValueError(f'Unknown pool: {value}')
+            dev['pool'] = value
+        elif key == 'pool_prefer':
+            if value not in ('true', 'false'):
+                raise ValueError('Expected true/false')
+            dev['pool_prefer'] = value == 'true'
+        elif key == 'name':
+            if not value.strip():
+                raise ValueError('Name cannot be empty')
+            dev['name'] = value.strip()
+        elif key == 'prefix':
+            dev['match_prefixes'] = [value.strip()] if value.strip() else ['*']
+        else:
+            raise ValueError(f'Unknown device preference: {key}')
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'add-low-latency-app':
+        if not a.values or not a.values[0].strip():
+            raise ValueError('Usage: add-low-latency-app APP_NAME')
+        token = a.values[0].strip()
+        apps = list(cfg.get('low_latency_apps') if cfg.get('low_latency_apps') is not None else DEFAULT_LOW_LATENCY_APPS)
+        if not any(x.lower() == token.lower() for x in apps):
+            apps.append(token)
+        cfg['low_latency_apps'] = apps
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'remove-low-latency-app':
+        if not a.values or not a.values[0].strip():
+            raise ValueError('Usage: remove-low-latency-app APP_NAME')
+        token = a.values[0].strip().lower()
+        apps = list(cfg.get('low_latency_apps') if cfg.get('low_latency_apps') is not None else DEFAULT_LOW_LATENCY_APPS)
+        cfg['low_latency_apps'] = [x for x in apps if x.lower() != token]
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'set-style':
+        if len(a.values) < 2:
+            raise ValueError('Usage: set-style DEVICE_ID STYLE [PRESET]')
+        dev_id, style_name = a.values[0], a.values[1]
+        preset = a.values[2] if len(a.values) >= 3 else ''
+        if style_name not in STYLES:
+            raise ValueError(f'Unknown style: {style_name}')
+        _ensure_devices_initialized(cfg)
+        dev = _find_or_create_device_entry(cfg, dev_id)
+        sp = dev.setdefault('style_presets', {})
+        if not preset:
+            sp.pop(style_name, None)
+        else:
+            preset_path(preset)
+            sp[style_name] = preset
+        write(CONFIG, cfg)
+        wake_service()
+        return
+
+    if a.action == 'set-osu-preset':
+        preset = a.values[0]
+        preset_path(preset)
+        cfg['osu_preset'] = preset
+        write(CONFIG, cfg)
+        if run('systemctl', '--user', 'is-active', UNIT).returncode == 0:
+            r = run('systemctl', '--user', 'restart', UNIT)
+            if r.returncode:
+                raise RuntimeError(r.stderr)
+        return
+
+    if a.action == 'set':
+        key, value = a.values
+        if key in ('spotify', 'jukebox', 'mpv', 'osu', 'artists', 'genres', 'device_baseline', 'online_lookup'):
+            if value not in ('true', 'false'):
+                raise ValueError('Expected true/false')
+            cfg[key] = value == 'true'
+        elif key in ('osu_preset', 'osu-preset'):
+            preset_path(value)
+            cfg['osu_preset'] = value
+        elif key in ('pause_minutes', 'settle_ms', 'cooldown_ms', 'low_latency_quantum', 'low_latency_rate'):
+            num = int(value)
+            if key == 'low_latency_quantum':
+                if num not in ALLOWED_LL_QUANTUMS:
+                    raise ValueError(f'Unsupported quantum: {num}')
+            elif key == 'low_latency_rate':
+                if num not in ALLOWED_LL_RATES:
+                    raise ValueError(f'Unsupported sample rate: {num}')
+            elif num < 0 or (key == 'pause_minutes' and num <= 0):
+                raise ValueError('Invalid numeric setting')
+            cfg[key] = num
+        else:
+            raise ValueError('Unknown switch')
+        write(CONFIG, cfg)
+        if run('systemctl', '--user', 'is-active', UNIT).returncode == 0:
+            wake_service()
+        return
+
+    if a.action in ('enable', 'disable'):
+        if a.action == 'enable':
+            if not CONFIG.exists():
+                # Allow brand-new users to enable seamlessly with an empty modular config
+                # so Super+I reveals the device/preset onboarding builder immediately.
+                write(CONFIG, DEFAULT)
+                cfg = read(CONFIG, DEFAULT)
+            if cfg.get('fallback'):
+                preset_path(cfg['fallback'])
+        r = run('systemctl', '--user', a.action, '--now', UNIT)
+        if r.returncode:
+            raise RuntimeError(r.stderr)
+        return
+
+    if a.action == 'explain':
+        artist, title = a.values[0], a.values[1]
+        genre = a.values[2] if len(a.values) >= 3 else ''
+        current_sink = route()
+        dev, _ = resolve_device_profile(cfg, current_sink)
+        track = dict(artists=split_artists([artist]), title=title, genres=[genre] if genre else [])
+        mb = MusicBrainzClient()
+        ev = mb.cached(track) if cfg.get('online_lookup', True) else None
+        avail = installed_presets() if (dev and (dev.get('presets_catalog') or dev.get('catalog') or dev.get('mode'))) else None
+        info = select_detailed(track, cfg, device=dev or cfg, evidence=ev, available_presets=avail)
+        print(json.dumps([info['preset'], info['reason'], info], ensure_ascii=False))
+        return
+
+    lock = (RUNTIME / 'music-eq.lock').open('w')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    watcher = Watcher()
+    watcher.loop.run()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)

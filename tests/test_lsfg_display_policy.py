@@ -18,12 +18,12 @@ def evaluate(action, policy):
     ipc = shlex.split(argv[2])
     assert ipc[:2] == ['hyprctl','eval'] and len(ipc) == 3
     setup = '''
-local profiles={aoc={output="desc:AOC fixture",mode="1920x1080@144.0",vrr=POLICY,scale=1,position="0x0"}}
+local profiles={primary={output="desc:Display Primary fixture",mode="1920x1080@144.0",vrr=POLICY,scale=1,position="0x0"}}
 package.loaded.monitors=profiles
 local writes=0
 hl={
  monitor=function(p)
-  assert(p.output=="desc:AOC fixture", "peer display changed")
+  assert(p.output=="desc:Display Primary fixture", "peer display changed")
   assert(p.scale==1 and p.position=="0x0", "layout changed")
   writes=writes+1
   io.write(p.mode.."|"..p.vrr.."\\n")
@@ -31,12 +31,12 @@ hl={
  config=function() error("global configuration must remain untouched") end
 }
 '''.replace('POLICY',str(policy))
-    verify = '\nassert(writes==1);assert(profiles.aoc.mode=="1920x1080@144.0");assert(profiles.aoc.vrr=='+str(policy)+')\n'
+    verify = '\nassert(writes==1);assert(profiles.primary.mode=="1920x1080@144.0");assert(profiles.primary.vrr=='+str(policy)+')\n'
     return subprocess.check_output(['lua','-'],input=setup+ipc[2]+verify,text=True).strip()
 
 
 class DisplayPolicy(unittest.TestCase):
-    def test_enable_only_changes_aoc_and_preserves_saved_profile(self):
+    def test_enable_only_changes_primary_and_preserves_saved_profile(self):
         for policy in (-1,0,1,2,3):
             with self.subTest(policy=policy):
                 self.assertEqual(evaluate(0,policy),'1920x1080@120.0|0')

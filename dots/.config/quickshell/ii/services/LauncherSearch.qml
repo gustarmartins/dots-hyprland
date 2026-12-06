@@ -3,6 +3,7 @@ pragma Singleton
 import qs.modules.common
 import qs.modules.common.models
 import qs.modules.common.functions
+import "../modules/common/functions/MathEval.js" as MathEval
 import QtQuick
 import Qt.labs.folderlistmodel
 import Quickshell
@@ -153,13 +154,26 @@ Singleton {
         nonAppResultsTimer.stop();
         mathProc.pending = false;
         if (mathProc.running) mathProc.running = false;
+        if (!root.mathExpression) {
+            root.mathResult = "";
+            return;
+        }
+        const explicitMath = root.query.startsWith(Config.options.search.prefix.math);
+        const instant = MathEval.evaluate(root.mathExpression, !explicitMath);
+        if (instant !== null) {
+            root.mathResult = instant;
+            return;
+        }
         root.mathResult = "";
-        if (root.mathExpression) nonAppResultsTimer.restart();
+        nonAppResultsTimer.interval = explicitMath || /^\d/.test(root.query)
+            ? 200
+            : Math.min(450, Config.options.search.nonAppResultDelay || 450);
+        nonAppResultsTimer.restart();
     }
 
     Timer {
         id: nonAppResultsTimer
-        interval: Config.options.search.nonAppResultDelay
+        interval: 200
         onTriggered: mathProc.calculate()
     }
 
@@ -172,14 +186,14 @@ Singleton {
             pending = running;
             if (pending) return;
             expression = root.mathExpression;
-            command = ["qalc", "-t", expression];
+            command = ["qalc", "-t", MathEval.normalizeForQalc(expression)];
             running = true;
         }
         onExited: if (pending) Qt.callLater(calculate)
         stdout: SplitParser {
             onRead: data => {
                 if (mathProc.expression === root.mathExpression)
-                    root.mathResult = data;
+                    root.mathResult = data.trim();
             }
         }
     }

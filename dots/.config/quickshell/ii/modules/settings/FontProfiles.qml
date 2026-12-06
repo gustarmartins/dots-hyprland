@@ -82,8 +82,6 @@ ColumnLayout {
     function shortMonitorName(mon) {
         if (!mon) return "Monitor";
         const lbl = mon.label || mon.name || "Monitor";
-        if (/arzopa/i.test(lbl)) return "Arzopa";
-        if (/aoc/i.test(lbl)) return "AOC";
         return mon.name || lbl.split(" ")[0];
     }
 
@@ -994,7 +992,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                     iconName: "desktop_windows"
                     titleText: "RGB subpixel"
-                    badgeText: "Best for AOC"
+                    badgeText: "Best for RGB"
                     subtitleText: "Uses red/green/blue subpixels for maximum sharpness on standard desktop LCDs."
                     selected: !root.grayscaleSmoothing
                     enabled: !root.busy && !preview.running
@@ -1242,7 +1240,7 @@ ColumnLayout {
                 }
                 StyledText {
                     Layout.fillWidth: true
-                    text: "Use a denser Kitty size on large desktop displays (AOC) and a larger size on compact portable panels (Arzopa), without changing Hyprland display scale. Off stops all monitor overrides."
+                    text: "Use a denser Kitty size on large desktop displays and a larger size on compact portable panels, without changing Hyprland display scale. Off stops all monitor overrides."
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
                     color: Appearance.m3colors.m3onSurfaceVariant

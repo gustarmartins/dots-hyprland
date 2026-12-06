@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""Interactive remote unlock helper for dots-hyprland (ii-greeter + Hyprland + keyring).
+
+Intended to be invoked directly by the owner over an encrypted interactive SSH TTY
+(e.g. from Android Termux / Termux:Widget / Haven over Tailscale):
+
+    ssh -t <user>@<tailscale-ip> pc-unlock
+
+Security properties:
+  - Never stores, echoes, logs, or passes credentials on command-line argv or env vars.
+  - Requires a real interactive TTY for credential prompts (refuses piped/non-interactive input).
+  - Authenticates strictly through real Linux PAM:
+      * Post-reboot login (greetd / ii-greeter): official greetd-ipc(7) UNIX socket protocol.
+        Automatically unlocks gnome-keyring / kwallet5 via /etc/pam.d/greetd.
+      * In-session lock (Super+L / Quickshell WlSessionLock / hyprlock): verifies the caller's
+        password via libpam (system-local-login) before invoking `loginctl unlock-session`.
+      * Keyring-only (--keyring): unlocks `login.keyring` via `gnome-keyring-daemon --unlock`
+        over an anonymous stdin pipe and confirms Secret Service `Locked == false`.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import getpass
+import glob
+import json
+import os
+import pwd
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+THEME_JSON = Path("/var/cache/ii-greeter/theme.json")
+LAST_SESSION_JSON = Path("/var/cache/ii-greeter/state/last-session.json")
+KEYRING_OBJECT = "/org/freedesktop/secrets/collection/login"
+KEYRING_IFACE = "org.freedesktop.Secret.Collection"
+KEYRING_DEST = "org.freedesktop.secrets"
+MAX_GREETD_FRAME = 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# greetd-ipc(7) wire framing (native uint32 length prefix + UTF-8 JSON)
+# ---------------------------------------------------------------------------
+
+def greetd_send(sock: socket.socket, payload: dict[str, Any]) -> None:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    sock.sendall(struct.pack("=I", len(raw)) + raw)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("greetd IPC socket closed unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def greetd_recv(sock: socket.socket) -> dict[str, Any]:
+    hdr = _recv_exact(sock, 4)
+    (length,) = struct.unpack("=I", hdr)
+    if length == 0 or length > MAX_GREETD_FRAME:
+        raise ValueError(f"invalid greetd IPC frame length: {length}")
+    raw = _recv_exact(sock, length)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("unexpected non-object greetd IPC reply")
+    return data
+
+
+def greetd_call(sock: socket.socket, payload: dict[str, Any]) -> dict[str, Any]:
+    greetd_send(sock, payload)
+    return greetd_recv(sock)
+
+
+# ---------------------------------------------------------------------------
+# System / session inspection (read-only)
+# ---------------------------------------------------------------------------
+
+def run_out(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def user_bus_env(uid: int) -> dict[str, str]:
+    env = dict(os.environ)
+    rt = f"/run/user/{uid}"
+    env.setdefault("XDG_RUNTIME_DIR", rt)
+    bus_sock = Path(rt) / "bus"
+    if bus_sock.exists():
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+    return env
+
+
+def get_keyring_locked(uid: int) -> bool | None:
+    rc, out, _ = run_out(
+        ["busctl", "--user", "get-property", KEYRING_DEST, KEYRING_OBJECT, KEYRING_IFACE, "Locked"],
+        env=user_bus_env(uid),
+    )
+    if rc != 0:
+        return None
+    if out == "b false":
+        return False
+    if out == "b true":
+        return True
+    return None
+
+
+def list_logind_sessions() -> list[dict[str, str]]:
+    rc, out, _ = run_out(["loginctl", "list-sessions", "--no-legend"])
+    if rc != 0 or not out:
+        return []
+    sessions: list[dict[str, str]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        sid = parts[0]
+        rc2, props, _ = run_out([
+            "loginctl", "show-session", sid,
+            "-p", "Id", "-p", "Name", "-p", "User", "-p", "Seat",
+            "-p", "VTNr", "-p", "Type", "-p", "Class", "-p", "Desktop",
+            "-p", "Service", "-p", "State", "-p", "Active", "-p", "LockedHint",
+        ])
+        if rc2 != 0:
+            continue
+        info: dict[str, str] = {"Id": sid}
+        for pline in props.splitlines():
+            if "=" in pline:
+                k, v = pline.split("=", 1)
+                info[k] = v
+        sessions.append(info)
+    return sessions
+
+
+def get_qs_screen_locked(uid: int) -> bool | None:
+    env = user_bus_env(uid)
+    hypr_dir = Path(f"/run/user/{uid}/hypr")
+    if hypr_dir.is_dir():
+        sigs = sorted(
+            [p.name for p in hypr_dir.iterdir() if p.is_dir() and (p / ".socket.sock").exists()],
+            reverse=True,
+        )
+        if sigs:
+            env.setdefault("HYPRLAND_INSTANCE_SIGNATURE", sigs[0])
+    rc, out, _ = run_out(["qs", "-c", "ii", "ipc", "call", "lock", "isLocked"], env=env, timeout=2.5)
+    if rc != 0:
+        return None
+    low = out.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
+
+
+def is_hyprlock_running(username: str) -> bool:
+    rc, out, _ = run_out(["pgrep", "-u", username, "-x", "hyprlock"])
+    return rc == 0 and bool(out)
+
+
+def load_sessions_catalog() -> list[dict[str, Any]]:
+    try:
+        data = json.loads(THEME_JSON.read_text(encoding="utf-8"))
+        sessions = data.get("sessions")
+        if isinstance(sessions, list) and sessions:
+            return sessions
+    except Exception:
+        pass
+    return [{
+        "id": "hyprland",
+        "name": "Hyprland",
+        "cmd": ["/usr/bin/start-hyprland"],
+        "desktop": "Hyprland",
+        "type": "wayland",
+    }]
+
+
+def build_session_env(sess: dict[str, Any]) -> list[str]:
+    is_wayland = (sess.get("type") or "wayland") == "wayland"
+    desktop = sess.get("desktop") or "Hyprland"
+    env = [
+        f"XDG_SESSION_TYPE={'wayland' if is_wayland else 'x11'}",
+        f"XDG_SESSION_DESKTOP={desktop}",
+        f"XDG_CURRENT_DESKTOP={desktop}",
+        "XCURSOR_THEME=Bibata-Modern-Classic",
+        "XCURSOR_SIZE=24",
+    ]
+    if is_wayland:
+        env.extend([
+            "MOZ_ENABLE_WAYLAND=1",
+            "QT_QPA_PLATFORM=wayland;xcb",
+            "GDK_BACKEND=wayland,x11,*",
+            "ELECTRON_OZONE_PLATFORM_HINT=auto",
+        ])
+    return env
+
+
+def resolve_session(session_id: str | None) -> dict[str, Any]:
+    catalog = load_sessions_catalog()
+    wanted = session_id
+    if not wanted:
+        try:
+            saved = json.loads(LAST_SESSION_JSON.read_text(encoding="utf-8"))
+            wanted = saved.get("sessionId")
+        except Exception:
+            wanted = None
+    if wanted:
+        for item in catalog:
+            if item.get("id") == wanted or item.get("name", "").lower() == wanted.lower():
+                return item
+        if session_id:
+            avail = ", ".join(str(s.get("id")) for s in catalog)
+            raise SystemExit(f"error: unknown session '{session_id}' (available: {avail})")
+    return catalog[0]
+
+
+def collect_status(target_user: str) -> dict[str, Any]:
+    pw = pwd.getpwnam(target_user)
+    sessions = list_logind_sessions()
+    seat_user = next(
+        (s for s in sessions if s.get("Seat") == "seat0" and s.get("Class") == "user" and s.get("Name") == target_user),
+        None,
+    )
+    seat_greeter = next(
+        (s for s in sessions if s.get("Seat") == "seat0" and s.get("Class") == "greeter"),
+        None,
+    )
+    _, greetd_active, _ = run_out(["systemctl", "is-active", "greetd.service"])
+    _, greetd_enabled, _ = run_out(["systemctl", "is-enabled", "greetd.service"])
+    _, sddm_active, _ = run_out(["systemctl", "is-active", "sddm.service"])
+    _, ts_ip, _ = run_out(["tailscale", "ip", "-4"])
+    ts_ip = ts_ip.splitlines()[0] if ts_ip else ""
+
+    hyprlock = is_hyprlock_running(target_user) if seat_user else False
+    qs_locked = get_qs_screen_locked(pw.pw_uid) if (seat_user and os.getuid() == pw.pw_uid) else None
+    locked_hint = bool(seat_user and seat_user.get("LockedHint") == "yes")
+    screen_locked: bool | None
+    if not seat_user:
+        screen_locked = None
+    elif hyprlock or locked_hint or qs_locked is True:
+        screen_locked = True
+    elif qs_locked is False:
+        screen_locked = False
+    else:
+        screen_locked = None
+
+    keyring_locked = get_keyring_locked(pw.pw_uid) if os.getuid() == pw.pw_uid else None
+
+    if seat_user:
+        mode = "locked" if screen_locked is True else "desktop"
+    elif seat_greeter and seat_greeter.get("Name") == "greeter" and greetd_active == "active":
+        mode = "greetd"
+    elif seat_greeter and seat_greeter.get("Name") == "sddm" and sddm_active == "active":
+        mode = "sddm"
+    else:
+        mode = "no-graphical-session"
+
+    return {
+        "hostname": socket.gethostname(),
+        "tailscaleIp": ts_ip,
+        "user": target_user,
+        "mode": mode,
+        "seatUserSession": seat_user,
+        "seatGreeterSession": seat_greeter,
+        "screenLocked": screen_locked,
+        "qsLocked": qs_locked,
+        "hyprlockRunning": hyprlock,
+        "lockedHint": locked_hint,
+        "keyringLocked": keyring_locked,
+        "greetdActive": greetd_active or "unknown",
+        "greetdEnabled": greetd_enabled or "unknown",
+        "sddmActive": sddm_active or "unknown",
+        "availableSessions": [s.get("id") for s in load_sessions_catalog()],
+    }
+
+
+def print_status(st: dict[str, Any]) -> None:
+    print(f"Host:        {st['hostname']}" + (f" ({st['tailscaleIp']})" if st["tailscaleIp"] else ""))
+    print(f"State:       {st['mode']}")
+    print(f"Display Mgr: greetd={st['greetdActive']} ({st['greetdEnabled']}), sddm={st['sddmActive']}")
+    su = st["seatUserSession"]
+    if su:
+        print(
+            f"Seat0 User:  session {su.get('Id')} · {su.get('Name')} · "
+            f"{su.get('Desktop') or su.get('Type')} on tty{su.get('VTNr') or '?'}"
+        )
+        sl = st["screenLocked"]
+        sl_str = "LOCKED" if sl is True else ("unlocked" if sl is False else "unknown (use --screen if locked)")
+        print(f"Screen Lock: {sl_str}")
+    elif st["seatGreeterSession"]:
+        sg = st["seatGreeterSession"]
+        print(f"Seat0 Login: {sg.get('Name')} greeter on tty{sg.get('VTNr') or '?'} (session {sg.get('Id')})")
+    else:
+        print("Seat0:       no active graphical session")
+    kl = st["keyringLocked"]
+    kl_str = "LOCKED" if kl is True else ("unlocked" if kl is False else "unavailable / daemon stopped")
+    print(f"Keyring:     {kl_str}")
+    print(f"Sessions:    {', '.join(st['availableSessions'])}")
+
+
+# ---------------------------------------------------------------------------
+# Real Linux PAM password verification (ctypes -> libpam.so.0)
+# ---------------------------------------------------------------------------
+
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+PAM_ERROR_MSG = 3
+PAM_TEXT_INFO = 4
+PAM_SUCCESS = 0
+PAM_CONV_ERR = 19
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(_PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def pam_verify_password(username: str, password: str, service: str = "system-local-login") -> tuple[bool, str]:
+    libpam_name = ctypes.util.find_library("pam") or "/usr/lib/libpam.so.0"
+    libc_name = ctypes.util.find_library("c") or "libc.so.6"
+    libpam = ctypes.CDLL(libpam_name)
+    libc = ctypes.CDLL(libc_name)
+
+    calloc = libc.calloc
+    calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    calloc.restype = ctypes.c_void_p
+    strdup = libc.strdup
+    strdup.argtypes = [ctypes.c_char_p]
+    strdup.restype = ctypes.c_void_p
+
+    libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+    libpam.pam_start.restype = ctypes.c_int
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_acct_mgmt.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+    libpam.pam_strerror.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_strerror.restype = ctypes.c_char_p
+
+    pw_bytes = password.encode("utf-8")
+
+    def _conv(n_msg: int, msg_ptr: Any, resp_ptr: Any, _app_data: Any) -> int:
+        arr_void = calloc(n_msg, ctypes.sizeof(_PamResponse))
+        if not arr_void:
+            return PAM_CONV_ERR
+        arr = ctypes.cast(arr_void, ctypes.POINTER(_PamResponse))
+        for i in range(n_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style == PAM_PROMPT_ECHO_OFF:
+                arr[i].resp = ctypes.cast(strdup(pw_bytes), ctypes.c_char_p)
+            else:
+                arr[i].resp = None
+            arr[i].resp_retcode = 0
+        resp_ptr[0] = arr
+        return PAM_SUCCESS
+
+    conv = _PamConv(_CONV_FUNC(_conv), None)
+    handle = ctypes.c_void_p()
+    rc = libpam.pam_start(service.encode("utf-8"), username.encode("utf-8"), ctypes.byref(conv), ctypes.byref(handle))
+    if rc != PAM_SUCCESS:
+        return False, f"pam_start failed ({rc})"
+    try:
+        rc = libpam.pam_authenticate(handle, 0)
+        if rc != PAM_SUCCESS:
+            msg = libpam.pam_strerror(handle, rc)
+            return False, (msg.decode("utf-8", errors="replace") if msg else f"auth error {rc}")
+        rc_acct = libpam.pam_acct_mgmt(handle, 0)
+        if rc_acct != PAM_SUCCESS:
+            msg = libpam.pam_strerror(handle, rc_acct)
+            return False, (msg.decode("utf-8", errors="replace") if msg else f"account error {rc_acct}")
+        return True, "ok"
+    finally:
+        libpam.pam_end(handle, rc)
+
+
+# ---------------------------------------------------------------------------
+# Keyring unlock (in-memory stdin pipe, never argv / disk)
+# ---------------------------------------------------------------------------
+
+def unlock_keyring_with_secret(uid: int, secret: str) -> bool:
+    cur = get_keyring_locked(uid)
+    if cur is False:
+        return True
+
+    env = user_bus_env(uid)
+    ctrl_dir = f"/run/user/{uid}/keyring"
+    payload = (secret + "\n").encode("utf-8")
+
+    # Prefer non-disruptive in-place unlock against the running gnome-keyring-daemon first.
+    if Path(ctrl_dir).is_dir():
+        r = subprocess.run(
+            ["gnome-keyring-daemon", "--unlock", f"--control-directory={ctrl_dir}"],
+            input=payload,
+            capture_output=True,
+            check=False,
+            env=env,
+            timeout=10,
+        )
+        if r.returncode == 0:
+            time.sleep(0.15)
+            if get_keyring_locked(uid) is False:
+                return True
+
+    # Fallback when daemon is not yet initialized (e.g. fresh headless SSH boot): --daemonize --login
+    r2 = subprocess.run(
+        ["gnome-keyring-daemon", "--daemonize", "--login", "--replace"],
+        input=secret.encode("utf-8"),
+        capture_output=True,
+        check=False,
+        env=env,
+        timeout=10,
+    )
+    if r2.returncode == 0:
+        time.sleep(0.2)
+        if get_keyring_locked(uid) is False:
+            return True
+    return get_keyring_locked(uid) is False
+
+
+# ---------------------------------------------------------------------------
+# greetd worker (runs as `greeter` user via sudo; communicates over private pipe)
+# ---------------------------------------------------------------------------
+
+def _greeter_runtime_dir() -> Path:
+    pw = pwd.getpwnam("greeter")
+    return Path(f"/run/user/{pw.pw_uid}")
+
+
+def _find_greetd_sock(rt: Path) -> str:
+    sock_file = rt / "ii-greeter-sock"
+    if sock_file.is_file():
+        cand = sock_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if cand and os.path.exists(cand):
+            return cand
+    cands = sorted(glob.glob("/run/greetd-*.sock"), key=lambda p: os.path.getmtime(p), reverse=True)
+    for cand in cands:
+        if os.access(cand, os.R_OK | os.W_OK):
+            return cand
+    raise FileNotFoundError("could not find active GREETD_SOCK (is greetd / ii-greeter running on tty1?)")
+
+
+def _emit_worker(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _read_worker_line() -> dict[str, Any] | None:
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+
+def _greeter_qs_pids() -> list[int]:
+    rc, out, _ = run_out(["pgrep", "-u", "greeter", "-x", "quickshell"])
+    if rc != 0 or not out:
+        return []
+    return [int(tok) for tok in out.split() if tok.isdigit()]
+
+
+def _signal_pids(pids: list[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _exit_greeter_compositor(rt: Path, qs_pids: list[int]) -> None:
+    _signal_pids(qs_pids, signal.SIGCONT)
+    _signal_pids(qs_pids, signal.SIGTERM)
+    hypr_dir = rt / "hypr"
+    if hypr_dir.is_dir():
+        for entry in hypr_dir.iterdir():
+            if entry.is_dir() and (entry / ".socket.sock").exists():
+                env = dict(os.environ)
+                env["XDG_RUNTIME_DIR"] = str(rt)
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = entry.name
+                subprocess.run(
+                    ["/usr/bin/hyprctl", "dispatch", "exit"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=3,
+                )
+
+
+def run_greetd_worker(target_user: str, session_id: str | None, max_attempts: int = 3) -> int:
+    rt = _greeter_runtime_dir()
+    try:
+        sock_path = _find_greetd_sock(rt)
+        sess = resolve_session(session_id)
+    except Exception as exc:
+        _emit_worker({"event": "fatal", "message": str(exc)})
+        return 1
+
+    qs_pids = _greeter_qs_pids()
+    launched = False
+    mutated = False
+    _signal_pids(qs_pids, signal.SIGSTOP)
+    try:
+        for attempt in range(1, max_attempts + 1):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(30.0)
+            try:
+                sock.connect(sock_path)
+                # Clear ii-greeter's idle pending auth session so ours starts cleanly.
+                mutated = True
+                try:
+                    greetd_call(sock, {"type": "cancel_session"})
+                except Exception:
+                    pass
+
+                reply = greetd_call(sock, {"type": "create_session", "username": target_user})
+                while reply.get("type") == "auth_message":
+                    kind = reply.get("auth_message_type", "secret")
+                    text = reply.get("auth_message", "")
+                    if kind in ("info", "error"):
+                        _emit_worker({"event": "info", "kind": kind, "message": text})
+                        reply = greetd_call(sock, {"type": "post_auth_message_response"})
+                        continue
+                    _emit_worker({
+                        "event": "prompt",
+                        "kind": kind,
+                        "message": text,
+                        "attempt": attempt,
+                        "maxAttempts": max_attempts,
+                    })
+                    ans = _read_worker_line()
+                    if ans is None or ans.get("cancel"):
+                        try:
+                            greetd_call(sock, {"type": "cancel_session"})
+                        except Exception:
+                            pass
+                        _emit_worker({"event": "cancelled"})
+                        return 130
+                    resp_val = str(ans.get("response", ""))
+                    reply = greetd_call(sock, {"type": "post_auth_message_response", "response": resp_val})
+                    resp_val = ""
+
+                if reply.get("type") == "success":
+                    cmd = sess.get("cmd") or ["/usr/bin/start-hyprland"]
+                    env_list = build_session_env(sess)
+                    srep = greetd_call(sock, {"type": "start_session", "cmd": cmd, "env": env_list})
+                    if srep.get("type") != "success":
+                        desc = srep.get("description") or "greetd refused start_session"
+                        _emit_worker({"event": "fatal", "message": desc})
+                        return 1
+
+                    # Write marker strictly AFTER greetd accepts start_session so wrapper skips tuigreet.
+                    marker = rt / "ii-greeter-launched"
+                    marker.write_text("1\n", encoding="utf-8")
+                    try:
+                        tmp = LAST_SESSION_JSON.with_suffix(".json.tmp")
+                        tmp.write_text(
+                            json.dumps({"user": target_user, "sessionId": sess.get("id", "hyprland")}) + "\n",
+                            encoding="utf-8",
+                        )
+                        tmp.replace(LAST_SESSION_JSON)
+                    except OSError:
+                        pass
+
+                    launched = True
+                    _exit_greeter_compositor(rt, qs_pids)
+                    _emit_worker({"event": "launched", "session": sess.get("name", "Hyprland")})
+                    return 0
+
+                # Error reply
+                err_type = reply.get("error_type", "error")
+                desc = reply.get("description") or "Authentication failed"
+                try:
+                    greetd_call(sock, {"type": "cancel_session"})
+                except Exception:
+                    pass
+                if err_type == "auth_error" and attempt < max_attempts:
+                    _emit_worker({"event": "auth_retry", "message": desc, "attempt": attempt, "maxAttempts": max_attempts})
+                    continue
+                _emit_worker({"event": "auth_failed", "message": desc})
+                return 1
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    finally:
+        if not launched:
+            _signal_pids(qs_pids, signal.SIGCONT)
+            if mutated:
+                _emit_worker({"event": "needs_rearm"})
+    return 1
+
+
+def unlock_via_greetd(target_user: str, session_id: str | None) -> int:
+    sess = resolve_session(session_id)
+    print(f"Remote login to greetd (ii-greeter) -> {sess.get('name', 'Hyprland')} as {target_user}")
+    cmd = ["sudo", "-u", "greeter", sys.executable, os.path.abspath(__file__), "--_greetd-worker", "--user", target_user]
+    if session_id:
+        cmd.extend(["--session", session_id])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    launched = False
+    needs_rearm = False
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            ev = msg.get("event")
+            if ev == "info":
+                text = (msg.get("message") or "").strip()
+                if text:
+                    print(text, file=sys.stderr)
+            elif ev == "prompt":
+                raw_label = (msg.get("message") or "Password: ").strip()
+                label = f"{raw_label} " if raw_label.endswith(":") else f"{raw_label}: "
+                try:
+                    if msg.get("kind") == "visible":
+                        answer = input(label)
+                    else:
+                        answer = getpass.getpass(label)
+                except (KeyboardInterrupt, EOFError):
+                    print("", file=sys.stderr)
+                    proc.stdin.write(json.dumps({"cancel": True}) + "\n")
+                    proc.stdin.flush()
+                    break
+                proc.stdin.write(json.dumps({"response": answer}) + "\n")
+                proc.stdin.flush()
+                answer = ""
+            elif ev == "auth_retry":
+                print(f"Incorrect PIN/password ({msg['attempt']}/{msg['maxAttempts']}). Try again.", file=sys.stderr)
+            elif ev == "auth_failed":
+                print(f"Authentication failed: {msg.get('message', '')}", file=sys.stderr)
+            elif ev == "fatal":
+                print(f"Error: {msg.get('message', '')}", file=sys.stderr)
+            elif ev == "cancelled":
+                print("Cancelled.", file=sys.stderr)
+            elif ev == "needs_rearm":
+                needs_rearm = True
+            elif ev == "launched":
+                launched = True
+                print(f"Authenticated! Launching {msg.get('session', 'Hyprland')} on VT 1…")
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        try:
+            proc.stdin.write(json.dumps({"cancel": True}) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        rc = proc.wait(timeout=10)
+
+    if launched:
+        # Briefly confirm logind registers the user's seat0 graphical session.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            sessions = list_logind_sessions()
+            su = next(
+                (s for s in sessions if s.get("Seat") == "seat0" and s.get("Class") == "user" and s.get("Name") == target_user),
+                None,
+            )
+            if su:
+                kl = get_keyring_locked(pwd.getpwnam(target_user).pw_uid)
+                kr_note = " · keyring unlocked" if kl is False else (" · keyring still locked" if kl is True else "")
+                print(f"OK: session {su.get('Id')} active on tty{su.get('VTNr', '1')}{kr_note}.")
+                return 0
+            time.sleep(0.35)
+        print("Session handoff sent to greetd; run `pc-unlock --status` in a second to verify.")
+        return 0
+
+    if needs_rearm:
+        # Refresh ii-greeter cleanly so the primary display has a fresh PAM prompt ready at the desk.
+        subprocess.run(
+            ["sudo", "systemctl", "restart", "greetd.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return rc or 1
+
+
+# ---------------------------------------------------------------------------
+# In-session screen & keyring unlock flows
+# ---------------------------------------------------------------------------
+
+def require_tty() -> None:
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            "error: pc-unlock requires an interactive TTY (use `ssh -t <user>@<host> pc-unlock`).\n"
+            "Non-interactive piped input is refused by design so credentials are never scripted."
+        )
+
+
+def prompt_and_verify_pam(username: str, reason: str, max_attempts: int = 3) -> str:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            secret = getpass.getpass(f"{reason} — PIN/password for {username}: ")
+        except (KeyboardInterrupt, EOFError):
+            print("", file=sys.stderr)
+            raise SystemExit(130)
+        ok, err = pam_verify_password(username, secret)
+        if ok:
+            return secret
+        secret = ""
+        if attempt < max_attempts:
+            print(f"Incorrect PIN/password ({err}) [{attempt}/{max_attempts}].", file=sys.stderr)
+        else:
+            raise SystemExit(f"Authentication failed: {err}")
+    raise SystemExit(1)
+
+
+def unlock_in_session(st: dict[str, Any], force_screen: bool) -> int:
+    user = st["user"]
+    pw = pwd.getpwnam(user)
+    su = st["seatUserSession"]
+    assert su is not None
+    sid = su["Id"]
+
+    do_screen = force_screen or (st["screenLocked"] is True)
+    do_keyring = (st["keyringLocked"] is True)
+
+    if not do_screen and not do_keyring:
+        if st["screenLocked"] is None:
+            print(f"Desktop session {sid} is active (keyring unlocked), and Quickshell lock state could not be queried.")
+            print("If the screen is actually at Super+L, re-run: pc-unlock --screen")
+        else:
+            print(f"Already unlocked: session {sid} is active and login.keyring is unlocked.")
+        return 0
+
+    label = "Unlock desktop + keyring" if (do_screen and do_keyring) else ("Unlock desktop screen" if do_screen else "Unlock login.keyring")
+    secret = prompt_and_verify_pam(user, label)
+    try:
+        if do_screen:
+            r = subprocess.run(["sudo", "loginctl", "unlock-session", sid], capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                print(f"Warning: loginctl unlock-session {sid} returned {r.returncode}: {r.stderr.strip()}", file=sys.stderr)
+                return 1
+            time.sleep(0.25)
+            after_qs = get_qs_screen_locked(pw.pw_uid)
+            after_hl = is_hyprlock_running(user)
+            if after_qs is False and not after_hl:
+                print(f"OK: session {sid} screen unlocked.")
+            elif after_qs is True:
+                print(
+                    f"Sent logind Unlock to session {sid}, but Quickshell still reports locked "
+                    "(reload Quickshell once if running an older session).",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"Sent logind Unlock to session {sid}.")
+
+        if do_keyring or get_keyring_locked(pw.pw_uid) is True:
+            if unlock_keyring_with_secret(pw.pw_uid, secret):
+                print("OK: login.keyring unlocked (Locked = false).")
+            else:
+                print("Warning: PAM succeeded, but login.keyring still reports locked (different keyring password?).", file=sys.stderr)
+                return 1
+        return 0
+    finally:
+        secret = ""
+
+
+def unlock_keyring_only(user: str) -> int:
+    pw = pwd.getpwnam(user)
+    if get_keyring_locked(pw.pw_uid) is False:
+        print("OK: login.keyring is already unlocked (Locked = false).")
+        return 0
+    for attempt in range(1, 4):
+        try:
+            secret = getpass.getpass(f"Keyring PIN/password for {user}: ")
+        except (KeyboardInterrupt, EOFError):
+            print("", file=sys.stderr)
+            return 130
+        ok = unlock_keyring_with_secret(pw.pw_uid, secret)
+        secret = ""
+        if ok:
+            print("OK: login.keyring unlocked (Locked = false).")
+            return 0
+        if attempt < 3:
+            print(f"Could not unlock login.keyring [{attempt}/3]. Try again.", file=sys.stderr)
+    print("Failed to unlock login.keyring.", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    default_user = pwd.getpwuid(os.getuid()).pw_name
+    ap = argparse.ArgumentParser(
+        description="Interactively unlock dots-hyprland (greetd login, Super+L lock screen, or login.keyring) over SSH."
+    )
+    ap.add_argument("--status", action="store_true", help="Show current session, lock, DM, and keyring state (read-only).")
+    ap.add_argument("--json", action="store_true", help="Output --status as JSON.")
+    ap.add_argument("--keyring", action="store_true", help="Unlock login.keyring only (no desktop/DM change).")
+    ap.add_argument("--screen", action="store_true", help="Force in-session screen unlock prompt (after PAM verify).")
+    ap.add_argument("--session", default=None, help="Session ID to launch when logging in through greetd (e.g. hyprland, plasma).")
+    ap.add_argument("--user", default=default_user, help=f"Target username (default: {default_user}).")
+    ap.add_argument("--_greetd-worker", action="store_true", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    if args._greetd_worker:
+        return run_greetd_worker(args.user, args.session)
+
+    st = collect_status(args.user)
+    if args.status:
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            print_status(st)
+        return 0
+
+    require_tty()
+
+    if args.keyring:
+        return unlock_keyring_only(args.user)
+
+    mode = st["mode"]
+    if mode == "greetd":
+        return unlock_via_greetd(args.user, args.session)
+    if mode in ("locked", "desktop"):
+        return unlock_in_session(st, force_screen=args.screen)
+    if mode == "sddm":
+        print("PC is currently at SDDM (Xorg), which has no remote login IPC socket.")
+        print("After your next reboot, greetd (ii-greeter) handles full remote desktop login.")
+        print("Unlocking login.keyring over SSH instead so signing/secrets work now:")
+        return unlock_keyring_only(args.user)
+
+    print("No graphical session or greetd greeter detected on seat0.")
+    return unlock_keyring_only(args.user)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

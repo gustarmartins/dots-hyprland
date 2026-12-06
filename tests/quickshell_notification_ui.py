@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import runpy
+from PIL import Image
 
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
@@ -20,7 +21,7 @@ DBusGMainLoop(set_as_default=True)
 REPO = Path(__file__).resolve().parents[1]
 OUT = Path(tempfile.mkdtemp(prefix="notification-ui-", dir=os.environ.get("QS_AUDIT_OUTPUT")))
 SHELL = OUT / "config/quickshell/ii"
-shutil.copytree(REPO / "dots/.config/quickshell/ii", SHELL)
+shutil.copytree(Path(os.environ.get("QS_NOTIFICATION_QML_SOURCE", REPO / "dots/.config/quickshell/ii")), SHELL)
 # Keep startup and all service state in the disposable home.
 p = SHELL / "modules/common/Directories.qml"
 p.write_text(p.read_text().split("    // Cleanup on init")[0] + "}\n")
@@ -90,6 +91,7 @@ ApplicationWindow {
    return JSON.stringify({x:at.x,y:at.y,width:n.width,height:n.height,visible:n.visible,scale:n.scale,more:n.more});
   }
   function resize(width:int): void { root.width=width; }
+  function popups(enabled:bool): void { list.popup=enabled; }
  }
 }
 ''')
@@ -233,13 +235,37 @@ with log_path.open("w") as log:
         wait_for(lambda: card(styled)["expanded"])
         assert any("<strong>Task ready</strong>" in t["text"] for t in card(styled)["texts"])
         subprocess.run(["import", "-window", "root", str(OUT / "markdown.png")], env=env, check=True)
+        click("card", styled)
+        wait_for(lambda: not call("status")["list"])
+        call("popups", "true")
+        call("resize", 420)
+        results = runpy.run_path(str(SHELL / "scripts/memory_results.py"))
+        for scenario, value, tone in [('decreased', 512, 'GREEN'), ('increased', 2048, 'RED')]:
+            summary, body = results['describe']("recompress-run", {"zram_used":1024}, {"zram_used":value}, "", "completed")
+            native, memory = notify(summary, [], "Memory Tools", body=body)
+            time.sleep(.45)
+            for mode in ("compact", "expanded"):
+                if mode == "expanded":
+                    click("group")
+                wait_for(lambda: card(memory)["expanded"] == (mode == "expanded") and
+                         any(results[tone] in t['text'] and not t["truncated"] for t in card(memory)['texts']))
+                time.sleep(.35)
+                path = OUT / f'memory-{scenario}-{mode}.png'
+                subprocess.run(["import", "-window", "root", str(path)], env=env, check=True)
+                rgb = bytes.fromhex(results[tone].lstrip('#'))
+                with Image.open(path) as image:
+                    colors = image.convert('RGB').getcolors(image.width * image.height)
+                    matching = sum(n for n,c in colors if max(abs(c[i]-rgb[i]) for i in range(3)) <= 8)
+                    assert matching >= 4, (scenario, mode, matching)
+            iface.CloseNotification(native)
+            wait_for(lambda: not call("status")["cards"])
         errors = [line for line in log_path.read_text().splitlines() if any(s in line for s in
                   ("ERROR", "TypeError", "ReferenceError", "Binding loop", "Cannot assign"))]
         assert not errors, errors
         result = {"status": "passed", "checks": ["group expansion", "independent card expansion and collapse",
                   "wrapped summary and body", "visible default action label", "narrow width",
                   "group collapse resets cards", "default and named actions reach sender", "single notification expansion",
-                  "highlighted ellipsis hover", "full routed response and card-click session action", "rendered Markdown notification", "no QML errors"], "output": str(OUT)}
+                  "highlighted ellipsis hover", "full routed response and card-click session action", "rendered Markdown notification", "green and red memory deltas in compact and expanded popups", "no QML errors"], "output": str(OUT)}
         (OUT / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, indent=2))
     finally:

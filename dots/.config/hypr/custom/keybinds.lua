@@ -11,9 +11,9 @@ hl.bind("SUPER + SHIFT + O", hl.dsp.exec_cmd("$HOME/.local/bin/notes new"),
     { description = "Notes: Capture a quick note" })
 
 -- Keep the inherited code editor and color picker shortcuts.
-hl.bind("SUPER + CTRL + C", hl.dsp.exec_cmd("flatpak run com.danklinux.dankcalendar"),
+require("hyprland.dankcalendar").bind("SUPER + CTRL + C", hl.dsp.exec_cmd("flatpak run com.danklinux.dankcalendar"),
     { description = "Calendar: Open DankCalendar" })
-hl.bind("SUPER + CTRL + SHIFT + C", hl.dsp.exec_cmd("flatpak run com.danklinux.dankcalendar show --view agenda"),
+require("hyprland.dankcalendar").bind("SUPER + CTRL + SHIFT + C", hl.dsp.exec_cmd("flatpak run com.danklinux.dankcalendar show --view agenda"),
     { description = "Calendar: Open agenda view" })
 
 hl.bind("SUPER + F11", hl.dsp.exec_cmd("~/.config/hypr/custom/scripts/toggle-float.sh"),

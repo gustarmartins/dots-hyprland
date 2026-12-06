@@ -44,6 +44,8 @@ ColumnLayout {
         StyledText {
             text: root.title
             textFormat: Text.PlainText
+            style: ApplicationWindow.window?.glassBackdrop ? Text.Outline : Text.Normal
+            styleColor: root.cardColor
             font.pixelSize: 13
             font.weight: Font.DemiBold
             color: Appearance.m3colors.m3primary
@@ -53,6 +55,8 @@ ColumnLayout {
             visible: root.subtitle.length > 0
             text: "·  " + root.subtitle
             textFormat: Text.PlainText
+            style: ApplicationWindow.window?.glassBackdrop ? Text.Outline : Text.Normal
+            styleColor: root.cardColor
             font.pixelSize: 12
             color: Appearance.m3colors.m3onSurfaceVariant
             elide: Text.ElideRight
@@ -67,7 +71,7 @@ ColumnLayout {
         Layout.fillWidth: true
         implicitHeight: surfaceCol.implicitHeight + (root.nested ? 0 : 12)
         radius: root.nested ? 0 : 20
-        color: root.nested ? "transparent" : root.cardColor
+        color: root.nested ? "transparent" : Qt.alpha(root.cardColor, ApplicationWindow.window?.readingSurfaceOpacity ?? 1)
         border.width: 0
 
         ColumnLayout {

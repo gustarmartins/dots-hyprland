@@ -223,6 +223,11 @@ case "${EXPERIMENTAL_FILES_SCRIPT}" in
   *)source sdata/subcmd-install/3.files-legacy.sh;;
 esac
 
+# Normal updates retain custom/keybinds.lua. Upgrade the original pair only.
+if [[ "${SKIP_HYPRLAND}" != true && -f "${XDG_CONFIG_HOME}/hypr/hyprland/dankcalendar.lua" ]]; then
+  v python3 scripts/migrate-dankcalendar-shortcuts.py "${XDG_CONFIG_HOME}/hypr/custom/keybinds.lua"
+fi
+
 if [[ ! "$OS_GROUP_ID" == "fedora" && "${SKIP_FONTCONFIG}" != true ]]; then
   showfun install_google_sans_flex
   v install_google_sans_flex

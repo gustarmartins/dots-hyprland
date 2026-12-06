@@ -90,6 +90,20 @@ class Retention(unittest.TestCase):
             self.assertFalse(old.exists());self.assertTrue(current.exists())
             with self.assertRaises(library.StorageFull):self.store.enforce(incoming_bytes=3*MIB)
 
+    def test_fetch_and_prefetch_report_the_reserve_without_requesting_a_provider(self):
+        self.settings(limit=3000, reserve=16000)
+        for operation in ([], ['--prefetch', '12']):
+            with self.subTest(operation=operation), \
+                 patch.object(sys, 'argv', ['discover', '--output-dir', str(self.collection), *operation]), \
+                 patch.object(library.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 122*MIB})()), \
+                 patch.object(discovery, 'candidates', side_effect=AssertionError('provider queried under reserve')):
+                self.assertEqual(discovery.main(), 1)
+                status = library.read_json(library.STATE/'status.json', {})
+                self.assertIn('122 MiB free', status['message'])
+                self.assertIn('16,000 MiB required', status['message'])
+                self.assertNotIn('No more matching', status['message'])
+                self.assertFalse(status['busy'])
+
     def test_user_files_and_symlinks_never_pruned(self):
         user=self.collection/'my-photo.png';user.write_bytes(b'user bytes')
         outside=self.root/'outside.png';outside.write_bytes(b'x'*(2*MIB))
@@ -172,7 +186,7 @@ class Retention(unittest.TestCase):
             identity='queue'+str(len(saved)+1)
             path=self.original(identity,size=100000)
             saved.append(identity)
-            return library.read_json(self.store.metadata_path(identity),{}),False
+            return library.read_json(self.store.metadata_path(identity),{}), False, ''
         argv=['discover','--theme','mario','--prefetch','3','--output-dir',str(self.collection)]
         with patch.object(sys,'argv',argv),patch.object(discovery,'fetch_one',side_effect=fetch), \
              patch.object(discovery.subprocess,'run',side_effect=AssertionError('Prefetch tried to apply colors')):
@@ -323,6 +337,63 @@ class Retention(unittest.TestCase):
         self.assertIn(' | random | konachan | konachan-123 | 2560x1440 | ', lines[0])
         self.assertIn('url=https://konachan.net/post/show/123', lines[0])
         self.assertIn('file_url=https://konachan.net/image/abc/test.png injected pipe', lines[0])
+
+    def test_corrupt_and_zero_byte_queued_wallpapers_are_skipped_without_replacing_current(self):
+        current = self.original('current', current=True)
+        # 0-byte queued file (oldest fetchedAt)
+        empty_path = self.collection / 'mario-empty.jpg'
+        empty_path.write_bytes(b'')
+        library.atomic_json(self.store.metadata_path('empty'), dict(
+            id='empty', path=str(empty_path), theme='mario', label='Mario worlds',
+            width=1920, height=1080, fetchedAt=1, queued=True,
+        ))
+        # Truncated non-zero PNG queued file (second oldest fetchedAt)
+        corrupt_path = self.collection / 'mario-corrupt.png'
+        corrupt_path.write_bytes(b'\x89PNG\r\n\x1a\nnot-a-valid-png')
+        library.atomic_json(self.store.metadata_path('corrupt'), dict(
+            id='corrupt', path=str(corrupt_path), theme='mario', label='Mario worlds',
+            width=1920, height=1080, fetchedAt=2, queued=True,
+        ))
+        # Valid queued file (newest fetchedAt)
+        good_path = self.original('good', timestamp=3)
+        good_rec = library.read_json(self.store.metadata_path('good'), {})
+        good_rec['queued'] = True
+        library.atomic_json(self.store.metadata_path('good'), good_rec)
+
+        applied = []
+        def apply(command, **kwargs):
+            applied.append(command[-1])
+            self.settings(current=command[-1])
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(sys, 'argv', ['discover', '--theme', 'mario', '--output-dir', str(self.collection)]), \
+             patch.object(discovery, 'fetch_one', side_effect=AssertionError('should use valid queued entry')), \
+             patch.object(discovery.subprocess, 'run', side_effect=apply):
+            self.assertEqual(discovery.main(), 0)
+
+        self.assertEqual(applied, [str(good_path)])
+        self.assertFalse(corrupt_path.exists())
+        self.assertFalse(self.store.metadata_path('corrupt').exists())
+        self.assertEqual(library.read_json(library.STATE / 'current.json', {})['id'], 'good')
+        self.assertTrue(current.exists())
+
+    def test_switchwall_refuses_empty_or_corrupt_image_without_modifying_config(self):
+        current = self.original('current', current=True)
+        empty_path = self.collection / 'mario-zero.jpg'
+        empty_path.write_bytes(b'')
+        corrupt_path = self.collection / 'mario-bad.png'
+        corrupt_path.write_bytes(b'definitely not an image')
+        before = self.config.read_text()
+        env = os.environ.copy()
+        env.update(HOME=str(self.root), XDG_CONFIG_HOME=str(library.CONFIG),
+                   XDG_STATE_HOME=str(self.root / 'state'), XDG_CACHE_HOME=str(self.root / 'cache'))
+        switchwall = REPO / 'dots/.config/quickshell/ii/scripts/colors/switchwall.sh'
+        for bad in (empty_path, corrupt_path):
+            res = subprocess.run([str(switchwall), '--image', str(bad)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('Refusing to apply', res.stderr)
+            self.assertEqual(self.config.read_text(), before)
+            self.assertEqual(library.read_json(self.config, {})['background']['wallpaperPath'], str(current))
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

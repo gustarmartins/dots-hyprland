@@ -50,15 +50,15 @@ class ZramActorTests(unittest.TestCase):
         for layout in ('/usr/local/libexec/cryod-desktop', '/usr/lib/cryod-desktop'):
             for verb in ('writeback-bounded', 'writeback-pressure-bounded'):
                 with self.subTest(layout=layout, verb=verb):
-                    self.assertEqual(self.busy_label(verb, prefix=layout), 'CryoD writeback')
+                    self.assertEqual(self.busy_label(verb, prefix=layout), 'CryoD writeback PID 1234')
 
     def test_private_fdinfo_only_proves_a_helper_was_seen(self):
         self.assertEqual(self.busy_label('writeback-pressure-bounded', evidence=False),
-                         'CryoD writeback helper seen')
+                         'CryoD writeback PID 1234 (helper seen)')
 
     def test_same_command_from_a_terminal_keeps_terminal_attribution(self):
         self.assertEqual(self.busy_label('writeback-pressure-bounded', service=False),
-                         'this terminal (your login) writeback')
+                         'this terminal (your login) writeback PID 1234')
 
     def test_unverified_owner_stays_unknown(self):
         for changes in ({'uid':1000}, {'change_birth':True}, {'prefix':'/unverified'}):

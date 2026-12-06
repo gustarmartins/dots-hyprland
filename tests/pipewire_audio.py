@@ -53,7 +53,7 @@ class HelperTests(unittest.TestCase):
         card0 = self.root / 'asound/card0'
         card0.mkdir(parents=True)
         (card0 / 'eld#0.0').write_text(
-            'monitor_present\t1\neld_valid\t1\nmonitor_name\tARZOPA\nconnection_type\tHDMI\n'
+            'monitor_present\t1\neld_valid\t1\nmonitor_name\tHDMI-MONITOR\nconnection_type\tHDMI\n'
             'sad0_coding_type\t[0x1] LPCM\nsad0_channels\t2\n'
         )
         hw = helper.alsa_hardware_info(self.root / 'asound')

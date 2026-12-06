@@ -19,24 +19,30 @@ Singleton {
     signal brightnessChanged()
 
     property var ddcMonitors: []
-    readonly property list<BrightnessMonitor> monitors: Quickshell.screens.map(screen => monitorComp.createObject(root, {
-        screen
-    }))
+    readonly property list<BrightnessMonitor> monitors: Array.from(monitorInstances.instances)
+    Variants {
+        id: monitorInstances
+        model: Quickshell.screens
+        BrightnessMonitor {
+            required property ShellScreen modelData
+            screen: modelData
+        }
+    }
 
     function getMonitorForScreen(screen: ShellScreen): var {
-        return monitors.find(m => m.screen === screen);
+        return screen ? (monitors.find(m => m.screen === screen) ?? null) : null;
     }
 
     function increaseBrightness(): void {
-        const focusedName = Hyprland.focusedMonitor.name;
-        const monitor = monitors.find(m => focusedName === m.screen.name);
+        const focusedName = Hyprland.focusedMonitor?.name;
+        const monitor = monitors.find(m => m.screen && focusedName === m.screen.name);
         if (monitor)
             monitor.setBrightness(monitor.brightness + 0.05);
     }
 
     function decreaseBrightness(): void {
-        const focusedName = Hyprland.focusedMonitor.name;
-        const monitor = monitors.find(m => focusedName === m.screen.name);
+        const focusedName = Hyprland.focusedMonitor?.name;
+        const monitor = monitors.find(m => m.screen && focusedName === m.screen.name);
         if (monitor && monitor.brightness > 0) 
             monitor.setBrightness(monitor.brightness - 0.05);
         // Do not use a global CTM/gamma transform as a fake backlight.  It
@@ -46,7 +52,15 @@ Singleton {
 
     reloadableId: "brightness"
 
+    property bool detectPending: false
     onMonitorsChanged: {
+        detectPending = true;
+        Qt.callLater(detectMonitors);
+    }
+
+    function detectMonitors() {
+        if (!detectPending || ddcProc.running) return;
+        detectPending = false;
         ddcMonitors = [];
         ddcProc.running = true;
     }
@@ -55,10 +69,6 @@ Singleton {
         if (i >= monitors.length)
             return;
         monitors[i].initialize();
-    }
-
-    function ddcDetectFinished(): void {
-        initializeMonitor(0);
     }
 
     Process {
@@ -70,14 +80,17 @@ Singleton {
             onRead: data => {
                 if (data.startsWith("Display ")) {
                     const lines = data.split("\n").map(l => l.trim());
-                    root.ddcMonitors.push({
-                        name: lines.find(l => l.startsWith("DRM connector:")).split("-").slice(1).join('-'),
-                        busNum: lines.find(l => l.startsWith("I2C bus:")).split("/dev/i2c-")[1]
-                    });
+                    const connector = lines.find(l => l.startsWith("DRM connector:"))?.match(/card\d+-(.+)$/);
+                    const bus = lines.find(l => l.startsWith("I2C bus:"))?.match(/\/dev\/i2c-(\d+)$/);
+                    if (connector && bus)
+                        root.ddcMonitors.push({name: connector[1], busNum: bus[1]});
                 }
             }
         }
-        onExited: root.ddcDetectFinished()
+        onExited: {
+            if (root.detectPending) Qt.callLater(root.detectMonitors);
+            else root.initializeMonitor(0);
+        }
     }
 
     Process {
@@ -90,6 +103,7 @@ Singleton {
         required property ShellScreen screen
         property bool isDdc
         property string busNum
+        property string backlightDevice
         property int rawMaxBrightness: 100
         property real brightness
         property real brightnessMultiplier: 1.0
@@ -103,7 +117,7 @@ Singleton {
         }
 
         Behavior on multipliedBrightness {
-            enabled: monitor.animateChanges
+            enabled: monitor.ready && monitor.animateChanges
             NumberAnimation {
                 duration: 200
                 easing.type: Easing.BezierSpline
@@ -111,30 +125,47 @@ Singleton {
             }
         }
         onMultipliedBrightnessChanged: {
-            if (monitor.animationEnabled) syncBrightness();
-            else setTimer.restart();
+            if (monitor.ready) setTimer.restart();
         }
 
         function initialize() {
+            const index = root.monitors.indexOf(monitor);
+            if (!screen || index < 0) return;
+            const match = root.ddcMonitors.find(m => m.name === screen.name && !root.monitors.slice(0, index).some(mon => mon.busNum === m.busNum));
+            if (ready && isDdc && match && busNum === match.busNum) {
+                root.initializeMonitor(index + 1);
+                return;
+            }
+            setTimer.stop();
             monitor.ready = false;
-            const match = root.ddcMonitors.find(m => m.name === screen.name && !root.monitors.slice(0, root.monitors.indexOf(this)).some(mon => mon.busNum === m.busNum));
             isDdc = !!match;
             busNum = match?.busNum ?? "";
-            initProc.command = isDdc ? ["ddcutil", "-b", busNum, "getvcp", "10", "--brief"] : ["sh", "-c", `echo "a b c $(brightnessctl g) $(brightnessctl m)"`];
+            backlightDevice = "";
+            initProc.command = isDdc
+                ? ["ddcutil", "-b", busNum, "getvcp", "10", "--brief"]
+                : ["python3", Quickshell.shellPath("scripts/backlight-info.py"), screen.name,
+                   ...Quickshell.screens.map(s => s.name)];
             initProc.running = true;
         }
 
         readonly property Process initProc: Process {
             stdout: SplitParser {
                 onRead: data => {
-                    const [, , , current, max] = data.split(" ");
-                    monitor.rawMaxBrightness = parseInt(max);
-                    monitor.brightness = parseInt(current) / monitor.rawMaxBrightness;
+                    const fields = data.trim().split(/\s+/);
+                    if (monitor.isDdc ? fields.length !== 5 || fields[0] !== "VCP"
+                                      : fields.length !== 4 || fields[0] !== "BACKLIGHT") return;
+                    const current = Number(fields[fields.length - 2]);
+                    const maximum = Number(fields[fields.length - 1]);
+                    if (!Number.isInteger(maximum) || maximum <= 0 || !Number.isInteger(current) || current < 0 || current > maximum) return;
+                    if (!monitor.isDdc) monitor.backlightDevice = fields[1];
+                    monitor.rawMaxBrightness = maximum;
+                    monitor.brightness = current / maximum;
                     monitor.ready = true;
                 }
             }
             onExited: (exitCode, exitStatus) => {
-                initializeMonitor(root.monitors.indexOf(monitor) + 1);
+                const index = root.monitors.indexOf(monitor);
+                if (index >= 0) root.initializeMonitor(index + 1);
             }
         }
 
@@ -148,32 +179,28 @@ Singleton {
         }
 
         function syncBrightness() {
+            if (!ready || !screen || !Number.isFinite(multipliedBrightness)) return;
             const brightnessValue = Math.max(monitor.multipliedBrightness, 0);
             if (isDdc) {
                 const rawValueRounded = Math.max(Math.floor(brightnessValue * monitor.rawMaxBrightness), 1);
                 setProc.exec(["ddcutil", "-b", busNum, "setvcp", "10", rawValueRounded]);
-            } else {
+            } else if (backlightDevice) {
                 const valuePercentNumber = Math.floor(brightnessValue * 100);
                 let valuePercent = `${valuePercentNumber}%`;
                 if (valuePercentNumber == 0) valuePercent = "1"; // Prevent fully black
-                setProc.exec(["brightnessctl", "--class", "backlight", "s", valuePercent, "--quiet"])
+                setProc.exec(["brightnessctl", "--class", "backlight", "--device", backlightDevice, "s", valuePercent, "--quiet"]);
             }
         }
 
         function setBrightness(value: real): void {
+            if (!ready || !screen || !Number.isFinite(value)) return;
             value = Math.max(0, Math.min(1, value));
             monitor.brightness = value;
         }
 
         function setBrightnessMultiplier(value: real): void {
-            monitor.brightnessMultiplier = value;
+            if (Number.isFinite(value)) monitor.brightnessMultiplier = value;
         }
-    }
-
-    Component {
-        id: monitorComp
-
-        BrightnessMonitor {}
     }
 
     // Anti-flashbang
@@ -191,7 +218,7 @@ Singleton {
         Scope {
             id: screenScope
             required property var modelData
-            property string screenName: modelData.name
+            property string screenName: modelData?.name ?? ""
             property string screenshotPath: `${root.screenshotDir}/screenshot-${screenName}.png`
             Connections {
                 enabled: Config.options.light.antiFlashbang.enable && Appearance.m3colors.darkmode
@@ -229,7 +256,7 @@ Singleton {
                         Quickshell.execDetached(["rm", screenScope.screenshotPath]); // Cleanup
                         const lightness = lightnessCollector.text
                         const newMultiplier = root.brightnessMultiplierForLightness(parseFloat(lightness))
-                        Brightness.getMonitorForScreen(screenScope.modelData).setBrightnessMultiplier(newMultiplier)
+                        Brightness.getMonitorForScreen(screenScope.modelData)?.setBrightnessMultiplier(newMultiplier)
                     }
                 }
             }

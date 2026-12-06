@@ -31,6 +31,8 @@ GroupButton {
         value: root.visible && (root.Window.window?.visible ?? false)
         restoreMode: Binding.RestoreBindingOrValue
     }
+    property bool showDisclosure: false
+    property string compactStatusText: ""
     property string name: toggleModel?.name ?? ""
     readonly property string compactName: ({notifications: "Inbox", idleInhibitor: "Keep awake", onScreenKeyboard: "Keyboard", colorPicker: "Pick color", screenSnip: "Capture", antiFlashbang: "Anti-flash", tripleBuffer: "Buffer", darkMode: "Theme", directScanout: "Scanout", powerProfile: "Power", musicRecognition: "Identify", memoryCompact: "Compact", zramRecompress: "Recompress", zramWriteback: "Writeback", dropCaches: "Caches", vrr: "VRR"})[buttonData.type] ?? name
     readonly property string tileCategory: TileGrid.categoryOf(buttonData.type)
@@ -218,6 +220,12 @@ GroupButton {
                         wrapMode: root.holdBadgeText.length > 0 ? Text.NoWrap : Text.WordWrap
                         maximumLineCount: root.holdBadgeText.length > 0 ? 1 : 2
                     }
+                    MaterialSymbol {
+                        visible: root.showDisclosure && !root.editMode
+                        text: "chevron_right"
+                        color: root.colText
+                        iconSize: 14
+                    }
                     Rectangle {
                         objectName: "tileHoldBadge-" + root.buttonData.type
                         visible: root.holdBadgeText.length > 0 && !root.editMode && !holdOverlay.holding && !holdOverlay.showEarlyHint
@@ -282,7 +290,7 @@ GroupButton {
                     ? (Math.round(holdOverlay.progress * 100) + "%")
                     : holdOverlay.showEarlyHint
                         ? Translation.tr("Hold")
-                        : root.compactName
+                        : root.compactName + (root.compactStatusText ? "\n" + root.compactStatusText : "")
                 font.pixelSize: 11
                 font.weight: (holdOverlay.holding || holdOverlay.showEarlyHint) ? Font.DemiBold : Font.Normal
                 color: (holdOverlay.holding || holdOverlay.showEarlyHint) ? Appearance.m3colors.m3error : root.colText

@@ -149,6 +149,94 @@ ColumnLayout {
         RowLayout { id: slot; spacing: 8 }
     }
 
+    component SliderNumberRow: ColumnLayout {
+        id: srow
+        property string label: ""
+        property string description: ""
+        property int from: 0
+        property int to: 100
+        property int stepSize: 1
+        property int value: 0
+        property string suffix: ""
+        signal valueEdited(int next)
+        Layout.fillWidth: true
+        Layout.leftMargin: 12
+        Layout.rightMargin: 12
+        Layout.topMargin: 4
+        Layout.bottomMargin: 4
+        spacing: 6
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 2
+            StyledText {
+                Layout.fillWidth: true
+                text: srow.label
+                textFormat: Text.PlainText
+                font.pixelSize: 14
+                font.weight: Font.Medium
+                color: Appearance.m3colors.m3onSurface
+                wrapMode: Text.WordWrap
+            }
+            StyledText {
+                Layout.fillWidth: true
+                visible: srow.description.length > 0
+                text: srow.description
+                textFormat: Text.PlainText
+                font.pixelSize: 12
+                color: Appearance.m3colors.m3onSurfaceVariant
+                wrapMode: Text.WordWrap
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+            Slider {
+                id: srowSlider
+                Layout.fillWidth: true
+                Layout.minimumWidth: 120
+                implicitHeight: 32
+                from: srow.from
+                to: srow.to
+                stepSize: srow.stepSize
+                value: Math.max(srow.from, Math.min(srow.to, srow.value))
+                onMoved: srow.valueEdited(Math.round(value))
+                background: Rectangle {
+                    x: srowSlider.leftPadding
+                    y: srowSlider.topPadding + srowSlider.availableHeight / 2 - height / 2
+                    width: srowSlider.availableWidth
+                    height: 6
+                    radius: 3
+                    color: Appearance.m3colors.m3surfaceContainerHighest
+                    Rectangle {
+                        width: srowSlider.visualPosition * parent.width
+                        height: parent.height
+                        radius: 3
+                        color: Appearance.m3colors.m3primary
+                    }
+                }
+                handle: Rectangle {
+                    x: srowSlider.leftPadding + srowSlider.visualPosition * (srowSlider.availableWidth - width)
+                    y: srowSlider.topPadding + srowSlider.availableHeight / 2 - height / 2
+                    width: srowSlider.pressed ? 22 : 18
+                    height: srowSlider.pressed ? 22 : 18
+                    radius: width / 2
+                    color: Appearance.m3colors.m3primary
+                    border.width: 2
+                    border.color: Appearance.m3colors.m3surfaceContainerLow
+                }
+            }
+            EffectsSpinBox {
+                from: srow.from
+                to: srow.to
+                stepSize: srow.stepSize
+                value: srow.value
+                textFromValue: v => srow.suffix ? (String(v) + srow.suffix) : String(v)
+                valueFromText: t => Number(String(t).replace(/[^0-9-]/g, ""))
+                onValueModified: srow.valueEdited(value)
+            }
+        }
+    }
+
     property var draft: ({})
     property bool ready: false
     property bool dirty: false
@@ -278,7 +366,8 @@ ColumnLayout {
         subtitle: "Presets apply immediately · custom edits use Apply"
         icon: "auto_awesome"
         detailsLabel: "Fine-tune glass, atmosphere, geometry & saved looks"
-        detailsSummary: "Blur " + (root.draft.blur_size ?? 8) + "px (" + (root.draft.passes ?? 3) + " passes)  ·  Rounding "
+        detailsSummary: (root.draft.blur_variant === "acrylic" ? "Liquid Glass · " : "")
+            + "Blur " + (root.draft.blur_size ?? 8) + "px (" + (root.draft.passes ?? 3) + " passes)  ·  Rounding "
             + (root.draft.rounding ?? 18) + "px  ·  Opacity " + (root.draft.popup_opacity ?? 82) + "% / " + (root.draft.panel_opacity ?? 94) + "%"
         enabled: root.ready && !apply.running && !Config.writesPaused
 
@@ -301,6 +390,7 @@ ColumnLayout {
                     { displayName: "Minimal", icon: "eco", value: "light" },
                     { displayName: "Soft glass", icon: "balance", value: "balanced" },
                     { displayName: "Cinema", icon: "movie", value: "cinematic" },
+                    { displayName: "Liquid Glass", icon: "water_drop", value: "liquid_glass" },
                     { displayName: "Aurora", icon: "auto_awesome", value: "aurora" },
                     { displayName: "Custom", icon: "tune", value: "custom" }
                 ].concat(DesktopEffects.savedPresets.map(entry => ({
@@ -314,9 +404,66 @@ ColumnLayout {
         EffectToggleRow {
             objectName: "designBlur"
             text: "Background blur"
-            description: "Frosted glass blur behind translucent panels and popups."
+            description: "Frosted or Liquid Glass GPU blur behind translucent panels, windows and popups."
             checked: root.draft.blur === true
             onClicked: root.edit("blur", !checked)
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            Layout.topMargin: 2
+            Layout.bottomMargin: 4
+            spacing: 6
+            visible: root.draft.blur === true
+            StyledText {
+                text: "Compositor blur material"
+                font.pixelSize: 13
+                font.weight: Font.Medium
+                color: Appearance.m3colors.m3onSurface
+            }
+            StyledText {
+                Layout.fillWidth: true
+                text: "Hyprland GPU backdrop material over wallpapers and live apps. Liquid Glass (acrylic) bends live pixels through a curved lens."
+                font.pixelSize: 12
+                color: Appearance.m3colors.m3onSurfaceVariant
+                wrapMode: Text.WordWrap
+            }
+            ConfigSelectionArray {
+                objectName: "designBlurVariant"
+                enabled: root.draft.blur === true
+                currentValue: root.draft.blur_variant ?? "kawase"
+                options: [
+                    { displayName: "Classic frost", value: "kawase" },
+                    { displayName: "Liquid Glass", value: "acrylic" },
+                    { displayName: "Haze", value: "haze" },
+                    { displayName: "Prism", value: "prism" },
+                    { displayName: "Frost", value: "frost" },
+                    { displayName: "Water", value: "water" }
+                ]
+                onSelected: value => root.edit("blur_variant", value)
+            }
+        }
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 2
+            visible: root.draft.blur === true && root.draft.blur_variant === "acrylic"
+            SliderNumberRow {
+                objectName: "designLensRefraction"
+                label: "Lens refraction"
+                description: "Bends the view through the face and rounded edges. At 0 px, lines behind the glass stay straight."
+                from: 0; to: 48; stepSize: 2; suffix: " px"
+                value: root.draft.acrylic_refraction ?? 42
+                onValueEdited: v => root.edit("acrylic_refraction", v)
+            }
+            SliderNumberRow {
+                objectName: "designCoreClarity"
+                label: "Core clarity"
+                description: "Controls how sharply you see the bent image. Raise it to follow letters and edges through the glass."
+                from: 0; to: 100; stepSize: 2; suffix: "%"
+                value: root.draft.acrylic_clarity ?? 84
+                onValueEdited: v => root.edit("acrylic_clarity", v)
+            }
         }
         EffectToggleRow {
             objectName: "designGlow"
@@ -332,13 +479,42 @@ ColumnLayout {
                 title: "Glass & shadows"
                 icon: "blur_on"
                 sectionKey: "glass"
-                detailsSummary: (root.draft.passes ?? 1) + " passes  ·  radius " + (root.draft.blur_size ?? 2) + "  ·  glow " + (root.draft.glow_strength ?? 0) + "%"
+                detailsSummary: (root.draft.blur_variant === "acrylic" ? "Liquid Glass  ·  " : (root.draft.blur_variant ?? "kawase") + "  ·  ")
+                    + (root.draft.passes ?? 1) + " passes  ·  radius " + (root.draft.blur_size ?? 2) + "  ·  glow " + (root.draft.glow_strength ?? 0) + "%"
                 detailsData: ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        visible: root.draft.blur === true && root.draft.blur_variant === "acrylic"
+                        SliderNumberRow {
+                            label: "Curved edge width"
+                            description: "Width of the rounded optical lens bevel along surface edges."
+                            from: 4; to: 128; stepSize: 2; suffix: " px"
+                            value: root.draft.acrylic_bulb ?? 72
+                            onValueEdited: v => root.edit("acrylic_bulb", v)
+                        }
+                        SliderNumberRow {
+                            label: "Chromatic dispersion"
+                            description: "RGB wavelength split along the refracting glass bezel."
+                            from: 0; to: 25; stepSize: 1; suffix: "%"
+                            value: root.draft.acrylic_aberration ?? 2
+                            onValueEdited: v => root.edit("acrylic_aberration", v)
+                        }
+                        SliderNumberRow {
+                            label: "Optical absorption"
+                            description: "Subtle Beer-Lambert tint depth across the curved acrylic slab."
+                            from: 0; to: 45; stepSize: 1; suffix: "%"
+                            value: root.draft.acrylic_tint_alpha ?? 2
+                            onValueEdited: v => root.edit("acrylic_tint_alpha", v)
+                        }
+                    }
                     EffectToggleRow {
                         text: "Blur windows behind glass"
-                        checked: root.draft.live_blur === true
+                        description: root.draft.blur_variant === "acrylic" ? "Liquid Glass always samples the live scene." : ""
+                        enabled: root.draft.blur === true && root.draft.blur_variant !== "acrylic"
+                        checked: root.draft.blur_variant === "acrylic" || root.draft.live_blur === true
                         onClicked: root.edit("live_blur", !checked)
                     }
                     EffectToggleRow {
@@ -437,11 +613,11 @@ ColumnLayout {
                     spacing: 2
                     NumberRow {
                         label: "Notification opacity (%)"
-                        EffectsSpinBox { from: 65; to: 100; value: root.draft.popup_opacity ?? 82; onValueModified: root.edit("popup_opacity", value) }
+                        EffectsSpinBox { from: 4; to: 100; value: root.draft.popup_opacity ?? 82; onValueModified: root.edit("popup_opacity", value) }
                     }
                     NumberRow {
                         label: "Side panel opacity (%)"
-                        EffectsSpinBox { from: 80; to: 100; value: root.draft.panel_opacity ?? 94; onValueModified: root.edit("panel_opacity", value) }
+                        EffectsSpinBox { from: 4; to: 100; value: root.draft.panel_opacity ?? 94; onValueModified: root.edit("panel_opacity", value) }
                     }
                 }
             },
@@ -523,12 +699,15 @@ ColumnLayout {
     DesignSection {
         sectionKey: "animation"
         title: "Motion & animations"
-        subtitle: root.profileMotion
-            ? "Profile: " + (root.draft.animation_profile ?? "").replace(/\.lua$/, "").replace(/_/g, " ")
-            : "Custom motion"
+        subtitle: {
+            if (!root.profileMotion) return "Custom motion";
+            const match = DesktopEffects.animationProfiles.find(entry => entry.value === root.draft.animation_profile);
+            return "Profile: " + (match ? match.displayName : (root.draft.animation_profile ?? "").replace(/\.lua$/, "").replace(/_/g, " "));
+        }
         icon: "animation"
-        detailsLabel: "Customize timing, springs, motion blur & transitions"
+        detailsLabel: "Customize timing, springs, liquid elasticity, motion blur & transitions"
         detailsSummary: (root.draft.motion ? "Motion blur on" : "Motion blur off")
+            + (root.draft.wobble ? "  ·  Elasticity on" : "")
             + "  ·  Tempo " + (root.draft[root.motionKey("tempo")] ?? 100) + "%"
         enabled: root.ready && !apply.running && !Config.writesPaused
 
@@ -610,6 +789,20 @@ ColumnLayout {
                 NumberRow {
                     label: "Motion blur samples"
                     EffectsSpinBox { from: 3; to: 24; value: root.draft.samples ?? 3; onValueModified: root.edit("samples", value) }
+                }
+                EffectToggleRow {
+                    text: "Liquid window elasticity"
+                    description: "Subtle spring-mesh glass flex when moving, dragging or retiling windows. Disabled automatically in fullscreen."
+                    checked: root.draft.wobble === true
+                    onClicked: root.edit("wobble", !checked)
+                }
+                SliderNumberRow {
+                    visible: root.draft.wobble === true
+                    label: "Elasticity strength"
+                    description: "6–10% keeps movement crisp like Liquid Glass; higher values add playful inertia."
+                    from: 2; to: 35; stepSize: 1; suffix: "%"
+                    value: root.draft.wobble_strength ?? 8
+                    onValueEdited: v => root.edit("wobble_strength", v)
                 }
                 TimingSettingRow {
                     Layout.fillWidth: true

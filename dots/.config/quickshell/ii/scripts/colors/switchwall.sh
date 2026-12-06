@@ -78,25 +78,27 @@ check_and_prompt_upscale() {
             img_width=$(identify -format "%w" "$img" 2>/dev/null)
             img_height=$(identify -format "%h" "$img" 2>/dev/null)
         fi
-        if [[ "$img_width" -lt "$min_width_desired" || "$img_height" -lt "$min_height_desired" ]]; then
-            action=$(notify-send "Upscale?" \
-                "Image resolution (${img_width}x${img_height}) is lower than screen resolution (${min_width_desired}x${min_height_desired})" \
-                -A "open_upscayl=Open Upscayl"\
-                -a "Wallpaper switcher")
-            if [[ "$action" == "open_upscayl" ]]; then
-                if command -v upscayl &>/dev/null; then
-                    nohup upscayl > /dev/null 2>&1 &
-                else
-                    action2=$(notify-send \
-                        -a "Wallpaper switcher" \
-                        -c "im.error" \
-                        -A "install_upscayl=Install Upscayl (Arch)" \
-                        "Install Upscayl?" \
-                        "yay -S upscayl-bin")
-                    if [[ "$action2" == "install_upscayl" ]]; then
-                        kitty -1 yay -S upscayl-bin
-                        if command -v upscayl &>/dev/null; then
-                            nohup upscayl > /dev/null 2>&1 &
+        if [[ "$img_width" =~ ^[0-9]+$ && "$img_height" =~ ^[0-9]+$ && "$img_width" -gt 0 && "$img_height" -gt 0 ]]; then
+            if [[ "$img_width" -lt "$min_width_desired" || "$img_height" -lt "$min_height_desired" ]]; then
+                action=$(notify-send "Upscale?" \
+                    "Image resolution (${img_width}x${img_height}) is lower than screen resolution (${min_width_desired}x${min_height_desired})" \
+                    -A "open_upscayl=Open Upscayl"\
+                    -a "Wallpaper switcher")
+                if [[ "$action" == "open_upscayl" ]]; then
+                    if command -v upscayl &>/dev/null; then
+                        nohup upscayl > /dev/null 2>&1 &
+                    else
+                        action2=$(notify-send \
+                            -a "Wallpaper switcher" \
+                            -c "im.error" \
+                            -A "install_upscayl=Install Upscayl (Arch)" \
+                            "Install Upscayl?" \
+                            "yay -S upscayl-bin")
+                        if [[ "$action2" == "install_upscayl" ]]; then
+                            kitty -1 yay -S upscayl-bin
+                            if command -v upscayl &>/dev/null; then
+                                nohup upscayl > /dev/null 2>&1 &
+                            fi
                         fi
                     fi
                 fi
@@ -114,6 +116,52 @@ VIDEO_OPTS="no-audio loop hwdec=auto scale=bilinear interpolation=no video-sync=
 is_video() {
     local extension="${1##*.}"
     [[ "$extension" == "mp4" || "$extension" == "webm" || "$extension" == "mkv" || "$extension" == "avi" || "$extension" == "mov" ]] && return 0 || return 1
+}
+
+validate_wallpaper_image() {
+    local img="$1"
+    if [[ ! -f "$img" || ! -s "$img" ]]; then
+        echo "[switchwall] Refusing to apply missing or empty wallpaper: $img" >&2
+        return 1
+    fi
+    if is_video "$img"; then
+        return 0
+    fi
+    local py_bin=""
+    if [[ -x "$VIRTUAL_ENV_DIR/bin/python" ]] && "$VIRTUAL_ENV_DIR/bin/python" -c 'import PIL' >/dev/null 2>&1; then
+        py_bin="$VIRTUAL_ENV_DIR/bin/python"
+    elif command -v python3 &>/dev/null && python3 -c 'import PIL' >/dev/null 2>&1; then
+        py_bin="python3"
+    fi
+    if [[ -n "$py_bin" ]]; then
+        "$py_bin" - "$img" <<'PY' >/dev/null 2>&1
+import sys
+from PIL import Image
+path = sys.argv[1]
+with Image.open(path) as im:
+    im.verify()
+with Image.open(path) as im:
+    im.load()
+    w, h = im.size
+if w <= 0 or h <= 0:
+    sys.exit(1)
+PY
+        local py_rc=$?
+        if (( py_rc == 0 )); then
+            return 0
+        fi
+        echo "[switchwall] Refusing to apply unreadable or corrupt wallpaper: $img" >&2
+        return 1
+    elif command -v identify &>/dev/null; then
+        local dims
+        dims="$(identify -format "%w %h" "$img" 2>/dev/null || true)"
+        if [[ "$dims" =~ ^[1-9][0-9]*[[:space:]]+[1-9][0-9]*$ ]]; then
+            return 0
+        fi
+        echo "[switchwall] Refusing to apply unreadable or corrupt wallpaper: $img" >&2
+        return 1
+    fi
+    return 0
 }
 
 kill_existing_mpvpaper() {
@@ -161,7 +209,8 @@ set_thumbnail_path() {
 }
 
 categorize_wallpaper() {
-    img_cat=$("$SCRIPT_DIR/../ai/gemini-categorize-wallpaper.sh" "$1")
+    local img_cat
+    img_cat=$("$SCRIPT_DIR/../ai/gemini-categorize-wallpaper.sh" "$1") || return 1
     # notify-send "Wallpaper category" "$img_cat"
     echo "$img_cat" > "$STATE_DIR/user/generated/wallpaper/category.txt"
 }
@@ -194,6 +243,10 @@ switch() {
         if [[ -z "$imgpath" ]]; then
             echo 'Aborted'
             exit 0
+        fi
+
+        if ! validate_wallpaper_image "$imgpath"; then
+            return 1
         fi
 
         check_and_prompt_upscale "$imgpath" &
@@ -460,6 +513,9 @@ main() {
     fi
 
     if [[ -n "$imgpath" && -z "$noswitch_flag" ]]; then
+        if ! validate_wallpaper_image "$imgpath"; then
+            return 1
+        fi
         set_accent_color ""
         color_flag=""
         color=""

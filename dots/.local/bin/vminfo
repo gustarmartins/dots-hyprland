@@ -8,7 +8,9 @@ Keys:
   m      Freeze the process snapshot and enter/leave manager mode
   1-4    Switch process view (RSS / CPU / Swap / Total)
   t      Toggle live / lifetime-average process CPU
-  +/-    Show more / fewer processes
+  g      Toggle inline CPU/GPU clocks panel
+  G      Open / close extended per-core CPU & GPU clocks view
+  +/-    Show more / fewer processes (or refresh rate in clocks view)
   v      Cycle All / User / System processes
   f      Force-swap (evict) selected PIDs/names into swap
   u      Unswap (fault back) selected PIDs/names into RAM
@@ -27,7 +29,9 @@ Manager keys:
   b             Select only the currently visible rows
   /             Search by PID, user, UID, name, or command line
   i             Inspect the cursor process
-  f / u / x     Force-swap / unswap / signal checked processes
+  f / u / x     Full force-swap / full unswap / send saved signal (initially TERM)
+  F / U / X     Choose cap per PID / guarded or full / signal and confirm
+                Lowercase actions stay in the table. Surviving selections follow PID/start/UID.
   p / o         Park checked processes / unpark checked or saved group(s)
   m             Leave manager and restore the prior pause state
 """
@@ -48,7 +52,19 @@ import json
 import math
 import stat
 import tempfile
+import glob
 from pathlib import Path
+
+_tty_fragment = b''
+_tty_paste = False
+
+
+def decode_tty(chunk, text=False):
+    # Dashboard and prompts share framing, even when a mouse packet straddles them.
+    global _tty_fragment, _tty_paste
+    keys, _tty_fragment, _tty_paste = parse_terminal_input(_tty_fragment + chunk, _tty_paste, text)
+    return keys
+
 
 def keyboard_input(prompt=''):
     """Read a keyboard line, excluding terminal events and bracketed paste."""
@@ -58,17 +74,21 @@ def keyboard_input(prompt=''):
     import tty
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
-    line, pending, pasting = [], b'', False
+    line = []
     try:
-        tty.setcbreak(fd)
-        termios.tcflush(fd, termios.TCIFLUSH)
+        tty.setcbreak(fd, termios.TCSANOW)
+        while select.select([fd], [], [], 0)[0]:
+            queued = os.read(fd, 4096)
+            if not queued:
+                raise EOFError
+            decode_tty(queued)
         sys.stdout.write(MOUSE_INPUT_ON + prompt)
         sys.stdout.flush()
         while True:
             chunk = os.read(fd, 4096)
             if not chunk:
                 raise EOFError
-            keys, pending, pasting = parse_terminal_input(pending + chunk, pasting, text=True)
+            keys = decode_tty(chunk, text=True)
             for key in keys:
                 if key in ('\r', '\n'):
                     sys.stdout.write('\n')
@@ -529,6 +549,8 @@ def zram_helper_label(pid, lock_key):
     argv = (_read_proc_field(pid, 'cmdline') or '').split('\0')
     if os.path.basename(argv[0]) in ('sh', 'bash'):
         argv = argv[1:]
+    if len(argv) > 2 and argv[1] == '--terminal-worker':
+        argv = [argv[0], *argv[2:]]
     if len(argv) < 2 or argv[0] not in _ZRAM_HELPERS or argv[1] not in _ZRAM_VERBS:
         return None
     action = 'writeback' if argv[1] in ('writeback-bounded', 'writeback-pressure-bounded') else argv[1]
@@ -582,14 +604,131 @@ def zram_busy_label(processes, lock_stat):
     except OSError:
         pass
     lock_key = f'{os.major(lock_stat.st_dev):02x}:{os.minor(lock_stat.st_dev):02x}:{lock_stat.st_ino}'
-    observations = {info for pid in pids if (info := zram_helper_label(pid, lock_key))}
-    holders = {label for label, held in observations if held}
+    observed = [(pid, *info) for pid in sorted(pids) if (info := zram_helper_label(pid, lock_key))]
+    holders = [row for row in observed if row[2]]
     if len(holders) == 1:
-        return holders.pop()
-    labels = {label for label, _ in observations}
-    if len(labels) == 1:
-        return labels.pop() + ' helper seen'
-    return 'multiple helpers observed' if labels else 'owner unknown'
+        pid, label, _ = holders[0]
+        return f'{label} PID {pid}'
+    if len(observed) == 1:
+        pid, label, _ = observed[0]
+        return f'{label} PID {pid} (helper seen)'
+    if observed:
+        return '; '.join(f'{label} PID {pid}' for pid, label, _ in observed)
+    return 'owner unknown'
+
+
+def memory_action(argv):
+    """Recognize the executable/script position, never arbitrary command arguments."""
+    if not argv:
+        return None
+    if os.path.basename(argv[0]) in ('sh', 'bash', 'python', 'python3', f'python{sys.version_info.major}.{sys.version_info.minor}'):
+        argv = argv[1:]
+    if not argv:
+        return None
+    if argv[0] in _ZRAM_HELPERS:
+        args = argv[1:]
+        worker = args[:1] == ['--terminal-worker']
+        if worker:
+            args = args[1:]
+        if args and args[0] in _ZRAM_VERBS | {'drop-caches', 'gpu-evict', 'compact-memory', 'ram-plus', 'tier-pass'}:
+            return args[0], worker
+    if argv[0] == '/usr/local/bin/zram-tier-manager' and argv[1:] in ([], ['run'], ['--run']):
+        return 'tier-pass', False
+    if argv[0] == '/usr/local/bin/compact_memory' and not any(x in argv for x in ('--status', '--help', '-h')):
+        return 'compact_memory', False
+    for name in ('forceswap', 'unswap', 'apppark', 'park', 'unpark', 'memory-rebalance'):
+        if argv[0] == str(Path.home() / '.local/bin' / name) and not any(
+                arg in ('--help', '--list', '--dry-run', 'list', 'status') for arg in argv[1:]):
+            return name, False
+    return None
+
+
+def manual_action_owner(pid, parent, tty, worker):
+    uid = os.getuid()
+    group = _read_proc_field(pid, 'cgroup') or ''
+    if _read_proc_field(pid, 'loginuid') != str(uid) or f'/user.slice/user-{uid}.slice/' not in group:
+        return False
+    if tty or worker:
+        return True
+    # A closed terminal can clear tty_nr while sudo still owns its helper.
+    args = (_read_proc_field(parent, 'cmdline') or '').rstrip('\0').split('\0')
+    if os.path.basename(args[0]) != 'sudo':
+        return False
+    helper = (_read_proc_field(pid, 'cmdline') or '').rstrip('\0').split('\0')
+    return any(word in _ZRAM_HELPERS and word in args[1:] for word in helper[:2])
+
+
+def termination_pending(pid):
+    status = _read_proc_field(pid, 'status') or ''
+    return any(int(mask, 16) & (1 << (signal.SIGTERM - 1)) for mask in
+               re.findall(r'^(?:SigPnd|ShdPnd):\s*([0-9a-fA-F]+)$', status, re.M))
+
+
+def show_memory_actions():
+    """Print identity-bound TERM commands for observed manual actions, without signalling."""
+    panel = Path.home()/'.local/bin/memory-actions'
+    managed = ''
+    if panel.is_file():
+        try:
+            query = subprocess.run([str(panel)], text=True, capture_output=True, timeout=3)
+            if query.returncode == 0 and query.stdout.startswith('No panel') is False:
+                managed = query.stdout.strip()
+                if managed:
+                    print(managed)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    rows = {}
+    writers = {}
+    for pid in os.listdir('/proc'):
+        if not pid.isdecimal():
+            continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as stream:
+                argv = os.fsdecode(stream.read(8192)).rstrip('\0').split('\0')
+            writer = (len(argv) >= 3 and os.path.basename(argv[0]) in ('python3', 'python')
+                      and argv[1:3] == ['-', '/sys/block/zram0/writeback'])
+            action = memory_action(argv)
+            if not action and not writer:
+                continue
+            fd = os.pidfd_open(int(pid))
+            try:
+                statrow = _read_proc_field(pid, 'stat').rsplit(')', 1)[1].split()
+                # A recycled PID cannot inherit this pidfd, nor be offered with its identity.
+                if (_read_proc_field(pid, 'cmdline') or '').rstrip('\0').split('\0') != argv or select.select([fd], [], [], 0)[0]:
+                    continue
+                token = f'{pid}:{os.fstat(fd).st_ino}'
+                if writer:
+                    writers.setdefault(statrow[1], []).append(token)
+                    continue
+                manual = manual_action_owner(pid, statrow[1], int(statrow[4]), action[1])
+                rows[pid] = (action, statrow[0], statrow[1], manual, token, termination_pending(pid))
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError, IndexError, ValueError):
+            continue
+    if not rows:
+        if not managed:
+            print('No recognized memory action is running.')
+        return
+    for pid, ((name, worker), state, parent, manual, token, pending) in rows.items():
+        if worker and parent in rows:
+            continue
+        children = [p for p, row in rows.items() if row[2] == pid and row[0][1]]
+        manual = manual or any(rows[p][3] for p in children)
+        print(f'{name} · PID {pid} · state {state}', end='')
+        for p in children:
+            print(f' · worker PID {p} ({rows[p][1]})', end='')
+        print()
+        if pending or any(rows[p][5] for p in children):
+            print('  TERM is pending; check again after the worker returns.')
+        elif manual:
+            # A supervised helper forwards TERM to its private worker group. For
+            # an older helper, stop its exact writeback writer and allow cleanup.
+            targets = writers.get(pid) or [token]
+            print('  Request stop: sudo /usr/bin/kill -TERM ' + ' '.join(targets))
+        else:
+            print('  Service or unconfirmed manual owner.')
+    print('D = kernel wait. A stop request can remain pending until the kernel returns.')
 
 
 def get_zram_stats(previous=None, processes=()):
@@ -891,47 +1030,76 @@ def get_loadavg():
         return {'l1': 0, 'l5': 0, 'l15': 0, 'running': 0, 'total': 0}
 
 
+def get_per_core_cpu_times():
+    """Read aggregate and per-logical-CPU times from /proc/stat."""
+    cores = {}
+    try:
+        with open('/proc/stat', 'r', encoding='utf-8') as f:
+            for line in f:
+                if not line.startswith('cpu'):
+                    break
+                parts = line.split()
+                vals = [int(x) for x in parts[1:9]]
+                if len(vals) < 4:
+                    continue
+                if parts[0] == 'cpu':
+                    cores['total'] = vals
+                else:
+                    try:
+                        cores[int(parts[0][3:])] = vals
+                    except ValueError:
+                        continue
+    except OSError:
+        pass
+    return cores
+
+
 def get_cpu_times():
     """Read aggregate CPU times from /proc/stat."""
-    try:
-        with open('/proc/stat', 'r') as f:
-            line = f.readline().strip()
-        parts = line.split()
-        # user, nice, system, idle, iowait, irq, softirq, steal
-        vals = [int(x) for x in parts[1:9]]
-        return vals
-    except Exception:
-        return None
+    return get_per_core_cpu_times().get('total')
 
 
 def calc_cpu_pct(prev, cur):
     """Calculate CPU usage percentage from two snapshots."""
     if prev is None or cur is None:
         return None
-    prev_idle = prev[3] + prev[4]  # idle + iowait
-    cur_idle = cur[3] + cur[4]
+    prev_idle = prev[3] + (prev[4] if len(prev) > 4 else 0)  # idle + iowait
+    cur_idle = cur[3] + (cur[4] if len(cur) > 4 else 0)
     prev_total = sum(prev)
     cur_total = sum(cur)
     dtotal = cur_total - prev_total
     didle = cur_idle - prev_idle
-    if dtotal == 0:
+    if dtotal <= 0:
         return 0.0
-    return ((dtotal - didle) / dtotal) * 100.0
+    return max(0.0, min(100.0, ((dtotal - didle) / dtotal) * 100.0))
+
+
+def calc_per_core_cpu_pct(prev, cur):
+    """Calculate aggregate and per-core CPU usage percentages."""
+    if not prev or not cur:
+        return {}
+    out = {}
+    for key, cur_vals in cur.items():
+        if key in prev:
+            pct = calc_cpu_pct(prev[key], cur_vals)
+            if pct is not None:
+                out[key] = pct
+    return out
 
 
 def get_temps():
     """Read CPU and GPU temps from /sys or lm-sensors."""
     temps = {}
-    # CPU: k10temp / coretemp
+    # CPU: k10temp / zenpower / coretemp
     for base in ['/sys/class/hwmon']:
         try:
-            for hwmon in os.listdir(base):
+            for hwmon in sorted(os.listdir(base)):
                 name_path = os.path.join(base, hwmon, 'name')
                 if not os.path.exists(name_path):
                     continue
                 with open(name_path) as f:
                     name = f.read().strip()
-                if name in ('k10temp', 'coretemp'):
+                if name in ('k10temp', 'zenpower', 'coretemp') and 'cpu' not in temps:
                     # Read Tctl / temp1
                     for tfile in ('temp1_input', 'temp2_input'):
                         tp = os.path.join(base, hwmon, tfile)
@@ -939,7 +1107,7 @@ def get_temps():
                             with open(tp) as f:
                                 temps['cpu'] = int(f.read().strip()) / 1000.0
                             break
-                elif name == 'amdgpu':
+                elif name == 'amdgpu' and 'gpu' not in temps:
                     # GPU edge temp
                     tp = os.path.join(base, hwmon, 'temp1_input')
                     if os.path.exists(tp):
@@ -948,6 +1116,583 @@ def get_temps():
         except Exception:
             pass
     return temps
+
+
+# ── Display settings & CPU/GPU clocks (avminfo-matched) ────────────────
+
+def load_display_settings(path=None):
+    defaults = {'show_clocks': True, 'clock_history': True, 'clock_help': False}
+    path = path or os.path.expanduser('~/.config/vminfo/display.json')
+    try:
+        with open(path, encoding='utf-8') as stream:
+            saved = json.load(stream)
+        if isinstance(saved, dict):
+            for key in defaults:
+                if type(defaults[key]) is bool and type(saved.get(key)) is bool:
+                    defaults[key] = saved[key]
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+DISPLAY_SETTINGS = load_display_settings()
+
+
+def save_display_settings(changes, path=None):
+    """Merge only these preferences, keeping unrelated owner settings intact."""
+    path = Path(path or os.path.expanduser('~/.config/vminfo/display.json'))
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        if not isinstance(saved, dict):
+            return False
+        saved.update(changes)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.display-', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(saved, stream, indent=2, ensure_ascii=False)
+            stream.write('\n')
+        try:
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _read_sysfs_text(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _read_sysfs_int(path):
+    raw = _read_sysfs_text(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _format_cpu_range(ids):
+    ids = sorted(set(ids))
+    if not ids:
+        return '?'
+    ranges = []
+    start = prev = ids[0]
+    for cid in ids[1:]:
+        if cid == prev + 1:
+            prev = cid
+        else:
+            ranges.append(f'{start}-{prev}' if start != prev else str(start))
+            start = prev = cid
+    ranges.append(f'{start}-{prev}' if start != prev else str(start))
+    return ','.join(ranges)
+
+
+def _parse_dpm_table(text):
+    """Parse amdgpu pp_dpm_* into (active_mhz, min_mhz, max_mhz, entries)."""
+    if not text:
+        return None, None, None, []
+    active = None
+    vals = []
+    for line in text.splitlines():
+        is_active = '*' in line
+        for tok in line.split():
+            low = tok.lower()
+            if low.endswith('mhz'):
+                try:
+                    mhz = float(low[:-3])
+                    if math.isfinite(mhz) and mhz >= 0:
+                        vals.append(mhz)
+                        if is_active:
+                            active = mhz
+                except ValueError:
+                    pass
+                break
+    if not vals:
+        return active, None, None, []
+    return active, min(vals), max(vals), vals
+
+
+def _parse_amd_od_range(text, clock_name='SCLK'):
+    """Parse amdgpu pp_od_clk_voltage OD_RANGE line into (min_mhz, max_mhz)."""
+    if not text:
+        return None, None
+    in_range = False
+    prefix = clock_name.upper() + ':'
+    for line in text.splitlines():
+        s = line.strip()
+        if s.upper().startswith('OD_RANGE'):
+            in_range = True
+            continue
+        if in_range:
+            if s.upper().startswith('OD_'):
+                break
+            if s.upper().startswith(prefix):
+                mhzs = []
+                for tok in s[len(prefix):].split():
+                    low = tok.lower()
+                    if low.endswith('mhz'):
+                        try:
+                            v = float(low[:-3])
+                            if math.isfinite(v) and v > 0:
+                                mhzs.append(v)
+                        except ValueError:
+                            pass
+                if len(mhzs) >= 2:
+                    return min(mhzs), max(mhzs)
+    return None, None
+
+
+def _cpu_is_online(cpu_id):
+    online = _read_sysfs_int(f'/sys/devices/system/cpu/cpu{cpu_id}/online')
+    return online is None or online == 1
+
+
+def read_cpu_clocks():
+    """Read audited CPU clocks, effective bounds, and hardware limits from sysfs."""
+    policy_dirs = sorted(
+        glob.glob('/sys/devices/system/cpu/cpufreq/policy[0-9]*'),
+        key=lambda p: int(os.path.basename(p)[6:]),
+    )
+    policies = []
+    cores = []
+    gov = drv = epp = None
+    boost = _read_sysfs_int('/sys/devices/system/cpu/cpufreq/boost')
+
+    if policy_dirs:
+        for pdir in policy_dirs:
+            rel_txt = _read_sysfs_text(os.path.join(pdir, 'related_cpus'))
+            if rel_txt:
+                cpu_ids = [int(x) for x in rel_txt.split() if x.isdigit()]
+            else:
+                cpu_ids = [int(os.path.basename(pdir)[6:])]
+            online_ids = [cid for cid in cpu_ids if _cpu_is_online(cid)]
+            if not online_ids:
+                continue
+
+            # Prefer hardware/APERF readback over requested scaling_cur_freq.
+            live_khz = _read_sysfs_int(os.path.join(pdir, 'cpuinfo_cur_freq'))
+            requested = False
+            if live_khz is None:
+                live_khz = _read_sysfs_int(os.path.join(pdir, 'cpuinfo_avg_freq'))
+            if live_khz is None:
+                live_khz = _read_sysfs_int(os.path.join(pdir, 'scaling_cur_freq'))
+                requested = True
+
+            s_min = _read_sysfs_int(os.path.join(pdir, 'scaling_min_freq'))
+            s_max = _read_sysfs_int(os.path.join(pdir, 'scaling_max_freq'))
+            hw_min = _read_sysfs_int(os.path.join(pdir, 'cpuinfo_min_freq'))
+            hw_max = _read_sysfs_int(os.path.join(pdir, 'cpuinfo_max_freq'))
+
+            if gov is None:
+                gov = _read_sysfs_text(os.path.join(pdir, 'scaling_governor'))
+                drv = _read_sysfs_text(os.path.join(pdir, 'scaling_driver'))
+                epp = _read_sysfs_text(os.path.join(pdir, 'energy_performance_preference'))
+            if boost is None:
+                boost = _read_sysfs_int(os.path.join(pdir, 'boost'))
+
+            live_mhz = live_khz / 1000.0 if live_khz is not None else None
+            s_min_mhz = s_min / 1000.0 if s_min is not None else None
+            s_max_mhz = s_max / 1000.0 if s_max is not None else None
+            hw_min_mhz = hw_min / 1000.0 if hw_min is not None else s_min_mhz
+            hw_max_mhz = hw_max / 1000.0 if hw_max is not None else s_max_mhz
+
+            policies.append({
+                'path': pdir,
+                'cpus': online_ids,
+                'live': live_mhz,
+                'requested': requested,
+                'minimum': s_min_mhz,
+                'maximum': s_max_mhz,
+                'hw_min': hw_min_mhz,
+                'hardware': hw_max_mhz,
+            })
+            for cid in online_ids:
+                cores.append({
+                    'id': cid,
+                    'cur_mhz': live_mhz if live_mhz is not None else 0.0,
+                    'requested': requested,
+                    'scaling_min_mhz': s_min_mhz,
+                    'scaling_max_mhz': s_max_mhz,
+                    'hw_min_mhz': hw_min_mhz or 0.0,
+                    'hw_max_mhz': hw_max_mhz or 0.0,
+                })
+    else:
+        # Fallback when cpufreq/policy* is absent
+        cpu_dirs = sorted(
+            glob.glob('/sys/devices/system/cpu/cpu[0-9]*'),
+            key=lambda p: int(os.path.basename(p)[3:]),
+        )
+        for d in cpu_dirs:
+            cid = int(os.path.basename(d)[3:])
+            if not _cpu_is_online(cid):
+                continue
+            cf = os.path.join(d, 'cpufreq')
+            if not os.path.isdir(cf):
+                continue
+            live_khz = _read_sysfs_int(os.path.join(cf, 'cpuinfo_cur_freq'))
+            requested = False
+            if live_khz is None:
+                live_khz = _read_sysfs_int(os.path.join(cf, 'cpuinfo_avg_freq'))
+            if live_khz is None:
+                live_khz = _read_sysfs_int(os.path.join(cf, 'scaling_cur_freq'))
+                requested = True
+            s_min = _read_sysfs_int(os.path.join(cf, 'scaling_min_freq'))
+            s_max = _read_sysfs_int(os.path.join(cf, 'scaling_max_freq'))
+            hw_min = _read_sysfs_int(os.path.join(cf, 'cpuinfo_min_freq'))
+            hw_max = _read_sysfs_int(os.path.join(cf, 'cpuinfo_max_freq'))
+            if gov is None:
+                gov = _read_sysfs_text(os.path.join(cf, 'scaling_governor'))
+                drv = _read_sysfs_text(os.path.join(cf, 'scaling_driver'))
+                epp = _read_sysfs_text(os.path.join(cf, 'energy_performance_preference'))
+            live_mhz = live_khz / 1000.0 if live_khz is not None else None
+            s_min_mhz = s_min / 1000.0 if s_min is not None else None
+            s_max_mhz = s_max / 1000.0 if s_max is not None else None
+            hw_min_mhz = hw_min / 1000.0 if hw_min is not None else s_min_mhz
+            hw_max_mhz = hw_max / 1000.0 if hw_max is not None else s_max_mhz
+            policies.append({
+                'path': cf, 'cpus': [cid], 'live': live_mhz, 'requested': requested,
+                'minimum': s_min_mhz, 'maximum': s_max_mhz,
+                'hw_min': hw_min_mhz, 'hardware': hw_max_mhz,
+            })
+            cores.append({
+                'id': cid,
+                'cur_mhz': live_mhz if live_mhz is not None else 0.0,
+                'requested': requested,
+                'scaling_min_mhz': s_min_mhz,
+                'scaling_max_mhz': s_max_mhz,
+                'hw_min_mhz': hw_min_mhz or 0.0,
+                'hw_max_mhz': hw_max_mhz or 0.0,
+            })
+
+    cores.sort(key=lambda c: c['id'])
+
+    # Build compact avminfo-style cluster rows:
+    # <= 4 policies (e.g. ARM big.LITTLE) stay 1:1; per-core x86 policies group
+    # by hardware ceiling so homogeneous CPUs stay 1 line and hybrid P+E stay 2.
+    clusters = []
+    if len(policies) <= 4:
+        for idx, pol in enumerate(policies):
+            rng = _format_cpu_range(pol['cpus'])
+            clusters.append({
+                'key': f'cpu:{rng}',
+                'label': f'CPU {rng}',
+                'live': pol['live'],
+                'live_min': pol['live'],
+                'live_max': pol['live'],
+                'requested': pol['requested'],
+                'minimum': pol['minimum'],
+                'maximum': pol['maximum'],
+                'hw_min': pol['hw_min'],
+                'hardware': pol['hardware'],
+                'capped': (pol['maximum'] is not None and pol['hardware'] is not None
+                           and pol['maximum'] < pol['hardware'] - 1.0),
+                'pinned_max': (pol['minimum'] is not None and pol['maximum'] is not None
+                               and abs(pol['minimum'] - pol['maximum']) < 1.0),
+            })
+    else:
+        grouped = {}
+        order = []
+        for pol in policies:
+            gkey = round(pol['hardware']) if pol['hardware'] is not None else -1
+            if gkey not in grouped:
+                grouped[gkey] = []
+                order.append(gkey)
+            grouped[gkey].append(pol)
+        for gkey in order:
+            group = grouped[gkey]
+            all_cpus = [cid for pol in group for cid in pol['cpus']]
+            rng = _format_cpu_range(all_cpus)
+            lives = [pol['live'] for pol in group if pol['live'] is not None]
+            mins = [pol['minimum'] for pol in group if pol['minimum'] is not None]
+            maxs = [pol['maximum'] for pol in group if pol['maximum'] is not None]
+            hw_mins = [pol['hw_min'] for pol in group if pol['hw_min'] is not None]
+            hws = [pol['hardware'] for pol in group if pol['hardware'] is not None]
+            live_avg = (sum(lives) / len(lives)) if lives else None
+            eff_min = min(mins) if mins else None
+            eff_max = max(maxs) if maxs else None
+            hw_max = max(hws) if hws else None
+            any_capped = any(
+                pol['maximum'] is not None and pol['hardware'] is not None
+                and pol['maximum'] < pol['hardware'] - 1.0
+                for pol in group
+            )
+            clusters.append({
+                'key': f'cpu:{rng}',
+                'label': f'CPU {rng}',
+                'live': live_avg,
+                'live_min': min(lives) if lives else None,
+                'live_max': max(lives) if lives else None,
+                'requested': all(pol['requested'] for pol in group),
+                'minimum': eff_min,
+                'maximum': eff_max,
+                'hw_min': min(hw_mins) if hw_mins else None,
+                'hardware': hw_max,
+                'capped': any_capped,
+                'pinned_max': (eff_min is not None and eff_max is not None
+                               and abs(eff_min - eff_max) < 1.0),
+            })
+
+    return {
+        'cores': cores,
+        'clusters': clusters,
+        'governor': gov or '?',
+        'driver': drv or '?',
+        'epp': epp,
+        'boost': boost,
+    }
+
+
+def read_gpu_clocks():
+    """Read audited GPU clocks, bounds, load, temps, and power from DRM/hwmon sysfs."""
+    gpus = []
+    for card in sorted(glob.glob('/sys/class/drm/card[0-9]*')):
+        base = os.path.basename(card)
+        if '-' in base:
+            continue
+        dev = os.path.join(card, 'device')
+        if not os.path.isdir(dev):
+            continue
+
+        busy = _read_sysfs_int(os.path.join(dev, 'gpu_busy_percent'))
+        dpm_level = _read_sysfs_text(os.path.join(dev, 'power_dpm_force_performance_level'))
+        dpm_state = _read_sysfs_text(os.path.join(dev, 'power_dpm_state'))
+        vram_used = _read_sysfs_int(os.path.join(dev, 'mem_info_vram_used'))
+        vram_total = _read_sysfs_int(os.path.join(dev, 'mem_info_vram_total'))
+        gtt_used = _read_sysfs_int(os.path.join(dev, 'mem_info_gtt_used'))
+        gtt_total = _read_sysfs_int(os.path.join(dev, 'mem_info_gtt_total'))
+
+        # AMD pp_dpm_* tables
+        dpm_sclk, sclk_min, sclk_max, _ = _parse_dpm_table(_read_sysfs_text(os.path.join(dev, 'pp_dpm_sclk')))
+        dpm_mclk, mclk_min, mclk_max, _ = _parse_dpm_table(_read_sysfs_text(os.path.join(dev, 'pp_dpm_mclk')))
+        socclk_mhz, _, _, _ = _parse_dpm_table(_read_sysfs_text(os.path.join(dev, 'pp_dpm_socclk')))
+        fclk_mhz, _, _, _ = _parse_dpm_table(_read_sysfs_text(os.path.join(dev, 'pp_dpm_fclk')))
+        _, od_sclk_hw = _parse_amd_od_range(_read_sysfs_text(os.path.join(dev, 'pp_od_clk_voltage')), 'SCLK')
+        _, od_mclk_hw = _parse_amd_od_range(_read_sysfs_text(os.path.join(dev, 'pp_od_clk_voltage')), 'MCLK')
+
+        hw_dirs = sorted(glob.glob(os.path.join(dev, 'hwmon/hwmon*')))
+        hw = hw_dirs[0] if hw_dirs else None
+        hw_sclk = hw_mclk = None
+        temp_edge = temp_junc = power_w = None
+        power_label = None
+        if hw:
+            f1 = _read_sysfs_int(os.path.join(hw, 'freq1_input'))
+            f1_lbl = (_read_sysfs_text(os.path.join(hw, 'freq1_label')) or '').lower()
+            if f1 is not None and f1_lbl in ('', 'sclk', 'gfx'):
+                hw_sclk = f1 / 1e6
+            f2 = _read_sysfs_int(os.path.join(hw, 'freq2_input'))
+            f2_lbl = (_read_sysfs_text(os.path.join(hw, 'freq2_label')) or '').lower()
+            if f2 is not None and f2_lbl in ('', 'mclk', 'mem'):
+                hw_mclk = f2 / 1e6
+
+            t1 = _read_sysfs_int(os.path.join(hw, 'temp1_input'))
+            t2 = _read_sysfs_int(os.path.join(hw, 'temp2_input'))
+            if t1 is not None:
+                temp_edge = t1 / 1000.0
+            if t2 is not None:
+                temp_junc = t2 / 1000.0
+
+            p = _read_sysfs_int(os.path.join(hw, 'power1_average'))
+            if p is None:
+                p = _read_sysfs_int(os.path.join(hw, 'power1_input'))
+            if p is not None:
+                power_w = p / 1e6
+                power_label = _read_sysfs_text(os.path.join(hw, 'power1_label'))
+
+        # Prefer hwmon freq1_input (direct SMU live clock) over coarse pp_dpm_sclk bucket.
+        sclk_mhz = hw_sclk if hw_sclk is not None else dpm_sclk
+        sclk_hw = od_sclk_hw if od_sclk_hw is not None else sclk_max
+        mclk_mhz = dpm_mclk if dpm_mclk is not None else hw_mclk
+        mclk_hw = od_mclk_hw if od_mclk_hw is not None else mclk_max
+
+        # Intel i915 / xe fallback
+        if sclk_mhz is None:
+            for base_gt in (card, os.path.join(card, 'gt', 'gt0'), os.path.join(dev, 'tile0', 'gt0', 'freq0')):
+                live = _read_sysfs_int(os.path.join(base_gt, 'gt_act_freq_mhz'))
+                if live is None:
+                    live = _read_sysfs_int(os.path.join(base_gt, 'gt_cur_freq_mhz'))
+                if live is None:
+                    live = _read_sysfs_int(os.path.join(base_gt, 'act_freq'))
+                if live is None:
+                    live = _read_sysfs_int(os.path.join(base_gt, 'cur_freq'))
+                if live is not None:
+                    sclk_mhz = float(live)
+                    mn = _read_sysfs_int(os.path.join(base_gt, 'gt_min_freq_mhz')) or _read_sysfs_int(os.path.join(base_gt, 'min_freq'))
+                    mx = _read_sysfs_int(os.path.join(base_gt, 'gt_max_freq_mhz')) or _read_sysfs_int(os.path.join(base_gt, 'max_freq'))
+                    hwm = _read_sysfs_int(os.path.join(base_gt, 'gt_RP0_freq_mhz')) or _read_sysfs_int(os.path.join(base_gt, 'rp0_freq'))
+                    sclk_min = float(mn) if mn is not None else None
+                    sclk_max = float(mx) if mx is not None else None
+                    sclk_hw = float(hwm) if hwm is not None else sclk_max
+                    break
+
+        # Generic devfreq GPU fallback (e.g. Panfrost / Mali / Adreno)
+        if sclk_mhz is None:
+            df_dirs = sorted(glob.glob(os.path.join(dev, 'devfreq/*')))
+            if df_dirs:
+                df = df_dirs[0]
+                cur = _read_sysfs_int(os.path.join(df, 'cur_freq'))
+                if cur is not None:
+                    div = 1e6 if cur >= 10_000_000 else 1000.0
+                    sclk_mhz = cur / div
+                    mn = _read_sysfs_int(os.path.join(df, 'min_freq'))
+                    mx = _read_sysfs_int(os.path.join(df, 'max_freq'))
+                    sclk_min = mn / div if mn is not None else None
+                    sclk_max = mx / div if mx is not None else None
+                    avail_txt = _read_sysfs_text(os.path.join(df, 'available_frequencies')) or ''
+                    avail = [int(x) / div for x in avail_txt.split() if x.isdigit()]
+                    sclk_hw = max(avail) if avail else sclk_max
+
+        if any(x is not None for x in (busy, sclk_mhz, mclk_mhz, temp_edge, power_w)):
+            gpus.append({
+                'card': base,
+                'busy': busy,
+                'sclk_mhz': sclk_mhz,
+                'sclk_min': sclk_min,
+                'sclk_max': sclk_max,
+                'sclk_hw': sclk_hw,
+                'mclk_mhz': mclk_mhz,
+                'mclk_min': mclk_min,
+                'mclk_max': mclk_max,
+                'mclk_hw': mclk_hw,
+                'socclk_mhz': socclk_mhz,
+                'fclk_mhz': fclk_mhz,
+                'temp_edge': temp_edge,
+                'temp_junc': temp_junc,
+                'power_w': power_w,
+                'power_label': power_label,
+                'dpm': dpm_level,
+                'dpm_state': dpm_state,
+                'vram_used': vram_used,
+                'vram_total': vram_total,
+                'gtt_used': gtt_used,
+                'gtt_total': gtt_total,
+            })
+
+    multi = len(gpus) > 1
+    compact_rows = []
+    for g in gpus:
+        label = f"GPU {g['card']}" if multi else 'GPU'
+        sclk_row = {
+            'key': f"gpu:{g['card']}:sclk",
+            'label': label,
+            'live': g['sclk_mhz'],
+            'requested': False,
+            'minimum': g['sclk_min'],
+            'maximum': g['sclk_max'],
+            'hardware': g['sclk_hw'],
+        }
+        g['sclk_row'] = sclk_row
+        if g['mclk_mhz'] is not None or g['mclk_max'] is not None:
+            g['mclk_row'] = {
+                'key': f"gpu:{g['card']}:mclk",
+                'label': f"{label} mem",
+                'live': g['mclk_mhz'],
+                'requested': False,
+                'minimum': g['mclk_min'],
+                'maximum': g['mclk_max'],
+                'hardware': g['mclk_hw'],
+            }
+        else:
+            g['mclk_row'] = None
+        if g['sclk_mhz'] is not None or g['sclk_max'] is not None:
+            compact_rows.append(sclk_row)
+
+    return gpus, compact_rows
+
+
+def read_clock_telemetry():
+    """Collect audited CPU and GPU clock telemetry for compact and extended views."""
+    cpu = read_cpu_clocks()
+    gpus, gpu_rows = read_gpu_clocks()
+    rows = list(cpu['clusters']) + list(gpu_rows)
+    return {'cpu': cpu, 'gpus': gpus, 'rows': rows}
+
+
+class ClockHistory:
+    """Rolling 24-sample sparkline history per clock domain (matches avminfo)."""
+    def __init__(self):
+        self.values = {}
+        self.uptime = None
+
+    def update(self, clock_data, uptime=0):
+        if self.uptime is not None and uptime < self.uptime:
+            self.values.clear()
+        self.uptime = uptime
+        if not clock_data:
+            return
+        seen = set()
+        all_rows = list(clock_data.get('rows', []))
+        for g in clock_data.get('gpus', []):
+            if g.get('sclk_row'):
+                all_rows.append(g['sclk_row'])
+            if g.get('mclk_row'):
+                all_rows.append(g['mclk_row'])
+        for row in all_rows:
+            key = row['key']
+            if key in seen:
+                row['history'] = list(self.values.get(key, []))
+                continue
+            seen.add(key)
+            history = self.values.setdefault(key, [])
+            history.append(row.get('live'))
+            del history[:-24]
+            row['history'] = list(history)
+
+
+def clock_panel(rows, width, show_help=None):
+    """Render compact avminfo-matched GHz table with sparkline history."""
+    if width < 54:
+        return [f' {DIM}Clocks: widen terminal · g hide{RESET}']
+    if not rows:
+        return [f' {DIM}Clocks: unavailable on this device [g hide]{RESET}']
+
+    def ghz(v):
+        return '—' if v is None else f'{v / 1000:.3f}'
+
+    compact = width < 76 or not DISPLAY_SETTINGS['clock_history']
+    cell = 6 if compact else 7
+    label_width = 9 if compact else 12
+
+    def columns(label, live, minimum, maximum, hardware, marker=' ', color=''):
+        return (f" {BCYAN}{label:<{label_width}}{RESET}"
+                f"{BWHITE}{live:>{cell}}{RESET}{marker}"
+                f"{minimum:>{cell}}{color}{maximum:>{cell}}{RESET}"
+                f"{hardware:>{cell}}")
+
+    header = columns('GHz', 'Live', 'Min', 'Max', 'HW max')
+    if not compact:
+        header += '   History → now'
+    out = [header]
+    for r in rows:
+        capped = (r.get('capped') or
+                  (r.get('maximum') is not None and r.get('hardware') is not None
+                   and r['maximum'] < r['hardware'] - 1.0))
+        color = DIM if r.get('vote') else BYELLOW if capped else BGREEN
+        line = columns(r['label'], ghz(r.get('live')), ghz(r.get('minimum')),
+                       ghz(r.get('maximum')), ghz(r.get('hardware')),
+                       '*' if r.get('requested') else ' ', color)
+        if not compact and not r.get('vote'):
+            scale = r.get('hardware') or r.get('maximum')
+            n = max(1, min(24, width - (1 + label_width + cell * 4 + 1 + 3)))
+            graph = ''.join(
+                '·' if v is None or not scale else '▁▂▃▄▅▆▇█'[min(7, max(0, int(7 * v / scale)))]
+                for v in r.get('history', [])[-n:]
+            )
+            graph = graph.rjust(n) if graph else 'collecting…'.rjust(n)
+            line += f'   {color}{graph}{RESET}'
+        out.append(line)
+    if (DISPLAY_SETTINGS['clock_help'] if show_help is None else show_help):
+        out.append(f'{DIM} Min/Max=effective · *=estimate · g hide · G extended{RESET}')
+        if not compact:
+            out.append(f'{DIM} History: older → newest; height = clock, ▁ low / █ HW max{RESET}')
+    return out
 
 
 def get_uptime():
@@ -1321,7 +2066,8 @@ VIEW_MODES = [
 
 # ── Dashboard Rendering ───────────────────────────────────────────────
 
-def footer_rows(width, count, filter_label='Filter', android=False, lite=False, parked_count=0):
+def footer_rows(width, count, filter_label='Filter', android=False, lite=False, parked_count=0,
+                show_clocks=True):
     controls = [('q', 'quit', DIM), ('1-2' if lite else '1-4', 'view', DIM),
                 ('v', filter_label, DIM), ('+/-', count, DIM)]
     if not android:
@@ -1331,8 +2077,9 @@ def footer_rows(width, count, filter_label='Filter', android=False, lite=False, 
         unpark_color = BGREEN if parked_count else DIM
         controls += [('f', 'swap', BMAGENTA), ('u', 'unswap', BGREEN),
                      ('p', 'park', BCYAN), ('o', unpark_label, unpark_color),
-                     ('k', 'sig', BRED), ('r', 'recomp', BMAGENTA), ('w', 'wb', BCYAN)]
-    controls += [('Space', 'pause', DIM)]
+                     ('k', 'sig', BRED), ('r', 'recomp', BMAGENTA), ('w', 'wb', BCYAN), ('A', 'actions', BYELLOW),
+                     (',', 'defaults', DIM), (']', 'zRAM', DIM), (';', 'receipt', DIM), ('F5', 'refresh', DIM)]
+    controls += [('g/G', 'clocks', BCYAN if show_clocks else DIM), ('Space', 'pause', DIM), ('?', 'keys', DIM)]
     if not lite:
         controls += [('m', 'select', BYELLOW)]
     return control_rows(controls, width)
@@ -1365,7 +2112,8 @@ def manager_footer_rows(manager, width, count, filter_label, parked_count=0):
         ('t', 'CPU ' + _cpu_mode, BCYAN),
         ('+/-', count, DIM), ('f', 'swap', BMAGENTA), ('u', 'unswap', BGREEN),
         ('p', 'park', BCYAN), ('o', unpark_label, unpark_color),
-        ('x', 'signal', BRED), ('m', 'exit', DIM),
+        ('x', 'signal', BRED), ('w/r', 'wb/recomp', BCYAN), (',', 'defaults', DIM),
+        (']', 'zRAM', DIM), (';', 'receipt', DIM), ('F5', 'refresh', DIM), ('?', 'keys', DIM), ('m', 'exit', DIM),
     ], width)
     if manager.notice:
         rows.append(f" {BYELLOW}{manager.notice}{RESET}")
@@ -1440,7 +2188,8 @@ def dirty_fields(knobs):
 
 def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
                    proc_limit, cpu_pct, temps, loadavg, uptime_s,
-                   zones=None, vmstat_deltas=None, proc_filter=0, manager=None):
+                   zones=None, vmstat_deltas=None, proc_filter=0, manager=None,
+                   clock_data=None, show_clocks=True):
     """Render the complete dashboard, adapting to terminal width AND height."""
     lines = []
     tw, th = get_term_size()
@@ -1487,6 +2236,7 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
     if manager_active:
         manager.cursor = min(max(0, manager.cursor), max(0, len(ordered) - 1))
 
+    action_status = manager.action.display_status() if manager is not None else ''
     has_zram = zr.get('orig', 0) > 0
     zram_busy = bool(zr.get('busy'))
     display_zones = sorted(zones, key=lambda z: z.get('managed', 0), reverse=True)[:3]
@@ -1537,6 +2287,10 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
              f"/{loadavg['l5']:.2f}/{loadavg['l15']:.2f}"
              f" {DIM}({ncpu}c, {loadavg['running']}/{loadavg['total']}){RESET}"
              f"{temp_str}")
+
+    if show_clocks and not is_tiny:
+        for row in clock_panel((clock_data or {}).get('rows', []), tw):
+            emit(row)
 
     # ── RAM ─────────────────────────────────────────────────────────
     total_ram = mem.get('MemTotal', 1)
@@ -1628,7 +2382,7 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
                 emit(row)
     if zram_busy:
         sample = 'cached' if zr.get('sample_time') is not None else 'waiting for first sample'
-        emit(f" {BYELLOW}ZRAM  busy · {zr.get('activity', 'owner unknown')} · {sample}{RESET}")
+        emit(f" {BYELLOW}ZRAM  busy · {zr.get('activity', 'owner unknown')} · [A] stop info · {sample}{RESET}")
 
     # ── PSI ─────────────────────────────────────────────────────────
     s10 = psi['some']['avg10']
@@ -1727,7 +2481,9 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
     if manager_active:
         count_hint = f"{len(ordered)}-{len(ordered)}/{len(ordered)}"
     footer_height = len(manager_footer_rows(manager, tw, count_hint, filter_label, parked_count=parked_count)
-                        if manager_active else footer_rows(tw, count_hint, filter_label, parked_count=parked_count))
+                        if manager_active else footer_rows(tw, count_hint, filter_label, parked_count=parked_count,
+                                                           show_clocks=show_clocks))
+    footer_height += int(bool(action_status))
     parked_banner_lines = 1 if parked_count else 0
     table_chrome = 5 + parked_banner_lines + footer_height
     if manager_active and len(lines) + table_chrome + min(5, len(ordered)) > th:
@@ -1887,10 +2643,191 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
                   if manager_active and shown else
                   f"{shown}" if shown == total_procs else f"{shown}/{total_procs}")
     footer = (manager_footer_rows(manager, tw, count_info, filter_label, parked_count=parked_count)
-              if manager_active else footer_rows(tw, count_info, filter_label, parked_count=parked_count))
+              if manager_active else footer_rows(tw, count_info, filter_label, parked_count=parked_count,
+                                                 show_clocks=show_clocks))
+    if action_status:
+        emit(f' {BYELLOW}{action_status}{RESET}')
     for row in footer:
         emit(row)
 
+    return "\n".join(lines)
+
+
+def _clock_bar(frac, width=12, color=BCYAN):
+    frac = max(0.0, min(1.0, frac))
+    filled = int(round(frac * width))
+    return f"{color}{'█' * filled}{GRAY}{'░' * (width - filled)}{RESET}"
+
+
+def _load_color(pct):
+    if pct >= 85:
+        return BRED
+    if pct >= 60:
+        return BYELLOW
+    return BGREEN
+
+
+def _temp_color(temp_c, warn=72.0, hot=85.0):
+    if temp_c is None:
+        return GRAY
+    if temp_c >= hot:
+        return BRED
+    if temp_c >= warn:
+        return BYELLOW
+    return BGREEN
+
+
+def draw_clocks_view(clock_data, core_loads, temps, loadavg, uptime_s,
+                     paused, interval, show_inline_clocks=True):
+    """Render the extended on-demand CPU & GPU clocks view (key: G / --clocks)."""
+    lines = []
+    tw, th = get_term_size()
+    clock_data = clock_data or {}
+    core_loads = core_loads or {}
+    temps = temps or {}
+
+    def emit(text):
+        lines.append(f"{fit_line(text, tw)}{ERASE_EOL}")
+
+    status = f"{BRED}PAUSED{RESET}" if paused else f"{BGREEN}LIVE{RESET}"
+    uptxt = fmt_duration(uptime_s) if uptime_s else ''
+    host = os.uname().nodename
+    emit(f" {BOLD}{BCYAN}vminfo{RESET}  {BWHITE}Clocks{RESET}  {status}  "
+         f"{DIM}{host} · up {uptxt} · {interval:.2f}s{RESET}")
+    emit(f" {CYAN}{'━' * max(1, tw - 2)}{RESET}")
+
+    # Summary table (identical format to avminfo / inline dashboard panel)
+    for row in clock_panel(clock_data.get('rows', []), tw, show_help=False):
+        emit(row)
+
+    cpu = clock_data.get('cpu') or {}
+    cores = cpu.get('cores') or []
+    clusters = cpu.get('clusters') or []
+    gpus = clock_data.get('gpus') or []
+
+    # Build GPU lines and footer up front so core rows know exact remaining height
+    gpu_lines = [f" {GRAY}{'─' * max(1, tw - 2)}{RESET}"]
+    if gpus:
+        for g in gpus:
+            busy = g.get('busy')
+            b_str = f"{_load_color(busy)}{busy:3d}%{RESET}" if busy is not None else f"{GRAY}n/a{RESET}"
+            parts = [f" {BOLD}GPU {g['card']}{RESET}", f"busy {b_str}"]
+            if g.get('temp_edge') is not None:
+                te = g['temp_edge']
+                parts.append(f"edge {_temp_color(te, 72.0, 85.0)}{te:.1f}°C{RESET}")
+            if g.get('temp_junc') is not None:
+                tj = g['temp_junc']
+                parts.append(f"junc {_temp_color(tj, 80.0, 95.0)}{tj:.1f}°C{RESET}")
+            if g.get('power_w') is not None:
+                plbl = g.get('power_label') or 'pwr'
+                parts.append(f"{DIM}{plbl}{RESET} {BWHITE}{g['power_w']:.1f}W{RESET}")
+            if g.get('dpm'):
+                parts.append(f"{DIM}dpm={g['dpm']}{RESET}")
+            gpu_lines.append('  '.join(parts))
+
+            # Per-GPU clock table (SCLK + MCLK) with sparklines
+            sub_rows = [r for r in (g.get('sclk_row'), g.get('mclk_row')) if r]
+            if sub_rows and tw >= 54:
+                for row in clock_panel(sub_rows, tw, show_help=False)[1:]:
+                    gpu_lines.append(row)
+
+            extra = []
+            if g.get('socclk_mhz') is not None:
+                extra.append(f"socclk {g['socclk_mhz']:.0f} MHz")
+            if g.get('fclk_mhz') is not None:
+                extra.append(f"fclk {g['fclk_mhz']:.0f} MHz")
+            if g.get('vram_used') is not None and g.get('vram_total'):
+                extra.append(f"VRAM {to_human(g['vram_used'])}/{to_human(g['vram_total'])}")
+            if g.get('gtt_used') is not None and g.get('gtt_total'):
+                extra.append(f"GTT {to_human(g['gtt_used'])}/{to_human(g['gtt_total'])}")
+            if extra:
+                gpu_lines.append(f"   {DIM}{' · '.join(extra)}{RESET}")
+    else:
+        gpu_lines.append(f" {BOLD}GPU{RESET}  {GRAY}no DRM sysfs metrics found{RESET}")
+
+    footer = control_rows([
+        ('G', 'dashboard', BCYAN),
+        ('1-4', 'view', DIM),
+        ('g', f"inline {'on' if show_inline_clocks else 'off'}", BCYAN if show_inline_clocks else DIM),
+        ('+/-', f'rate {interval:.2f}s', DIM),
+        ('Space', 'pause', DIM),
+        ('q', 'quit', DIM),
+    ], tw)
+
+    # ── CPU details & per-core grid ──────────────────────────────────
+    emit(f" {GRAY}{'─' * max(1, tw - 2)}{RESET}")
+    if cores:
+        tot_load = core_loads.get('total', 0.0)
+        avg_mhz = sum(c['cur_mhz'] for c in cores) / len(cores)
+        max_mhz = max(c['cur_mhz'] for c in cores)
+        min_mhz = min(c['cur_mhz'] for c in cores)
+        cpu_t = temps.get('cpu')
+        t_str = f"{_temp_color(cpu_t, 70.0, 82.0)}{cpu_t:.1f}°C{RESET}" if cpu_t is not None else f"{GRAY}n/a{RESET}"
+        emit(f" {BOLD}CPU{RESET}  load {_load_color(tot_load)}{tot_load:5.1f}%{RESET}  "
+             f"avg {BCYAN}{avg_mhz:4.0f}{RESET}  peak {BWHITE}{max_mhz:4.0f}{RESET}  "
+             f"min {DIM}{min_mhz:4.0f}{RESET} MHz  temp {t_str}  "
+             f"{DIM}load {loadavg['l1']:.2f}/{loadavg['l5']:.2f}/{loadavg['l15']:.2f}{RESET}")
+        meta_parts = [f"{cpu.get('driver', '?')}/{cpu.get('governor', '?')}"]
+        if cpu.get('epp'):
+            meta_parts.append(f"epp={cpu['epp']}")
+        if cpu.get('boost') is not None:
+            meta_parts.append(f"boost={'on' if cpu['boost'] else 'off'}")
+        if any(cl.get('capped') for cl in clusters):
+            meta_parts.append(f"{RESET}{BYELLOW}freq capped < HW max{RESET}{DIM}")
+        elif any(cl.get('pinned_max') for cl in clusters):
+            meta_parts.append("min=max pinned")
+        meta_parts.append("bar=clock %=load")
+        emit(f" {DIM}{' · '.join(meta_parts)}{RESET}")
+
+        per_row = 2 if tw >= 82 else 1
+        bar_w = 12 if per_row == 2 else max(8, min(20, tw - 26))
+        cell_fmt = []
+        for c in cores:
+            ld = core_loads.get(c['id'], 0.0)
+            lo = c['hw_min_mhz']
+            hi = c['hw_max_mhz']
+            if hi > lo > 0:
+                frac = (c['cur_mhz'] - lo) / (hi - lo)
+            elif hi > 0:
+                frac = c['cur_mhz'] / hi
+            else:
+                frac = 0.0
+            capped_core = (c['scaling_max_mhz'] is not None and hi > 0
+                           and c['scaling_max_mhz'] < hi - 1.0)
+            bcol = BYELLOW if capped_core else BCYAN
+            mark = '*' if c.get('requested') else ' '
+            cell = (f"C{c['id']:02d} {BWHITE}{c['cur_mhz']:4.0f}{RESET}{DIM}MHz{RESET}{mark}"
+                    f"{_clock_bar(frac, bar_w, bcol)} "
+                    f"{_load_color(ld)}{ld:4.0f}%{RESET}")
+            cell_fmt.append(cell)
+
+        half = (len(cell_fmt) + per_row - 1) // per_row
+        core_rows = []
+        for r in range(half):
+            if per_row == 2:
+                left = cell_fmt[r]
+                right = cell_fmt[r + half] if r + half < len(cell_fmt) else ''
+                core_rows.append(f"  {left}   {right}")
+            else:
+                core_rows.append(f"  {cell_fmt[r]}")
+
+        avail_for_cores = max(2, th - len(lines) - len(gpu_lines) - len(footer) - 2)
+        if len(core_rows) > avail_for_cores:
+            for row in core_rows[:max(1, avail_for_cores - 1)]:
+                emit(row)
+            hidden = len(core_rows) - max(1, avail_for_cores - 1)
+            emit(f"  {DIM}… +{hidden} more core rows (enlarge terminal to view all){RESET}")
+        else:
+            for row in core_rows:
+                emit(row)
+    else:
+        emit(f" {BOLD}CPU{RESET}  {GRAY}no cpufreq sysfs metrics found{RESET}")
+
+    for row in gpu_lines:
+        emit(row)
+    emit('')
+    for row in footer:
+        emit(row)
     return "\n".join(lines)
 
 
@@ -1926,6 +2863,10 @@ def parse_terminal_input(data, in_paste=False, text=False):
             continue
 
         byte = data[pos]
+        if byte == 0x9b:
+            # Some terminals use the single-byte CSI form for mouse reports.
+            data = b'\x1b[' + data[pos + 1:]
+            pos, byte = 0, 0x1b
         if byte != 0x1b:
             # Dashboard commands are ASCII. Ignore other UTF-8 bytes rather
             # than treating part of a multibyte character as a command.
@@ -1975,6 +2916,7 @@ def parse_terminal_input(data, in_paste=False, text=False):
                 b'\033[C': 'RIGHT', b'\033[D': 'LEFT',
                 b'\033[H': 'HOME', b'\033[F': 'END',
                 b'\033[1~': 'HOME', b'\033[4~': 'END',
+                b'\033[15~': 'F5',
                 b'\033[7~': 'HOME', b'\033[8~': 'END',
                 b'\033[5~': 'PAGEUP', b'\033[6~': 'PAGEDOWN',
             }
@@ -2048,10 +2990,7 @@ class RawTerminal:
     def __init__(self):
         self.fd = sys.stdin.fileno()
         self.old_settings = None
-        self.input_buffer = b''
-        self.in_paste = False
         self.screen_generation = 0
-        self.input_buffer_since = None
 
     def __enter__(self):
         global _dashboard_terminal_active
@@ -2060,7 +2999,7 @@ class RawTerminal:
             import termios
             import tty
             self.old_settings = termios.tcgetattr(self.fd)
-            tty.setcbreak(self.fd)
+            tty.setcbreak(self.fd, termios.TCSANOW)
             sys.stdout.write(f'\033[?25l{MOUSE_INPUT_ON}')
             sys.stdout.flush()
         return self
@@ -2089,28 +3028,23 @@ class RawTerminal:
             chunks.append(chunk)
 
         if not chunks:
-            # A delayed mouse report may begin with a lone Escape. Never turn
-            # its prefix into a manager-exit command; m leaves manager mode.
             return []
 
-        data = self.input_buffer + b''.join(chunks)
-        keys, self.input_buffer, self.in_paste = parse_terminal_input(
-            data, self.in_paste)
-        self.input_buffer_since = time.monotonic() if self.input_buffer else None
-        return keys
+        return decode_tty(b''.join(chunks))
 
     def suspend(self):
         if self.old_settings is not None:
             import termios
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old_settings)
-            sys.stdout.write(f'{MOUSE_INPUT_ON}\033[?25h\033[?1049l')
+            sys.stdout.write(f'\033[?25h\033[?1049l{MOUSE_INPUT_ON}')
             sys.stdout.flush()
 
     def resume(self):
         self.screen_generation += 1
         if self.old_settings is not None:
             import tty
-            tty.setcbreak(self.fd)
+            import termios
+            tty.setcbreak(self.fd, termios.TCSANOW)
             sys.stdout.write(
                 f'\033[?1049h\033[2J\033[H\033[?25l{MOUSE_INPUT_ON}')
             sys.stdout.flush()
@@ -2223,7 +3157,7 @@ def resolve_process_selection(choice, processes, view_idx, action):
             skipped.append((proc, 'below --min-rss'))
         elif spec['maximum'] is not None and proc.get(metric, 0) > spec['maximum']:
             skipped.append((proc, f'{metric} exceeds size filter'))
-        elif action != 'signal' and proc.get(metric, 0) <= 0:
+        elif action != 'signal' and not _proc_has_action_memory(proc, action):
             skipped.append((proc, 'no swap to recover' if action == 'unswap' else 'no resident memory'))
         else:
             selected.append(proc)
@@ -2259,7 +3193,27 @@ def prompt_process_selection(processes, view_idx, proc_limit, action, preselecte
     return selected
 
 
-def action_identities(processes, expected_identities=None):
+def _proc_has_action_memory(proc, op):
+    if op == 'signal':
+        return True
+    metric = 'rss' if op == 'forceswap' else 'swap'
+    if proc.get(metric, 0) > 0:
+        return True
+    # Frozen manager or paused snapshots can lag behind live RSS/VmSwap growth.
+    pid = str(proc['pid'])
+    expected = snapshot_identity(proc)
+    if expected is None or read_process_identity(pid) != expected:
+        return False
+    status = _read_proc_field(pid, 'status') or ''
+    field = 'VmRSS:' if op == 'forceswap' else 'VmSwap:'
+    for line in status.splitlines():
+        if line.startswith(field):
+            parts = line.split()
+            return len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) > 0
+    return False
+
+
+def action_identities(processes, expected_identities=None, report=print):
     identities = {}
     for proc in processes:
         pid = str(proc['pid'])
@@ -2267,9 +3221,11 @@ def action_identities(processes, expected_identities=None):
                     else snapshot_identity(proc))
         current = read_process_identity(pid)
         if int(pid) <= 1 or int(pid) == os.getpid():
-            print(f'[-] Refusing PID {pid}.')
+            if report:
+                report(f'[-] Refusing PID {pid}.')
         elif expected is None or current is None or expected != current:
-            print(f'[-] Skipping PID {pid}: exited, reused, changed owner, or unavailable.')
+            if report:
+                report(f'[-] Skipping PID {pid}: exited, reused, changed owner, or unavailable.')
         else:
             identities[pid] = current
     return identities
@@ -2296,47 +3252,6 @@ def return_to_dashboard(term):
         pass
     finally:
         term.resume()
-
-
-def run_swap_action(op, processes, view_idx, proc_limit, term,
-                    preselected=None, expected_identities=None):
-    """Hand selected PID/start/UID selections to the existing memory helper."""
-    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), op)
-    term.suspend()
-    try:
-        verb = "Force-swap (evict)" if op == 'forceswap' else "Unswap (fault back)"
-        print(f"\n{BOLD}{BCYAN}== {verb} =={RESET}")
-        selected = prompt_process_selection(processes, view_idx, proc_limit, op, preselected)
-        if not selected:
-            return
-        print_process_selection(selected)
-        print('[!] Applications can stall while their pages move between RAM and swap.')
-        # Owner 2026-11-16: execute the selected action without a yes/no step.
-        # if keyboard_input('Confirm [y/N]: ').strip().casefold() not in {'y', 'yes'}:
-        #     print('Cancelled.')
-        #     return
-        identities = action_identities(selected, expected_identities)
-        if not identities:
-            print('[-] No selected process passed identity checks.')
-            return
-        command = ['sudo', '--', exe, '--yes']
-        if op == 'forceswap':
-            command += ['--on-error', 'skip']
-        elif op == 'unswap':
-            command.append('--_force-resolved')
-        if any(identity['uid'] != os.getuid() for identity in identities.values()):
-            command.append('--system-wide')
-        command += resolved_arguments(identities)
-        print(f"[>] {op} · {len(identities)} verified PID(s)", flush=True)
-        result = subprocess.run(command)
-        if result.returncode:
-            print(f'[-] {op} exited {result.returncode}.')
-    except (EOFError, KeyboardInterrupt):
-        print('Cancelled.')
-    except OSError as error:
-        print(f'[-] Failed to run {op}: {error}')
-    finally:
-        return_to_dashboard(term)
 
 
 def normalize_signal(value):
@@ -2433,91 +3348,538 @@ def run_guarded_signal_cli(argv):
         return 2
 
 
-def run_signal_action(processes, view_idx, proc_limit, term,
-                      preselected=None, expected_identities=None):
-    term.suspend()
-    show_result = True
+RECOMP_MODES = ('tier1', 'tier2', 'tier3', 'idle', 'huge-idle', 'huge', 'all')
+WRITE_MODES = ('auto', 'idle', 'huge', 'huge-idle', 'cold', 'incompressible')
+MODE_KEYS = {'h': ('w', 'huge'), 'i': ('w', 'incompressible'),
+             'r': ('r', 'huge'), 'a': ('r', 'all')}
+ACTION_DEFAULTS = {
+    'signal': 'TERM', 'write_mode': 'auto', 'allowance': 'policy', 'mark': 'all',
+    'recomp_mode': 'tier1', 'priority': '1', 'age': 'default', 'max_work': 'full',
+}
+SETTING_LABELS = {
+    'signal': 'Quick x signal',
+    'write_mode': 'Writeback mode (' + ', '.join(WRITE_MODES) + ')',
+    'allowance': 'Writeback allowance (policy, size or !size for manual override)',
+    'mark': 'Manual idle mark (all, existing or seconds)',
+    'recomp_mode': 'Recompression mode (' + ', '.join(RECOMP_MODES) + ')',
+    'priority': 'Compressor priority for idle, huge or all (1-3)',
+    'age': 'Recompression idle age (default or seconds)',
+    'max_work': 'Recompression work (full or size)',
+}
+
+
+def action_settings_path():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'vminfo/actions.json'
+
+
+def validated_setting(key, value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'Invalid {key}.')
+    value = value.strip().lower()
+    if key == 'signal':
+        return signal_name(normalize_signal(value)).removeprefix('SIG')
+    if ((key == 'allowance' and value != 'policy') or
+            (key == 'max_work' and value != 'full')):
+        size = value.removeprefix('!') if key == 'allowance' else value
+        if not 0 < parse_action_size(size) <= 2**63-1:
+            raise ValueError('Choose a positive size.')
+        return value
+    if key in ('age', 'mark') and re.fullmatch(r'[0-9]{1,10}', value):
+        return value
+    choices = {'write_mode': WRITE_MODES, 'recomp_mode': RECOMP_MODES,
+               'priority': ('1', '2', '3'), 'mark': ('all', 'existing'), 'age': ('default',),
+               'allowance': ('policy',), 'max_work': ('full',)}
+    if value not in choices[key]:
+        raise ValueError(f"Invalid {key}. {SETTING_LABELS[key]}.")
+    return value
+
+
+def action_settings():
     try:
-        print(f"\n{BOLD}{BRED}== Signal selected processes =={RESET}")
-        selected = prompt_process_selection(processes, view_idx, proc_limit, 'signal', preselected)
-        if not selected:
-            return
-        print_process_selection(selected)
-        identities = action_identities(selected, expected_identities)
-        if not identities:
-            print('[-] No selected process passed identity checks.')
-            return
-        default = preferred_signal()
-        choice = keyboard_input(f'Signal [{default}] · Enter sends to {len(identities)} selected · Ctrl+C cancels: ')
-        sig = normalize_signal(choice.strip() or default)
-        if signal_name(sig).removeprefix('SIG') != default:
-            remember_signal(sig)
-        if all(target['uid'] == os.getuid() for target in identities.values()):
-            status = signal_snapshot_pids(sig, identities)
-        else:
-            result = subprocess.run(['sudo', '--', sys.executable, os.path.realpath(__file__),
-                                     '--_signal', str(int(sig))] + resolved_arguments(identities),
-                                    text=True, capture_output=True)
-            status = result.returncode
-            if result.stdout.strip():
-                print(result.stdout.strip())
-            if status:
-                print(result.stderr.strip() or f'[-] Signal action exited {status}.')
-        show_result = status != 0
-        if not status:
-            return f'{signal_name(sig)} sent to {len(identities)} selected.'
+        data = json.loads(action_settings_path().read_text())
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError('Expected a JSON object in actions.json.')
+    return {k: validated_setting(k, data.get(k, v)) for k, v in ACTION_DEFAULTS.items()}
+
+
+def ask_setting(key, current):
+    answer = keyboard_input(f'{SETTING_LABELS[key]} [{current}]: ').strip() or current
+    return validated_setting(key, answer)
+
+
+def edit_action_settings(term):
+    term.suspend()
+    try:
+        settings = action_settings()
+        for key in settings:
+            settings[key] = ask_setting(key, settings[key])
+        if not save_display_settings(settings, action_settings_path()):
+            return 'Could not save action defaults.'
+        return 'Action defaults saved.'
     except (EOFError, KeyboardInterrupt):
-        show_result = False
-        return 'Signal cancelled.'
-    except (OSError, ValueError) as error:
-        print(f'[-] {error}')
+        return 'Settings edit cancelled.'
+    except (ValueError, OSError, OverflowError) as error:
+        return f'Settings error: {error}'
     finally:
-        if show_result:
-            return_to_dashboard(term)
+        term.resume()
+
+
+def process_command(key, identities, settings, review):
+    args = resolved_arguments(identities)
+    foreign = any(v['uid'] != os.getuid() for v in identities.values())
+    if key in ('k', 'x'):
+        sig = normalize_signal(settings['signal'])
+        if review or key == 'k':
+            last = preferred_signal()
+            sig = normalize_signal(keyboard_input(f'Signal [{last}]: ').strip() or last)
+        command = [sys.executable, os.path.realpath(__file__), '--_signal', str(int(sig)), *args]
+        return (['sudo', '-n', '--', *command] if foreign else command), signal_name(sig)
+    op = 'forceswap' if key == 'f' else 'unswap'
+    command = ['sudo', '-n', '--', str(Path(__file__).resolve().with_name(op)), '--yes']
+    label = op + ' full'
+    if key == 'f':
+        command += ['--on-error', 'skip']
+        if review:
+            cap = keyboard_input('Virtual advice per PID (full or size) [full]: ').strip().lower()
+            if cap not in ('', 'full'):
+                if parse_action_size(cap) < os.sysconf('SC_PAGE_SIZE'):
+                    raise ValueError('Cap must cover at least one page.')
+                command += ['--max-advice', cap]
+                label = f'{op} {cap}/PID'
+    else:
+        mode = (keyboard_input('Fault-in mode [full/guarded] (full): ').strip().lower()
+                if review else 'full')
+        if mode in ('', 'full'):
+            command.append('--_force-resolved')
+        elif mode == 'guarded':
+            label = 'unswap guarded'
         else:
+            raise ValueError('Choose full or guarded.')
+    if foreign:
+        command.append('--system-wide')
+    return [*command, *args], label
+
+
+def zram_command(key, settings, review, override=None):
+    helper = ['sudo', '-n', '--', '/usr/local/bin/memory-tool-apply']
+    if key == 'r':
+        mode = override or settings['recomp_mode']
+        if review:
+            mode = ask_setting('recomp_mode', mode)
+        priority = settings['priority']
+        if mode.startswith('tier'):
+            priority = mode[-1]
+        elif review:
+            priority = ask_setting('priority', priority)
+        age = settings['age']
+        if review and mode not in ('all', 'huge'):
+            age = ask_setting('age', age)
+        work = ask_setting('max_work', settings['max_work']) if review else settings['max_work']
+        args = [*helper, 'recompress', mode, priority, '' if age == 'default' else age]
+        if work != 'full':
+            page = os.sysconf('SC_PAGE_SIZE')
+            args.append(str((parse_action_size(work) + page - 1) // page))
+        return args, f'recompress {mode}'
+    mode = override or settings['write_mode']
+    apppark = [sys.executable, str(Path(__file__).resolve().with_name('apppark')), 'writeback']
+    if review:
+        mode = keyboard_input(f'Writeback mode ({", ".join(WRITE_MODES)}, pid, page, status) [{mode}]: ').strip().lower() or mode
+    if mode == 'status':
+        return [*apppark, mode], 'writeback status'
+    if mode not in (*WRITE_MODES, 'pid', 'page'):
+        raise ValueError('Unknown writeback mode.')
+    if mode == 'auto':
+        stats = get_zram_stats()
+        if stats.get('busy'):
+            raise ValueError('zRAM is busy.')
+        mode = 'huge' if stats.get('huge', 0) > 0 else 'idle'
+    index = []
+    if mode in ('pid', 'page'):
+        value = keyboard_input('PID (briefly paused): ' if mode == 'pid' else 'zRAM slot: ').strip()
+        if not value.isascii() or not value.isdigit() or (mode == 'pid' and int(value) <= 1):
+            raise ValueError('Invalid PID or slot.')
+        index = [value]
+        if mode == 'pid':
+            identity = read_process_identity(value)
+            if identity is None:
+                raise ValueError('PID is no longer available.')
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            index += ['--identity', f"{boot}:{int(value)}:{identity['start']}:{identity['uid']}"]
+    allowance = ask_setting('allowance', settings['allowance']) if review else settings['allowance']
+    if allowance == 'policy':
+        if index:
+            raise ValueError('A targeted pass needs a manual allowance.')
+        return [*helper, 'writeback', mode], f'writeback {mode} (policy)'
+    args = ['sudo', '-n', '--', *apppark, 'idle' if mode == 'cold' else mode, *index,
+            '--amount', allowance.removeprefix('!')]
+    if allowance.startswith('!'):
+        args.append('--override-manual-budget')
+    if mode in ('idle', 'huge-idle', 'cold'):
+        mark = 'existing' if mode == 'cold' else settings['mark']
+        args += ['--mark', ask_setting('mark', mark) if review else mark]
+    return args, f'writeback {mode} ({allowance})'
+
+
+def _external_zram_busy(processes=()):
+    """Return a busy label if an external process currently holds the ZRAM tier lock."""
+    try:
+        fd = os.open(_ZRAM_ACTION_LOCK, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return zram_busy_label(processes, os.fstat(fd))
+        except OSError:
+            return None
+        return None
+    finally:
+        os.close(fd)
+
+
+def _zram_action_spec(key, command):
+    if key == 'r':
+        return 'recompress', frozenset({'zram'}), frozenset()
+    if command[-2:] == ['writeback', 'status']:
+        return 'writeback-status', frozenset(), frozenset()
+    if 'writeback' in command:
+        idx = command.index('writeback')
+        if idx + 2 < len(command) and command[idx + 1] == 'pid':
+            return 'writeback-pid', frozenset({'zram', 'apppark'}), frozenset({str(command[idx + 2])})
+    return 'writeback', frozenset({'zram'}), frozenset()
+
+
+class ActionJob:
+    """One submitted helper process with its receipt log and concurrency scope."""
+    def __init__(self, job_id, op, label, child, log, *,
+                 resources=frozenset(), target_pids=frozenset()):
+        self.id = job_id
+        self.op = op
+        self.label = label
+        self.child = child
+        self.pid = child.pid
+        self.log = log
+        self.output = None
+        self.resources = frozenset(resources)
+        self.target_pids = frozenset(str(p) for p in target_pids)
+        self.returncode = None
+        self.summary = ''
+
+
+class DashboardAction:
+    """Operator-submitted helpers with independent receipts and scoped concurrency."""
+    MAX_COMPLETED_RECEIPTS = 16
+    MAX_RECEIPT_BYTES = 262144
+
+    def __init__(self):
+        self.jobs = []
+        self.status = ''
+        self._next_id = 1
+        self._needs_refresh = False
+
+    @property
+    def running_jobs(self):
+        return [job for job in self.jobs if job.child is not None]
+
+    @property
+    def child(self):
+        for job in reversed(self.jobs):
+            if job.child is not None:
+                return job.child
+        return None
+
+    @property
+    def log(self):
+        for job in reversed(self.jobs):
+            if job.log and not job.log.closed:
+                return job.log
+        return None
+
+    @property
+    def label(self):
+        for job in reversed(self.jobs):
+            if job.child is not None:
+                return job.label
+        return self.jobs[-1].label if self.jobs else ''
+
+    def consume_refresh(self):
+        due = self._needs_refresh
+        self._needs_refresh = False
+        return due
+
+    def display_status(self):
+        running = self.running_jobs
+        if not running:
+            return self.status
+        if len(running) == 1:
+            sole = running[0]
+            own_prefix = f'{sole.label} running (PID {sole.pid})'
+            if not self.status or self.status.startswith(own_prefix):
+                return self.status or f'{own_prefix}.'
+            return f'[1 running: {sole.label}] {self.status}'
+        if not self.status:
+            return f'[{len(running)} running] ' + ' | '.join(j.label for j in running)
+        return f'[{len(running)} running] {self.status}'
+
+    def conflict_for(self, op, *, resources=frozenset(), target_pids=frozenset(),
+                     processes=()):
+        self.poll()
+        resources = frozenset(resources)
+        target_pids = frozenset(str(p) for p in target_pids)
+        for job in self.running_jobs:
+            shared_res = resources & job.resources
+            if 'zram' in shared_res:
+                hint = '; choose [r]am mode or wait.' if op == 'park' else '.'
+                return f'{job.label} still running (zRAM lock){hint}'
+            if 'apppark' in shared_res:
+                return f'{job.label} still running (apppark lock).'
+            shared_pids = target_pids & job.target_pids
+            if shared_pids:
+                ordered = sorted(shared_pids, key=lambda p: int(p) if p.isdigit() else 0)
+                shown = ', '.join(ordered[:3]) + ('...' if len(ordered) > 3 else '')
+                noun = 'PID' if len(ordered) == 1 else 'PIDs'
+                return f'{noun} {shown} busy in {job.label}.'
+        if 'zram' in resources:
+            ext = _external_zram_busy(processes)
+            if ext:
+                hint = '; choose [r]am mode or wait.' if op == 'park' else '.'
+                return f'zRAM busy · {ext}{hint}'
+        return None
+
+    def submit(self, command, label, *, op='action', resources=frozenset(),
+               target_pids=frozenset(), processes=()):
+        conflict = self.conflict_for(op, resources=resources,
+                                     target_pids=target_pids, processes=processes)
+        if conflict:
+            self.status = conflict
+            return None
+        log = tempfile.TemporaryFile()
+        try:
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=subprocess.STDOUT, process_group=0)
+        except BaseException:
+            log.close()
+            raise
+        job = ActionJob(self._next_id, op, label, child, log,
+                        resources=resources, target_pids=target_pids)
+        self._next_id += 1
+        self.jobs.append(job)
+        others = [j.label for j in self.running_jobs if j is not job]
+        if others:
+            also = ', '.join(reversed(others[-3:]))
+            if len(others) > 3:
+                also += f', +{len(others) - 3} more'
+            self.status = f'{label} running (PID {child.pid}) · also: {also}'
+        else:
+            self.status = f'{label} running (PID {child.pid}).'
+        return job
+
+    def start(self, key, term, rows, view_idx, limit, *, manager=None, override=None):
+        self.poll()
+        review = key.isupper()
+        key = key.lower()
+        targets = key in ('f', 'u', 'x', 'k')
+        if not targets and (key == 'r' or not review):
+            conflict = self.conflict_for('recompress' if key == 'r' else 'writeback',
+                                         resources=frozenset({'zram'}), processes=rows)
+            if conflict:
+                self.status = conflict
+                return
+        prompt = review or (targets and manager is None)
+        if prompt:
+            term.suspend()
+        try:
+            settings = action_settings()
+            if targets:
+                op = {'f': 'forceswap', 'u': 'unswap'}.get(key, 'signal')
+                if manager is None:
+                    selected = prompt_process_selection(rows, view_idx, limit, op)
+                else:
+                    selected = [p for p in rows if str(p['pid']) in manager.selected]
+                    if not selected:
+                        self.status = 'Nothing selected. Tick rows with Space.'
+                        return
+                    if op != 'signal':
+                        selected = [p for p in selected if _proc_has_action_memory(p, op)]
+                        if not selected:
+                            self.status = ('No selected process has swap to unswap.'
+                                           if op == 'unswap'
+                                           else 'No selected process has resident memory.')
+                            return
+                if prompt and selected:
+                    print_process_selection(selected)
+                ident = action_identities(selected, manager.identities if manager else None,
+                                          report=print if prompt else None)
+                if not ident:
+                    self.status = 'No eligible identity-checked processes.'
+                    return
+                target_pids = frozenset(ident.keys()) if op != 'signal' else frozenset()
+                conflict = self.conflict_for(op, target_pids=target_pids, processes=rows)
+                if conflict:
+                    self.status = conflict
+                    return
+                command, label = process_command(key, ident, settings, review)
+                label += f' · {len(ident)} PID(s)'
+                resources = frozenset()
+            else:
+                command, label = zram_command(key, settings, review, override)
+                op, resources, target_pids = _zram_action_spec(key, command)
+                conflict = self.conflict_for(op, resources=resources,
+                                             target_pids=target_pids, processes=rows)
+                if conflict:
+                    self.status = conflict
+                    return
+            if review:
+                print(shlex.join(command))
+                if keyboard_input(f'Apply {label}? [y/N] ').strip().lower() not in ('y', 'yes'):
+                    self.status = 'Action cancelled.'
+                    return
+            job = self.submit(command, label, op=op, resources=resources,
+                              target_pids=target_pids, processes=rows)
+            if job is not None and targets and key in ('x', 'k') and prompt:
+                remember_signal(int(command[command.index('--_signal') + 1]))
+        except (KeyboardInterrupt, EOFError):
+            self.status = 'Action cancelled.'
+        except (ValueError, OSError, OverflowError) as error:
+            self.status = f'Action failed: {error}'
+        finally:
+            if prompt:
+                term.resume()
+
+    @classmethod
+    def _finalize_log(cls, job):
+        log = job.log
+        if not log or log.closed:
+            job.log = None
+            return ''
+        try:
+            end = os.fstat(log.fileno()).st_size
+            start = max(0, end - cls.MAX_RECEIPT_BYTES)
+            raw = os.pread(log.fileno(), end - start, start).decode(errors='replace')
+            job.output = ('...(truncated earlier output)...\n' + raw) if start > 0 else raw
+        except OSError:
+            job.output = ''
+        finally:
+            try:
+                log.close()
+            except OSError:
+                pass
+            job.log = None
+        last = next((s.strip() for s in reversed((job.output or '').splitlines()) if s.strip()), '')
+        return ''.join(c for c in last if c.isprintable())
+
+    @staticmethod
+    def _format_finished(job):
+        if job.returncode and ('password is required' in job.summary or 'a terminal is required' in job.summary):
+            return f'{job.label} · sudo needs authentication. Run sudo -v in this terminal.'
+        return f'{job.label} · exit {job.returncode} · {job.summary}'
+
+    def _prune_history(self):
+        completed = [j for j in self.jobs if j.child is None]
+        overflow = len(completed) - self.MAX_COMPLETED_RECEIPTS
+        if overflow <= 0:
+            return
+        evict = set(completed[:overflow])
+        for job in evict:
+            if job.log and not job.log.closed:
+                try:
+                    job.log.close()
+                except OSError:
+                    pass
+                job.log = None
+        self.jobs = [j for j in self.jobs if j not in evict]
+
+    def poll(self):
+        finished = []
+        for job in self.jobs:
+            if job.child is None or job.child.poll() is None:
+                continue
+            job.returncode = job.child.returncode
+            job.child = None
+            job.summary = self._finalize_log(job)
+            finished.append(job)
+        if not finished:
+            return False
+        self._needs_refresh = True
+        if len(finished) == 1:
+            self.status = self._format_finished(finished[0])
+        else:
+            self.status = ' ; '.join(self._format_finished(j) for j in finished)
+        self._prune_history()
+        return True
+
+    @staticmethod
+    def _print_job_receipt(job):
+        state = f'running (PID {job.pid})' if job.child is not None else f'exit {job.returncode}'
+        print(f'{BOLD}{job.label}{RESET} · {state}')
+        if job.child is None and job.output is not None:
+            data = job.output
+        elif job.log and not job.log.closed:
+            # pread leaves the helper's shared write offset alone, including
+            # when someone opens the live receipt mid-action.
+            end = os.fstat(job.log.fileno()).st_size
+            data = os.pread(job.log.fileno(), end, 0).decode(errors='replace')
+        else:
+            print('(receipt log closed)')
+            return
+        if not data.strip():
+            print('(no output yet)')
+            return
+        for line in data.splitlines():
+            print(''.join(c for c in line if c.isprintable()))
+
+    def _print_job_list(self, selected_idx):
+        print(f"{BOLD}{BCYAN}== Action receipts ({len(self.jobs)}) =={RESET}")
+        for idx, job in enumerate(self.jobs, 1):
+            mark = '>' if (idx - 1) == selected_idx else ' '
+            state = f'running (PID {job.pid})' if job.child is not None else f'exit {job.returncode}'
+            print(f' {mark} {idx:>2}) [{state}] {job.label}')
+
+    def show(self, term):
+        self.poll()
+        if not self.jobs:
+            self.status = 'No action receipt yet.'
+            return
+        term.suspend()
+        try:
+            if len(self.jobs) == 1:
+                self._print_job_receipt(self.jobs[0])
+                try:
+                    keyboard_input(f"\n{DIM}[Enter] return to vminfo{RESET} ")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                return
+            selected_idx = len(self.jobs) - 1
+            while True:
+                self._print_job_list(selected_idx)
+                print()
+                self._print_job_receipt(self.jobs[selected_idx])
+                try:
+                    choice = keyboard_input(
+                        f"\n{DIM}[1-{len(self.jobs)}] inspect receipt · [Enter] return to vminfo{RESET} "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    return
+                if not choice:
+                    return
+                if choice.isdigit() and 1 <= int(choice) <= len(self.jobs):
+                    selected_idx = int(choice) - 1
+                    print()
+                else:
+                    print(f'Choose 1-{len(self.jobs)} or press Enter to return.')
+        finally:
             term.resume()
 
-
-def run_zram_action(kind, term):
-    """Run a concise, explicit ZRAM action through the installed helper."""
-    term.suspend()
-    try:
-        print(f"\n{BOLD}{BMAGENTA}== ZRAM {kind} =={RESET}")
-        if kind == "recompress":
-            mode = (keyboard_input("mode [tier1/tier2/tier3/all]: ").strip().casefold()
-                    or "tier1")
-            if mode not in {"tier1", "tier2", "tier3", "idle", "huge", "huge-idle", "all"}:
-                print("[-] Unknown recompression mode.")
-                return
-            command = ["sudo", "/usr/local/bin/memory-tool-apply", "recompress", mode]
-        else:
-            mode = (keyboard_input("mode [idle/huge/huge-idle]: ").strip().casefold()
-                    or "idle")
-            if mode not in {"idle", "huge", "huge-idle", "cold", "incompressible"}:
-                print("[-] Unknown writeback mode.")
-                return
-            command = ["sudo", "/usr/local/bin/memory-tool-apply", "writeback", mode]
-        print(f"[>] {' '.join(command)}")
-        # Owner 2026-11-16: execute the selected action without a yes/no step.
-        # if keyboard_input("Confirm [y/N]: ").strip().casefold() not in {"y", "yes"}:
-        #     print("Cancelled.")
-        #     return
-        result = subprocess.run(command, text=True, capture_output=True)
-        output = (result.stdout + result.stderr).strip()
-        if output:
-            print(output)
-        if result.returncode == 0:
-            print("[+] ZRAM action finished.")
-        else:
-            print(f"[-] ZRAM action exited {result.returncode}.")
-    except (EOFError, KeyboardInterrupt):
-        print("Cancelled.")
-    finally:
-        try:
-            keyboard_input(f"\n{DIM}[Enter] return to vminfo{RESET} ")
-        except (EOFError, KeyboardInterrupt):
-            pass
-        term.resume()
+    def close(self):
+        for job in self.jobs:
+            if job.log and not job.log.closed:
+                try:
+                    job.log.close()
+                except OSError:
+                    pass
 
 
 _last_visible_proc_rows = [0]
@@ -2593,18 +3955,31 @@ def _fetch_parked_groups_json(exe):
 
 
 def run_park_action(term, selected=None, expected_identities=None, *,
-                    processes=None, view_idx=0, proc_limit=10, action=None):
+                    processes=None, view_idx=0, proc_limit=10, action=None,
+                    action_runner=None, all_processes=()):
     """Compact park/unpark UI; process ownership and recovery live in apppark."""
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'apppark')
+    is_unpark = (action == 'unpark') or (action is None and selected is None)
+    if action_runner is not None:
+        conflict = action_runner.conflict_for(
+            'unpark' if is_unpark else 'park',
+            resources=frozenset({'apppark'}),
+            processes=all_processes,
+        )
+        if conflict:
+            action_runner.status = conflict
+            return False
     term.suspend()
     try:
-        exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'apppark')
-        is_unpark = (action == 'unpark') or (action is None and selected is None)
         if is_unpark:
             print(f"\n{BOLD}{BGREEN}== Unpark processes =={RESET}")
             groups = _fetch_parked_groups_json(exe)
             if not groups:
-                print('No parked groups.')
-                return
+                if action_runner is not None:
+                    action_runner.status = 'No parked groups.'
+                else:
+                    print('No parked groups.')
+                return False
             if selected:
                 wanted_pids = {int(p['pid']) for p in selected}
                 wanted_ids = {(int(p['pid']), int(p['start'])) for p in selected if p.get('start') is not None}
@@ -2615,12 +3990,21 @@ def run_park_action(term, selected=None, expected_identities=None, *,
                             matched.append(g)
                             break
                 if matched:
+                    if action_runner is not None:
+                        names = ', '.join(g['label'] for g in matched[:2])
+                        if len(matched) > 2:
+                            names += f', +{len(matched) - 2} more'
+                        cmd = ['sudo', '-n', '--', exe, 'resume', '--yes'] + [g['id'] for g in matched]
+                        return action_runner.submit(
+                            cmd, f'unpark {names}', op='unpark',
+                            resources=frozenset({'apppark'}), processes=all_processes,
+                        ) is not None
                     print(f"[*] Unparking {len(matched)} checked group(s): "
                           + ', '.join(f"{g['label']} ({g['id']})" for g in matched))
                     result = subprocess.run(['sudo', '--', exe, 'resume', '--yes'] + [g['id'] for g in matched])
                     if result.returncode:
                         print('Unpark did not complete; see result above.')
-                    return
+                    return result.returncode == 0
                 print('[*] Checked process(es) are not in a parked group. Choose below:')
             for index, g in enumerate(groups, 1):
                 procs = g.get('processes', ())
@@ -2636,30 +4020,59 @@ def run_park_action(term, selected=None, expected_identities=None, *,
                 prompt = '\nUnpark [# | 1,2 | 1-3 | name | PID | all | q] (empty cancels): '
             raw = keyboard_input(prompt).strip()
             if raw.casefold() in {'q', 'quit', 'c', 'cancel'}:
-                print('Cancelled.')
-                return
+                if action_runner is not None:
+                    action_runner.status = 'Unpark cancelled.'
+                else:
+                    print('Cancelled.')
+                return False
             if not raw:
                 if len(groups) == 1:
                     tokens = ['1']
                 else:
-                    print('Cancelled.')
-                    return
+                    if action_runner is not None:
+                        action_runner.status = 'Unpark cancelled.'
+                    else:
+                        print('Cancelled.')
+                    return False
             else:
                 tokens = raw.split()
+            if action_runner is not None:
+                cmd = ['sudo', '-n', '--', exe, 'resume', '--yes', '--allow-index', *tokens]
+                label = (f"unpark {groups[0]['label']}"
+                         if tokens == ['1'] and len(groups) == 1 else f"unpark {' '.join(tokens)}")
+                return action_runner.submit(
+                    cmd, label, op='unpark',
+                    resources=frozenset({'apppark'}), processes=all_processes,
+                ) is not None
             result = subprocess.run(['sudo', '--', exe, 'resume', '--yes', '--allow-index', *tokens])
             if result.returncode:
                 print('Unpark did not complete; see result above.')
-            return
+            return result.returncode == 0
 
         print(f"\n{BOLD}{BCYAN}== Park processes =={RESET}")
         if selected is None:
             selected = prompt_process_selection(processes or [], view_idx, proc_limit, 'park')
             if not selected:
-                return
+                if action_runner is not None:
+                    action_runner.status = 'Park cancelled.'
+                return False
         identities = action_identities(selected, expected_identities)
         if not identities:
-            print('[-] No selected process passed identity checks.')
-            return
+            if action_runner is not None:
+                action_runner.status = 'No selected process passed identity checks.'
+            else:
+                print('[-] No selected process passed identity checks.')
+            return False
+        if action_runner is not None:
+            conflict = action_runner.conflict_for(
+                'park',
+                resources=frozenset({'apppark'}),
+                target_pids=frozenset(identities.keys()),
+                processes=all_processes,
+            )
+            if conflict:
+                action_runner.status = conflict
+                return False
         print_process_selection(selected)
         choice = keyboard_input('Park with descendants — [d]isk / [r]am (Enter=disk, q/Ctrl+C cancels): ').strip().lower()
         if choice in {'', 'd', 'disk'}:
@@ -2667,18 +4080,44 @@ def run_park_action(term, selected=None, expected_identities=None, *,
         elif choice in {'r', 'ram'}:
             mode = 'ram'
         else:
-            print('Cancelled.')
-            return
+            if action_runner is not None:
+                action_runner.status = 'Park cancelled.'
+            else:
+                print('Cancelled.')
+            return False
+        if action_runner is not None:
+            cmd = ['sudo', '-n', '--', exe, 'park', '--yes', '--tree',
+                   '--mode', mode] + resolved_arguments(identities)
+            resources = frozenset({'apppark', 'zram'} if mode == 'disk' else {'apppark'})
+            label = f'park ({mode}) · {len(identities)} PID(s)'
+            return action_runner.submit(
+                cmd, label, op='park',
+                resources=resources,
+                target_pids=frozenset(identities.keys()),
+                processes=all_processes,
+            ) is not None
         result = subprocess.run(['sudo', '--', exe, 'park', '--yes', '--tree',
                                  '--mode', mode] + resolved_arguments(identities))
         if result.returncode:
             print('Park did not complete; see result above.')
+        return result.returncode == 0
     except (EOFError, KeyboardInterrupt):
-        print('Cancelled.')
+        if action_runner is not None:
+            action_runner.status = 'Action cancelled.'
+        else:
+            print('Cancelled.')
+        return False
     except (OSError, subprocess.CalledProcessError) as error:
-        print(f'[-] {error}')
+        if action_runner is not None:
+            action_runner.status = f'Action failed: {error}'
+        else:
+            print(f'[-] {error}')
+        return False
     finally:
-        return_to_dashboard(term)
+        if action_runner is not None:
+            term.resume()
+        else:
+            return_to_dashboard(term)
 
 
 class ProcessManager:
@@ -2693,6 +4132,7 @@ class ProcessManager:
         self.identities = {}
         self.query = self.notice = ''
         self.was_paused = False
+        self.action = DashboardAction()
 
     def enter(self, processes, paused):
         self.active = True
@@ -2703,6 +4143,14 @@ class ProcessManager:
         self.identities.clear()
         self.query = ''
         self.notice = f'Frozen {len(self.processes)} processes. Tick rows with Space.'
+
+    def refresh(self, fresh):
+        current = {str(p['pid']): snapshot_identity(p) for p in fresh}
+        self.identities = {pid: ident for pid, ident in self.identities.items()
+                           if pid in self.selected and current.get(pid) == ident}
+        self.selected = set(self.identities)
+        self.processes = fresh
+        self.visible_rows = []
 
     def ordered(self, view_idx, proc_filter):
         return ordered_processes(self.processes, view_idx, proc_filter, self.query)
@@ -2781,34 +4229,18 @@ class ProcessManager:
         elif ch in ('o', 'O'):
             checked = [proc for proc in sort_processes(self.processes, view_idx)
                        if str(proc['pid']) in self.selected]
-            run_park_action(term, checked or None, self.identities if checked else None, action='unpark')
-            self.processes = get_enriched_processes()
-            self.selected.clear()
-            self.identities.clear()
-            self.cursor = self.offset = 0
-            self.notice = 'Snapshot refreshed; selection cleared.'
-        elif ch in ('f', 'F', 'u', 'U', 'x', 'X', 'p', 'P'):
-            checked = [proc for proc in sort_processes(self.processes, view_idx)
-                       if str(proc['pid']) in self.selected]
-            if not checked:
-                self.notice = 'Nothing selected; tick rows with Space first.'
+            run_park_action(term, checked or None, self.identities if checked else None,
+                            action='unpark', action_runner=self.action,
+                            all_processes=self.processes)
+        elif ch in ('f', 'F', 'u', 'U', 'x', 'X'):
+            self.action.start(ch, term, self.processes, view_idx, proc_limit, manager=self)
+        elif ch in ('p', 'P'):
+            checked = [p for p in self.processes if str(p['pid']) in self.selected]
+            if checked:
+                run_park_action(term, checked, self.identities, action='park',
+                                action_runner=self.action, all_processes=self.processes)
             else:
-                notice = None
-                if ch.casefold() == 'p':
-                    run_park_action(term, checked, self.identities, action='park')
-                elif ch.casefold() == 'x':
-                    notice = run_signal_action(self.processes, view_idx, proc_limit, term,
-                                               preselected=checked, expected_identities=self.identities)
-                else:
-                    op = 'forceswap' if ch.casefold() == 'f' else 'unswap'
-                    run_swap_action(op, self.processes, view_idx, proc_limit, term,
-                                    preselected=checked, expected_identities=self.identities)
-                # A completed or cancelled action ends this selection transaction.
-                self.processes = get_enriched_processes()
-                self.selected.clear()
-                self.identities.clear()
-                self.cursor = self.offset = 0
-                self.notice = notice or 'Snapshot refreshed; selection cleared.'
+                self.notice = 'Nothing selected; tick rows with Space first.'
         elif ch in ('m', 'M', 'ESC'):
             self.active = False
             self.selected.clear()
@@ -2820,8 +4252,14 @@ class ProcessManager:
 def print_usage():
     print('''vminfo - Desktop memory and process dashboard
 
-Usage: vminfo [--manager | --static] [--low-data | --fast] [--cpu-live | --cpu-average]
+Usage: vminfo [--manager | --clocks | --static] [--no-clocks] [--low-data | --fast] [--cpu-live | --cpu-average]
+writeback status | writeback MODE --amount SIZE | writeback pid PID --amount SIZE
+--actions lists memory-action PIDs and stop commands for your terminal jobs.
+Press A in the dashboard for the same list. Ctrl+C requests a stop in the launching terminal.
+Kernel waits may finish later.
 --manager opens the process picker immediately. X remembers the last confirmed signal.
+--clocks opens the extended per-core CPU & GPU clocks view directly.
+--no-clocks hides the inline CPU/GPU clocks panel at startup.
 Default: 5-second samples, changed rows only; --fast: 0.5-second samples.
 Process CPU defaults to live interval usage; 100% = one logical CPU.
 --cpu-average shows the lifetime average. An unsampled process displays ….
@@ -2832,11 +4270,20 @@ Dashboard:
   m             Freeze the process snapshot and enter manager mode
   1-4           Sort by RSS / CPU / Swap / RSS + Swap
   t             Toggle live / lifetime-average process CPU (also in manager)
+  g             Toggle compact inline CPU/GPU clocks panel (matches avminfo)
+  G             Open / close extended per-core CPU & GPU clocks view
   v             Cycle All / User / System processes
-  +/-           Show more / fewer process rows
+  +/-           Show more / fewer process rows (or refresh rate in clocks view)
   f / u / k     Choose processes to force-swap / unswap / signal
   p / o         Park processes (disk/ram) / unpark parked group(s)
-  r / w         ZRAM recompression / writeback
+  r / w         Apply saved recompression / writeback defaults in place
+  R / W         Choose parameters and confirm before submitting
+  , / ;         Edit saved quick defaults / inspect helper receipts
+  ?             Show this key reference
+  ] h / ] i     Write back huge / incompressible slots
+  ] r / ] a     Recompress huge / all slots
+  F5 / Ctrl-L   Refresh a snapshot including paused views and the manager
+  --user / --system starts the corresponding process filter
   Space         Pause / resume
   q             Quit
 
@@ -2849,7 +4296,8 @@ Manager:
   b             Replace selection with only the rows currently shown
   /             Search by PID, user, UID, name, or command line; blank clears
   i             Inspect the cursor process
-  f / u / x     Force-swap / unswap / signal checked processes
+  f / u / x     Full force-swap / full unswap / quick signal (initially TERM)
+  F / U / X     Choose a per-PID advice cap / guarded or full / signal, then confirm
   p / o         Park checked processes / unpark checked or saved group(s)
   1-4, v, +/-   Change sort, process filter, or visible row count
   m             Leave manager, restoring the prior pause state
@@ -2864,15 +4312,23 @@ snapshot, plus --except, --except-bigger-than, and --min-rss. For example:
   'Isolated Web Co'   or   ff:tab*   or   1234,5678
 
 Actions run after target selection. Unswap faults the selected PIDs directly,
-including under memory pressure, and reports remaining swap.''')
+including under memory pressure, and reports remaining swap. Independent actions
+run concurrently; only conflicting ZRAM/apppark locks or overlapping PID memory
+actions serialize.''')
 
 
 # ── Main ──────────────────────────────────────────────────────────────
 
 def main():
+    if sys.argv[1:2] == ['writeback']:
+        helper = Path(__file__).resolve().with_name('apppark')
+        os.execv(sys.executable, [sys.executable, str(helper), *sys.argv[1:]])
     global _cpu_mode
     if sys.argv[1:2] == ['--_signal']:
         raise SystemExit(run_guarded_signal_cli(sys.argv[1:]))
+    if sys.argv[1:] == ['--actions']:
+        show_memory_actions()
+        return
     low_data = '--fast' not in sys.argv
     if '--help' in sys.argv or '-h' in sys.argv:
         print_usage()
@@ -2880,8 +4336,28 @@ def main():
     if '--cpu-live' in sys.argv and '--cpu-average' in sys.argv:
         raise SystemExit('Choose only one of --cpu-live or --cpu-average.')
     _cpu_mode = 'average' if '--cpu-average' in sys.argv else 'live'
+    if '--user' in sys.argv and '--system' in sys.argv:
+        raise SystemExit('Choose one initial filter: --user or --system.')
+    proc_filter = 1 if '--user' in sys.argv else 2 if '--system' in sys.argv else 0
+    show_clocks = False if '--no-clocks' in sys.argv else DISPLAY_SETTINGS['show_clocks']
+    extended_clocks = '--clocks' in sys.argv
+    clock_history = ClockHistory()
+
     # Static / non-interactive mode
     if not sys.stdout.isatty() or '--static' in sys.argv or '-s' in sys.argv:
+        if extended_clocks:
+            prev_cores = get_per_core_cpu_times()
+            time.sleep(0.2)
+            cur_cores = get_per_core_cpu_times()
+            core_loads = calc_per_core_cpu_pct(prev_cores, cur_cores)
+            temps = get_temps()
+            la = get_loadavg()
+            up = get_uptime()
+            clock_data = read_clock_telemetry()
+            clock_history.update(clock_data, up)
+            print(draw_clocks_view(clock_data, core_loads, temps, la, up,
+                                   False, 1.0 if low_data else 0.5, show_clocks))
+            return
         mem = get_meminfo()
         psi = get_psi()
         procs = get_enriched_processes(10)
@@ -2896,14 +4372,17 @@ def main():
         la = get_loadavg()
         up = get_uptime()
         zones, _ = get_watermark_snapshot()
+        clock_data = read_clock_telemetry() if show_clocks else None
+        if clock_data:
+            clock_history.update(clock_data, up)
         print(draw_dashboard(mem, psi, zr, 0, False, {}, procs, 10,
-                             cpu_pct, temps, la, up, zones, {}))
+                             cpu_pct, temps, la, up, zones, {},
+                             proc_filter=proc_filter, clock_data=clock_data, show_clocks=show_clocks))
         return
 
     # Interactive live mode
     view_idx = 0
     paused = False
-    proc_filter = 0
     manager = ProcessManager()
     proc_limit = preferred_proc_limit()
     auto_proc_limit = True
@@ -2917,12 +4396,16 @@ def main():
     zr = get_zram_stats(processes=processes)
     zones, vmstat = get_watermark_snapshot()
     vmstat_deltas = {}
-    prev_cpu = get_cpu_times()
+    prev_core_cpu = get_per_core_cpu_times()
+    core_loads = {}
     cpu_pct = 0.0
     temps = get_temps()
     loadavg = get_loadavg()
     uptime_s = get_uptime()
+    clock_data = read_clock_telemetry()
+    clock_history.update(clock_data, uptime_s)
     if '--manager' in sys.argv:
+        extended_clocks = False
         manager.enter(processes, paused)
         paused = True
 
@@ -2942,18 +4425,84 @@ def main():
 
     tick_count = 0
     sample_interval = 5.0 if low_data else 0.5
-    next_sample_at = time.monotonic() + min(0.5, sample_interval)
+    clocks_interval = 1.0 if low_data else 0.5
+    next_sample_at = time.monotonic() + min(0.5, clocks_interval if extended_clocks else sample_interval)
     renderer = DashboardRenderer()
 
+    refresh_once = False
+    shortcut = False
     with RawTerminal() as term:
         try:
             while True:
+                if manager.action.poll() or manager.action.consume_refresh():
+                    refresh_once = True
                 # Handle input
                 quit_requested = False
                 for ch in term.get_chars():
                     if ch in ('q', 'Q'):
                         quit_requested = True
                         break
+                    if ch == '?':
+                        shortcut = False
+                        term.suspend()
+                        try:
+                            print_usage()
+                        finally:
+                            return_to_dashboard(term)
+                        continue
+                    if ch in ('F5', '\x0c'):
+                        refresh_once = True
+                        continue
+                    if ch == ';':
+                        manager.action.show(term)
+                        continue
+                    if ch == ',':
+                        manager.action.status = edit_action_settings(term)
+                        continue
+                    if extended_clocks:
+                        if ch == 'G':
+                            extended_clocks = False
+                            next_sample_at = 0.0
+                        elif ch in ('1', '2', '3', '4'):
+                            view_idx = int(ch) - 1
+                            extended_clocks = False
+                            next_sample_at = 0.0
+                        elif ch == 'g':
+                            show_clocks = not show_clocks
+                        elif ch in ('+', '='):
+                            clocks_interval = max(0.25, round(clocks_interval - 0.25, 2))
+                            next_sample_at = min(next_sample_at, time.monotonic() + clocks_interval)
+                        elif ch in ('-', '_'):
+                            clocks_interval = min(5.0, round(clocks_interval + 0.25, 2))
+                        elif ch == ' ':
+                            paused = not paused
+                            if not paused:
+                                prev_core_cpu = get_per_core_cpu_times()
+                                next_sample_at = 0.0
+                        continue
+                    if shortcut:
+                        shortcut = False
+                        option = MODE_KEYS.get(ch)
+                        if option:
+                            manager.action.start(option[0], term, processes, view_idx, proc_limit, override=option[1])
+                        else:
+                            manager.action.status = ('Incompressible recompression is unavailable in the desktop helper.'
+                                                     if ch == 'c' else 'Shortcut cancelled.')
+                        continue
+                    if ch == ']':
+                        shortcut = True
+                        manager.action.status = 'Writeback: h huge, i incompressible | Recompress: r huge, a all'
+                        continue
+                    if ch in ('w', 'W', 'r', 'R'):
+                        manager.action.start(ch, term, processes, view_idx, proc_limit)
+                        continue
+                    if ch == 'A' and not manager.active:
+                        term.suspend()
+                        try:
+                            show_memory_actions()
+                        finally:
+                            return_to_dashboard(term)
+                        continue
                     if ch in ('t', 'T'):
                         _cpu_mode = 'average' if _cpu_mode == 'live' else 'live'
                         apply_cpu_mode(processes)
@@ -2976,6 +4525,14 @@ def main():
                     if ch in ('m', 'M'):
                         manager.enter(processes, paused)
                         paused = True
+                    elif ch == 'g':
+                        show_clocks = not show_clocks
+                        if show_clocks:
+                            clock_data = read_clock_telemetry()
+                            clock_history.update(clock_data, uptime_s)
+                    elif ch == 'G':
+                        extended_clocks = True
+                        next_sample_at = 0.0
                     elif ch == '1':
                         view_idx = 0
                     elif ch == '2':
@@ -2992,28 +4549,18 @@ def main():
                         base = _last_visible_proc_rows[0] if auto_proc_limit and _last_visible_proc_rows[0] else proc_limit
                         auto_proc_limit = False
                         proc_limit = max(3, base - 5)
-                    elif ch in ('f', 'F'):
-                        run_swap_action('forceswap', filtered_processes(processes, proc_filter), view_idx, proc_limit, term)
-                        processes = get_enriched_processes(50)
-                    elif ch in ('u', 'U'):
-                        run_swap_action('unswap', filtered_processes(processes, proc_filter), view_idx, proc_limit, term)
-                        processes = get_enriched_processes(50)
+                    elif ch in ('f', 'F', 'u', 'U', 'k', 'K'):
+                        manager.action.start(ch, term, filtered_processes(processes, proc_filter),
+                                             view_idx, proc_limit)
                     elif ch in ('p', 'P'):
                         run_park_action(term, processes=filtered_processes(processes, proc_filter),
-                                        view_idx=view_idx, proc_limit=proc_limit, action='park')
-                        processes = get_enriched_processes(50)
+                                        view_idx=view_idx, proc_limit=proc_limit, action='park',
+                                        action_runner=manager.action, all_processes=processes)
                     elif ch in ('o', 'O'):
-                        run_park_action(term, action='unpark')
-                        processes = get_enriched_processes(50)
+                        run_park_action(term, action='unpark',
+                                        action_runner=manager.action, all_processes=processes)
                     elif ch in ('v', 'V'):
                         proc_filter = (proc_filter + 1) % 3
-                    elif ch in ('k', 'K'):
-                        run_signal_action(filtered_processes(processes, proc_filter), view_idx, proc_limit, term)
-                        processes = get_enriched_processes(50)
-                    elif ch in ('r', 'R'):
-                        run_zram_action('recompress', term)
-                    elif ch in ('w', 'W'):
-                        run_zram_action('writeback', term)
                     elif ch == ' ':
                         paused = not paused
                         if not paused:
@@ -3023,56 +4570,73 @@ def main():
 
                 if quit_requested:
                     break
+                if manager.action.poll() or manager.action.consume_refresh():
+                    refresh_once = True
 
-                if not paused and time.monotonic() >= next_sample_at:
-                    next_sample_at = time.monotonic() + sample_interval
-                    if auto_proc_limit:
-                        proc_limit = preferred_proc_limit()
-                    mem = get_meminfo()
-                    psi = get_psi()
-                    zr = get_zram_stats(zr, processes)
+                active_interval = clocks_interval if extended_clocks else sample_interval
+                if refresh_once or (not paused and time.monotonic() >= next_sample_at):
+                    next_sample_at = time.monotonic() + active_interval
                     loadavg = get_loadavg()
                     uptime_s = get_uptime()
-                    zones, vmstat = get_watermark_snapshot()
+                    temps = get_temps()
 
-                    # CPU %
-                    cur_cpu = get_cpu_times()
-                    cpu_pct = calc_cpu_pct(prev_cpu, cur_cpu) or 0.0
-                    prev_cpu = cur_cpu
+                    cur_core_cpu = get_per_core_cpu_times()
+                    core_loads = calc_per_core_cpu_pct(prev_core_cpu, cur_core_cpu)
+                    cpu_pct = core_loads.get('total', cpu_pct)
+                    prev_core_cpu = cur_core_cpu
 
-                    # Temps less frequently (every ~5s)
-                    if tick_count % 10 == 0:
-                        temps = get_temps()
+                    if extended_clocks or show_clocks:
+                        clock_data = read_clock_telemetry()
+                        clock_history.update(clock_data, uptime_s)
 
-                    # Live process CPU uses the same cadence as the dashboard.
-                    if _cpu_mode == 'live' or tick_count % 2 == 0 or resized[0]:
-                        processes = get_enriched_processes(50)
+                    if not extended_clocks:
+                        if auto_proc_limit:
+                            proc_limit = preferred_proc_limit()
+                        mem = get_meminfo()
+                        psi = get_psi()
+                        zr = get_zram_stats(zr, processes)
+                        zones, vmstat = get_watermark_snapshot()
 
-                    avail = mem.get('MemAvailable', 0)
-                    total_swap = mem.get('SwapTotal', 0)
-                    free_swap = mem.get('SwapFree', 0)
-                    delta_values = {
-                        'avail_ram': avail,
-                        'used_swap': total_swap - free_swap,
-                    }
-                    delta_values.update(vmstat)
-                    deltas = tracker.tick(delta_values)
-                    vmstat_deltas = deltas
+                        # Live process CPU uses the same cadence as the dashboard.
+                        if refresh_once or _cpu_mode == 'live' or tick_count % 2 == 0 or resized[0]:
+                            processes = get_enriched_processes(50)
+                            if manager.active:
+                                manager.refresh(processes)
 
+                        avail = mem.get('MemAvailable', 0)
+                        total_swap = mem.get('SwapTotal', 0)
+                        free_swap = mem.get('SwapFree', 0)
+                        delta_values = {
+                            'avail_ram': avail,
+                            'used_swap': total_swap - free_swap,
+                        }
+                        delta_values.update(vmstat)
+                        deltas = tracker.tick(delta_values)
+                        vmstat_deltas = deltas
+
+                    refresh_once = False
                     tick_count += 1
 
                 resized[0] = False
 
                 # Redraw
-                output = draw_dashboard(mem, psi, zr, view_idx, paused, deltas,
-                                        processes, proc_limit, cpu_pct, temps,
-                                        loadavg, uptime_s, zones, vmstat_deltas,
-                                        proc_filter=proc_filter, manager=manager)
+                if extended_clocks:
+                    output = draw_clocks_view(clock_data, core_loads, temps,
+                                              loadavg, uptime_s, paused,
+                                              clocks_interval, show_clocks)
+                else:
+                    output = draw_dashboard(mem, psi, zr, view_idx, paused, deltas,
+                                            processes, proc_limit, cpu_pct, temps,
+                                            loadavg, uptime_s, zones, vmstat_deltas,
+                                            proc_filter=proc_filter, manager=manager,
+                                            clock_data=clock_data, show_clocks=show_clocks)
                 renderer.write(output, term.screen_generation)
 
-                select.select([term.fd], [], [], 0.2)
+                select.select([term.fd], [], [], min(0.2, active_interval / 2.0))
         except KeyboardInterrupt:
             pass
+        finally:
+            manager.action.close()
 
 
 if __name__ == '__main__':

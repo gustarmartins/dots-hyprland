@@ -6,12 +6,20 @@ local M = {}
 local last_monitor = {}
 local batch_timer = false
 
+local function is_kitty_class(cls)
+    return cls == "kitty"
+        or cls == "vmscope-float"
+        or cls == "vrr-watch"
+        or cls:sub(1, 12) == "codex-clean-"
+end
+
 local function is_kitty(w)
     if not w then
         return false
     end
-    local cls = w.class or w.initial_class or ""
-    return cls == "kitty"
+    local cls = w.class or ""
+    local initial = w.initial_class or ""
+    return is_kitty_class(cls) or is_kitty_class(initial)
 end
 
 local function monitor_id_of(w, fallback_ws, fallback_mon)

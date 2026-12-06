@@ -29,7 +29,10 @@ Item {
             lineWidth: Appearance.rounding.unsharpen
             value: percentage
             implicitSize: 18
-            colPrimary: root.warning ? Appearance.colors.colError : Appearance.colors.colOnSecondaryContainer
+            colPrimary: root.warning
+                ? Appearance.colors.colError
+                : (Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnSecondaryContainer)
+            colSecondary: Appearance.liquidGlass.enabled ? Qt.alpha(Appearance.liquidGlass.barForegroundColor, 0.22) : Appearance.colors.colSecondaryContainer
             accountForLightBleeding: !root.warning
             enableAnimation: false
 
@@ -44,7 +47,7 @@ Item {
                     fill: 1
                     text: iconName
                     iconSize: Appearance.font.pixelSize.normal
-                    color: Appearance.m3colors.m3onSecondaryContainer
+                    color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.m3colors.m3onSecondaryContainer
                 }
             }
         }
@@ -63,8 +66,9 @@ Item {
             StyledText {
                 id: percentageText
                 anchors.centerIn: parent
-                color: Appearance.colors.colOnLayer1
+                color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer1
                 font.pixelSize: Appearance.font.pixelSize.small
+                font.weight: Appearance.liquidGlass.enabled ? Font.Medium : Font.Normal
                 text: `${Math.round(percentage * 100).toString()}`
             }
         }

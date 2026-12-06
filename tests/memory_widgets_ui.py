@@ -7,18 +7,21 @@ import shutil
 import subprocess
 import tempfile
 
+from private_quickshell import private_shell
+
 REPO = Path(__file__).resolve().parents[1]
-MODELS = REPO / 'dots/.config/quickshell/ii/modules/common/models/quickToggles'
+SHELL = Path(os.environ.get('MEMORY_QML_SOURCE', REPO / 'dots/.config/quickshell/ii'))
+MODELS = SHELL / 'modules/common/models/quickToggles'
 TILES = ['ZramRecompress', 'ZramWriteback', 'ZramAlgo', 'MemoryMode',
          'MemoryCompact', 'MemoryDropCaches', 'GpuMemory']
 HELPERS = ['memory-tools.sh', 'memory-mode.sh', 'zram-algo-mode.sh']
 EXPECTED = {
-    'memory-tools.sh recompress-status', 'memory-tools.sh recompress-run',
-    'memory-tools.sh recompress-cycle', 'memory-tools.sh writeback-status',
-    'memory-tools.sh writeback-cold', 'memory-tools.sh writeback-all',
-    'memory-tools.sh compact-memory', 'memory-tools.sh compact-zram',
-    'memory-tools.sh drop-caches', 'memory-tools.sh gpu-status',
-    'memory-tools.sh gpu-report', 'memory-tools.sh gpu-evict',
+    'memory-tools.sh recompress-status', 'memory-panel run recompress-run',
+    'memory-panel run recompress-cycle', 'memory-tools.sh writeback-status',
+    'memory-panel run writeback-selected', 'memory-panel run writeback-all',
+    'memory-panel run compact-memory', 'memory-panel run compact-zram',
+    'memory-panel run drop-caches', 'memory-tools.sh gpu-status',
+    'memory-panel run gpu-report', 'memory-panel run gpu-evict',
     'memory-mode.sh get_state', 'memory-mode.sh report', 'memory-mode.sh toggle',
     'zram-algo-mode.sh status', 'zram-algo-mode.sh next', 'zram-algo-mode.sh live',
 }
@@ -38,6 +41,20 @@ for legacy in (False, True):
             (folder / 'Stub.qml').write_text('import QtQuick\nQtObject {}\n')
         (config / 'services/Translation.qml').write_text(
             'pragma Singleton\nimport Quickshell\nSingleton { function tr(s) { return s; } }\n')
+        shutil.copy2(SHELL/'services/MemoryTools.qml', config/'services/MemoryTools.qml')
+        (config/'modules/common/Config.qml').write_text(
+            'pragma Singleton\nimport Quickshell\nSingleton { property var options: ({sidebar:{quickToggles:{memoryToolsEnabled:true}}}) }')
+        script = config/'scripts/memory-panel.py'
+        script.parent.mkdir()
+        script.write_text('''from pathlib import Path
+import json,sys
+home=Path.home()
+args=sys.argv[1:]
+assert len(args)==2 and args[0]=='run', args
+with (home/'calls').open('a') as stream: print('panel memory-panel', *args, file=stream)
+if args[1]=='recompress-cycle': (home/'mode').write_text('tier2')
+print(json.dumps(dict(ok=True,preferences=[],actions=[],operations=[])))
+''')
         for directory in ('runtime', 'bin', '.local/bin', 'cache'):
             (root / directory).mkdir(parents=True, mode=0o700)
         shim = '''#!/bin/bash
@@ -81,13 +98,9 @@ Timer { interval: 2400; running: true; onTriggered: {
 } }
 }
 ''')
-        env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root/'xdg'),
-                   XDG_CACHE_HOME=str(root/'cache'), XDG_RUNTIME_DIR=str(root/'runtime'),
-                   QT_QPA_PLATFORM='offscreen', PATH=str(root/'bin') + ':/usr/bin')
-        env.pop('QS_CONFIG_PATH', None)
-        env.pop('QS_CONFIG_NAME', None)
-        result = subprocess.run(['dbus-run-session', '--', 'qs', '-p', str(config)],
-                                env=env, text=True, capture_output=True, timeout=12)
+        launch, env = private_shell(root, root, config/'shell.qml')
+        env['PATH'] = str(root/'bin') + ':/usr/bin'
+        result = subprocess.run(launch, env=env, text=True, capture_output=True, timeout=12)
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
         initial = next(line.split('MEMORY_INITIAL ', 1)[1] for line in output.splitlines() if 'MEMORY_INITIAL ' in line)
@@ -97,6 +110,6 @@ Timer { interval: 2400; running: true; onTriggered: {
         assert 'MEMORY_ZRAM_BUSY ["Busy",false]' in output, output
         assert 'MEMORY_ZRAM_UNKNOWN ["Unavailable",false]' in output, output
         calls = [line.split(' ', 1) for line in (root/'calls').read_text().splitlines()]
-        assert all(origin == ('legacy' if legacy else 'system') for origin, call in calls), calls
+        assert all(origin == ('panel' if call.startswith('memory-panel ') else 'legacy' if legacy else 'system') for origin, call in calls), calls
         assert EXPECTED <= {call for origin, call in calls}, calls
         print(f'PASS: {"legacy user" if legacy else "system"} helpers; seven QML models, status, clicks and tier refresh')

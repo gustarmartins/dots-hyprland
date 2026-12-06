@@ -82,6 +82,9 @@ Scope {
 
         sourceComponent: PanelWindow {
             id: panelWindow
+            screen: GlobalStates.mediaControlsScreen
+            readonly property string edge: BarPlacement.anchorFor(screen)
+            readonly property bool vertical: edge === "left" || edge === "right"
             visible: true
 
             exclusionMode: ExclusionMode.Ignore
@@ -92,15 +95,15 @@ Scope {
             WlrLayershell.namespace: "quickshell:mediaControls"
 
             anchors {
-                top: !Config.options.bar.bottom || Config.options.bar.vertical
-                bottom: Config.options.bar.bottom && !Config.options.bar.vertical
-                left: !(Config.options.bar.vertical && Config.options.bar.bottom)
-                right: Config.options.bar.vertical && Config.options.bar.bottom
+                top: panelWindow.edge !== "bottom"
+                bottom: panelWindow.edge === "bottom"
+                left: panelWindow.edge !== "right"
+                right: panelWindow.edge === "right"
             }
             margins {
-                top: Config.options.bar.vertical ? ((panelWindow.screen.height / 2) - widgetHeight * 1.5) : Appearance.sizes.barHeight
+                top: panelWindow.vertical ? ((panelWindow.screen.height / 2) - widgetHeight * 1.5) : Appearance.sizes.barHeight
                 bottom: Appearance.sizes.barHeight
-                left: Config.options.bar.vertical ? Appearance.sizes.barHeight : ((panelWindow.screen.width / 2) - (osdWidth / 2) - widgetWidth)
+                left: panelWindow.vertical ? Appearance.sizes.barHeight : ((panelWindow.screen.width / 2) - (osdWidth / 2) - widgetWidth)
                 right: Appearance.sizes.barHeight
             }
 

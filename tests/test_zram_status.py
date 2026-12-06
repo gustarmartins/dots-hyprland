@@ -28,7 +28,8 @@ class ZramStatus(unittest.TestCase):
         self.lock = self.root / 'lock'
         self.lock.write_text('unchanged lock contents\n')
         text = SOURCE.read_text()
-        for old, new in (('CONF=/etc/systemd/zram-generator.conf', 'CONF=' + shlex.quote(str(self.config))),
+        conf_line = 'if [ -r /etc/systemd/zram-generator.conf ]; then CONF=/etc/systemd/zram-generator.conf; else CONF=/etc/systemd/zram-generator.conf.d/90-vmatlas-zram.conf; fi'
+        for old, new in ((conf_line, 'CONF=' + shlex.quote(str(self.config))),
                          ('LEVELS=/run/vmatlas-tier/levels', 'LEVELS=' + shlex.quote(str(self.levels))),
                          ('READ_LOCK=/run/lock/vmatlas-zram-tier.lock', 'READ_LOCK=' + shlex.quote(str(self.lock)))):
             self.assertEqual(text.count(old), 1)

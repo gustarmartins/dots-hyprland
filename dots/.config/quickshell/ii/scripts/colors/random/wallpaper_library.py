@@ -21,8 +21,34 @@ CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'wallpa
 MIB = 1024 * 1024
 
 
+ALLOWED_IMAGE_FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}
+
+
 class StorageFull(OSError):
     pass
+
+
+def validate_image_file(path, *, min_width=1, min_height=1, check_aspect=False):
+    """Verify that path is a non-empty, fully decodable raster image."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f'Wallpaper file does not exist: {target}')
+    if target.stat().st_size <= 0:
+        raise ValueError(f'Wallpaper file is empty (0 bytes): {target}')
+    with Image.open(target) as image:
+        width, height = image.size
+        fmt = image.format
+        image.verify()
+    if fmt not in ALLOWED_IMAGE_FORMATS:
+        raise ValueError(f'Unsupported wallpaper image format: {fmt}')
+    with Image.open(target) as image:
+        image.load()
+        width, height = image.size
+    if width < min_width or height < min_height:
+        raise ValueError(f'Wallpaper image dimensions too small: {width}x{height}')
+    if check_aspect and not 1.55 <= width / height <= 2.2:
+        raise ValueError(f'Wallpaper image aspect ratio unsuitable: {width}x{height}')
+    return width, height, ALLOWED_IMAGE_FORMATS[fmt]
 
 
 def read_json(path, default):
@@ -155,7 +181,7 @@ class Library:
             try:
                 path = Path(entry['path'])
                 stat = path.stat()
-                if not path.is_file():
+                if not path.is_file() or stat.st_size <= 0:
                     continue
                 resolved = path.resolve()
                 # Older downloads are already managed; arbitrary user files and
@@ -264,7 +290,12 @@ class Library:
             removed.append(entry['id'])
         summary = self.snapshot()
         summary['removed'] = removed
-        if summary['totalBytes'] + incoming_bytes > limit or summary['freeBytes'] < reserve + disk_incoming:
+        if summary['freeBytes'] < reserve + disk_incoming:
+            free_mib = summary['freeBytes'] // MIB
+            required_mib = (reserve + disk_incoming + MIB - 1) // MIB
+            raise StorageFull(f'Wallpaper downloads paused. {free_mib:,} MiB free on the wallpaper drive, '
+                              f'{required_mib:,} MiB required by the free-space reserve and download.')
+        if summary['totalBytes'] + incoming_bytes > limit:
             raise StorageFull('Wallpaper storage is full. Increase its limit or unkeep an older image; your current and kept wallpapers are protected.')
         return summary
 
@@ -288,13 +319,38 @@ class Library:
         atomic_json(path, entry)
         return self.snapshot()
 
+    def drop_corrupt(self, entry):
+        """Remove a broken/unreadable managed entry so rotation never retries it."""
+        identity = entry.get('id', '')
+        path = Path(entry.get('path', '')) if entry.get('path') else None
+        if path and path.is_file() and not path.is_symlink():
+            try:
+                resolved = path.resolve()
+                managed = (resolved.parent == self.directory
+                           and path.stem == f"{entry.get('theme')}-{identity}"
+                           and path.suffix.lower() in {'.jpg', '.png', '.webp', '.jpeg'})
+                if managed and str(resolved) not in self.active_paths():
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if entry.get('path'):
+            try:
+                self.thumbnail_path(entry).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if identity:
+            try:
+                self.metadata_path(identity).unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+        return self.snapshot()
+
     def restore(self, identity):
         entry = read_json(self.metadata_path(identity), {})
         path = Path(entry.get('path', ''))
         if not path.is_file():
             raise FileNotFoundError('That wallpaper is no longer stored locally')
-        with Image.open(path) as image:
-            image.verify()
+        validate_image_file(path)
         script = Path(__file__).resolve().parent.parent / 'switchwall.sh'
         with (STATE / 'apply.log').open('w') as log:
             subprocess.run([str(script), '--image', str(path)], stdin=subprocess.DEVNULL,

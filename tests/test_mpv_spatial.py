@@ -104,12 +104,12 @@ class Lifecycle(unittest.TestCase):
         asound = self.root / 'asound/card0'
         asound.mkdir(parents=True)
         (asound / 'eld#0.0').write_text(
-            'monitor_present\t1\neld_valid\t1\nmonitor_name\tARZOPA\nconnection_type\tHDMI\n'
+            'monitor_present\t1\neld_valid\t1\nmonitor_name\tHDMI-MONITOR\nconnection_type\tHDMI\n'
             'sad0_coding_type\t[0x1] LPCM\nsad0_channels\t2\n'
         )
         lpcm = helper.hdmi_dolby_info(self.root / 'asound')
         self.assertFalse(lpcm['hdmi_dolby'])
-        self.assertIn('ARZOPA', lpcm['hdmi_summary'])
+        self.assertIn('HDMI-MONITOR', lpcm['hdmi_summary'])
         (asound / 'eld#0.1').write_text(
             'monitor_present\t1\neld_valid\t1\nmonitor_name\tDENON-AVR\nconnection_type\tHDMI\n'
             'sad0_coding_type\t[0x1] LPCM\nsad0_channels\t8\n'

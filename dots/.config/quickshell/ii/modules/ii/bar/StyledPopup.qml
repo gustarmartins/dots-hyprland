@@ -26,14 +26,16 @@ LazyLoader {
 
     component: PanelWindow {
         id: popupWindow
+        readonly property string edge: BarPlacement.anchorFor(screen)
+        readonly property bool vertical: edge === "left" || edge === "right"
         color: "transparent"
         visible: root.windowWarmed && !!root.hoverTarget?.QsWindow.window?.visible
         screen: root.hoverTarget?.QsWindow.window?.screen ?? null
 
-        anchors.left: !Config.options.bar.vertical || (Config.options.bar.vertical && !Config.options.bar.bottom)
-        anchors.right: Config.options.bar.vertical && Config.options.bar.bottom
-        anchors.top: Config.options.bar.vertical || (!Config.options.bar.vertical && !Config.options.bar.bottom)
-        anchors.bottom: !Config.options.bar.vertical && Config.options.bar.bottom
+        anchors.left: edge !== "right"
+        anchors.right: edge === "right"
+        anchors.top: edge !== "bottom"
+        anchors.bottom: edge === "bottom"
 
         implicitWidth: popupBackground.implicitWidth + Appearance.sizes.elevationMargin * 2 + root.popupBackgroundMargin
         implicitHeight: popupBackground.implicitHeight + Appearance.sizes.elevationMargin * 2 + root.popupBackgroundMargin
@@ -48,7 +50,7 @@ LazyLoader {
         exclusiveZone: 0
         margins {
             left: {
-                if (!Config.options.bar.vertical) {
+                if (!popupWindow.vertical) {
                     // Center popup under the hover target, but clamp to the
                     // screen so a wide popup near an edge isn't clipped.
                     const targetWindow = root.hoverTarget?.QsWindow.window;
@@ -64,13 +66,12 @@ LazyLoader {
                 return Appearance.sizes.verticalBarWidth
             }
             top: {
-                if (!Config.options.bar.vertical) return Appearance.sizes.barHeight;
+                if (!popupWindow.vertical) return Appearance.sizes.barHeight;
                 const targetWindow = root.hoverTarget?.QsWindow.window;
                 if (!targetWindow) return Appearance.sizes.barHeight;
-                return targetWindow.mapFromItem(
-                    root.hoverTarget, 
-                    (root.hoverTarget.height - popupBackground.implicitHeight) / 2, 0
-                ).y;
+                const centered = targetWindow.mapFromItem(root.hoverTarget, 0,
+                    (root.hoverTarget.height - popupWindow.implicitHeight) / 2).y;
+                return Math.max(0, Math.min(centered, popupWindow.screen.height - popupWindow.implicitHeight));
             }
             right: Appearance.sizes.verticalBarWidth
             bottom: Appearance.sizes.barHeight
@@ -99,10 +100,10 @@ LazyLoader {
             implicitHeight: root.contentItem.implicitHeight + margin * 2
             baseColor: Appearance.m3colors.m3surfaceContainer
             radius: 24
-            topLeftRadius: !Config.options.bar.bottom ? 12 : 24
-            topRightRadius: !Config.options.bar.bottom ? 12 : 24
-            bottomLeftRadius: Config.options.bar.bottom ? 12 : 24
-            bottomRightRadius: Config.options.bar.bottom ? 12 : 24
+            topLeftRadius: popupWindow.edge === "top" || popupWindow.edge === "left" ? 12 : 24
+            topRightRadius: popupWindow.edge === "top" || popupWindow.edge === "right" ? 12 : 24
+            bottomLeftRadius: popupWindow.edge === "bottom" || popupWindow.edge === "left" ? 12 : 24
+            bottomRightRadius: popupWindow.edge === "bottom" || popupWindow.edge === "right" ? 12 : 24
             children: [root.contentItem]
 
         }

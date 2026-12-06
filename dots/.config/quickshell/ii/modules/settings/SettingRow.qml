@@ -19,12 +19,14 @@ Rectangle {
     signal navigate(string page)
     property var providerValue
     property string unavailableReason: ""
+    property string providerError: ""
     property string error: ""
     readonly property var value: setting.provider ? providerValue : setting.kind === "destination" ? undefined : read(setting.path)
     readonly property string valueSuffix: setting.unit ? (Catalog.timeUnits[setting.unit] || setting.unit) : (setting.suffix || "")
+    readonly property string helpText: setting.description ? Translation.tr(setting.description) : ""
     readonly property string accessibleTitle: setting.title + (valueSuffix ? ", " + valueSuffix : "")
     readonly property bool available: !unavailableReason && (setting.when || []).every(pair => read(pair[0]) === pair[1])
-    readonly property bool compactEditor: ["toggle", "number", "choice", "monitor", "destination"].includes(setting.kind)
+    readonly property bool compactEditor: !setting.slider && ["toggle", "number", "choice", "monitor", "destination"].includes(setting.kind)
     readonly property bool alwaysInline: ["toggle", "destination"].includes(setting.kind)
     readonly property bool isLight: Appearance.m3colors.darkmode === false
     readonly property color surfaceRest: flatRow
@@ -36,6 +38,8 @@ Rectangle {
     readonly property real outerRadius: 18
     readonly property real innerRadius: 4
 
+    readonly property bool hideWhenUnavailable: setting.kind === "barMonitors" || setting.path.startsWith("dock.")
+    visible: !hideWhenUnavailable || available
     objectName: "setting:" + setting.path
     implicitHeight: layout.implicitHeight + (flatRow ? 22 : 26)
     color: rowHover.hovered && root.available ? surfaceHover : surfaceRest
@@ -65,6 +69,12 @@ Rectangle {
     }
     function commit(next) {
         if (!root.writable || !root.available || !Config.ready) return;
+        if (setting.path === "dock.ignoredAppRegexes") {
+            for (let i = 0; i < next.length; ++i) {
+                try { new RegExp(next[i], "i"); }
+                catch (_) { root.error = "Check the app ID pattern on line " + (i + 1) + "."; return; }
+            }
+        }
         if (setting.provider) {
             if (next !== root.value) root.providerEdited(next);
             root.error = "";
@@ -103,7 +113,7 @@ Rectangle {
                 StyledText {
                     Layout.fillWidth: true
                     visible: text.length > 0
-                    text: Translation.tr(root.setting.description || "")
+                    text: root.helpText
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
                     font.pixelSize: 12
@@ -112,6 +122,7 @@ Rectangle {
             }
             Loader {
                 id: editor
+                active: !root.hideWhenUnavailable || root.available
                 Layout.alignment: root.setting.kind === "toggle" ? (Qt.AlignRight | Qt.AlignVCenter) : Qt.AlignVCenter
                 Layout.fillWidth: !root.compactEditor || (!root.alwaysInline && layout.width <= 520)
                 Layout.preferredWidth: root.setting.kind === "toggle" ? 52
@@ -123,6 +134,9 @@ Rectangle {
                     : root.setting.kind === "toggle" ? toggleEditor
                     : root.setting.kind === "number" ? numberEditor
                     : root.setting.kind === "choice" || root.setting.kind === "monitor" ? choiceEditor
+                    : root.setting.kind === "dockPins" ? dockPinsEditor
+                    : root.setting.kind === "dockMonitors" ? dockMonitorEditor
+                    : root.setting.kind === "barMonitors" ? barMonitorEditor
                     : root.setting.kind === "info" ? infoEditor
                     : root.setting.kind === "tiles" ? tileEditor
                     : ["lines", "json", "longtext"].includes(root.setting.kind) ? areaEditor : textEditor
@@ -137,9 +151,9 @@ Rectangle {
             color: Appearance.m3colors.m3onSurfaceVariant
         }
         StyledText {
-            visible: root.error.length > 0
+            visible: (root.error || root.providerError).length > 0
             Layout.fillWidth: true
-            text: root.error
+            text: root.error || root.providerError
             wrapMode: Text.WordWrap
             color: Appearance.m3colors.m3error
             font.pixelSize: 12
@@ -159,100 +173,180 @@ Rectangle {
             objectName: "toggle:" + root.setting.path
             checked: !!root.value
             Accessible.name: root.setting.title
-            onToggled: root.commit(checked)
+            Accessible.description: root.helpText
+            onToggled: {
+                const next = checked;
+                // A commit can remove this switch from the current search results.
+                if (root.setting.provider) checked = Qt.binding(() => !!root.value);
+                root.commit(next);
+            }
         }
     }
     Component {
         id: numberEditor
-        Rectangle {
-            id: stepperShell
-            implicitHeight: 40
-            radius: 12
-            color: Appearance.m3colors.m3surfaceContainerHigh
-            border.width: numField.activeFocus ? 2 : 1
-            border.color: numField.activeFocus ? Appearance.m3colors.m3primary : Qt.alpha(Appearance.m3colors.m3outlineVariant, 0.7)
+        RowLayout {
+            id: numberContainer
+            spacing: 12
             readonly property real factor: root.setting.scale || 1
-            function increment(delta) {
-                root.commit(Math.max(root.setting.min, Math.min(root.setting.max,
-                    Number(root.value) * factor + delta)) / factor);
+            readonly property real displayVal: Math.max(root.setting.min, Math.min(root.setting.max, Number(root.value) * factor))
+
+            Slider {
+                id: liveSlider
+                objectName: "slider:" + root.setting.path
+                visible: !!root.setting.slider
+                Layout.fillWidth: true
+                Layout.minimumWidth: 120
+                implicitHeight: 32
+                from: root.setting.min
+                to: root.setting.max
+                stepSize: root.setting.step || 1
+                value: numberContainer.displayVal
+                Accessible.name: root.accessibleTitle
+                Accessible.description: root.helpText
+                onMoved: root.commit(Math.max(root.setting.min, Math.min(root.setting.max, value)) / numberContainer.factor)
+                background: Rectangle {
+                    x: liveSlider.leftPadding
+                    y: liveSlider.topPadding + liveSlider.availableHeight / 2 - height / 2
+                    width: liveSlider.availableWidth
+                    height: 6
+                    radius: 3
+                    color: Appearance.m3colors.m3surfaceContainerHighest
+                    Rectangle {
+                        width: liveSlider.visualPosition * parent.width
+                        height: parent.height
+                        radius: 3
+                        color: Appearance.m3colors.m3primary
+                    }
+                }
+                handle: Rectangle {
+                    x: liveSlider.leftPadding + liveSlider.visualPosition * (liveSlider.availableWidth - width)
+                    y: liveSlider.topPadding + liveSlider.availableHeight / 2 - height / 2
+                    width: liveSlider.pressed ? 22 : 18
+                    height: liveSlider.pressed ? 22 : 18
+                    radius: width / 2
+                    color: Appearance.m3colors.m3primary
+                    border.width: 2
+                    border.color: Appearance.m3colors.m3surfaceContainerLow
+                }
             }
-            RowLayout {
-                anchors.fill: parent
-                anchors.margins: 2
-                spacing: 2
-                Button {
-                    id: decBtn
-                    implicitWidth: 34
-                    Layout.fillHeight: true
-                    Accessible.name: "Decrease " + root.accessibleTitle
-                    onClicked: stepperShell.increment(-root.setting.step)
-                    background: Rectangle {
-                        radius: 10
-                        color: decBtn.down ? Appearance.m3colors.m3secondaryContainer
-                            : decBtn.hovered ? Appearance.m3colors.m3surfaceContainerHighest : "transparent"
+
+            Rectangle {
+                id: stepperShell
+                Layout.fillWidth: !root.setting.slider
+                Layout.preferredWidth: root.setting.slider ? 156 : -1
+                implicitHeight: 40
+                radius: 12
+                color: Appearance.m3colors.m3surfaceContainerHigh
+                border.width: numField.activeFocus ? 2 : 1
+                border.color: numField.activeFocus ? Appearance.m3colors.m3primary : Qt.alpha(Appearance.m3colors.m3outlineVariant, 0.7)
+                readonly property real factor: numberContainer.factor
+                function increment(delta) {
+                    root.commit(Math.max(root.setting.min, Math.min(root.setting.max,
+                        Number(root.value) * factor + delta)) / factor);
+                }
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    spacing: 2
+                    Button {
+                        id: decBtn
+                        implicitWidth: 34
+                        Layout.fillHeight: true
+                        Accessible.name: "Decrease " + root.accessibleTitle
+                        onClicked: stepperShell.increment(-root.setting.step)
+                        background: Rectangle {
+                            radius: 10
+                            color: decBtn.down ? Appearance.m3colors.m3secondaryContainer
+                                : decBtn.hovered ? Appearance.m3colors.m3surfaceContainerHighest : "transparent"
+                        }
+                        contentItem: StyledText {
+                            text: "−"
+                            font.pixelSize: 17
+                            font.weight: Font.Medium
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            color: decBtn.down ? (Appearance.m3colors.m3onSecondaryContainer ?? Appearance.m3colors.m3onSurface) : Appearance.m3colors.m3onSurface
+                        }
                     }
-                    contentItem: StyledText {
-                        text: "−"
-                        font.pixelSize: 17
-                        font.weight: Font.Medium
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                        color: decBtn.down ? (Appearance.m3colors.m3onSecondaryContainer ?? Appearance.m3colors.m3onSurface) : Appearance.m3colors.m3onSurface
+                    TextField {
+                        id: numField
+                        objectName: "number:" + root.setting.path
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        horizontalAlignment: TextInput.AlignHCenter
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: Appearance.m3colors.m3onSurface
+                        selectionColor: Appearance.m3colors.m3primary
+                        selectedTextColor: Appearance.m3colors.m3onPrimary
+                        background: Item {}
+                        text: String(Math.round(Number(root.value) * stepperShell.factor * 1000) / 1000)
+                        selectByMouse: true
+                        Accessible.name: root.accessibleTitle
+                        Accessible.description: root.helpText
+                        validator: DoubleValidator { bottom: root.setting.min; top: root.setting.max; decimals: 3; locale: "C" }
+                        function commitText() {
+                            if (!Config.ready || !root.writable || !root.available) return;
+                            const n = Number(text);
+                            if (!text.trim() || !Number.isFinite(n) || n < root.setting.min || n > root.setting.max)
+                                root.error = "Enter a value from " + root.setting.min + " to " + root.setting.max + (root.valueSuffix ? " " + root.valueSuffix : "") + ".";
+                            else root.commit(n / stepperShell.factor);
+                        }
+                        onEditingFinished: commitText()
+                        onActiveFocusChanged: if (!activeFocus) commitText()
+                    }
+                    StyledText {
+                        objectName: "unit:" + root.setting.path
+                        visible: root.valueSuffix.length > 0
+                        text: root.valueSuffix
+                        font.pixelSize: 12
+                        color: Appearance.m3colors.m3onSurfaceVariant
+                        Layout.rightMargin: 4
+                    }
+                    Button {
+                        id: incBtn
+                        implicitWidth: 34
+                        Layout.fillHeight: true
+                        Accessible.name: "Increase " + root.accessibleTitle
+                        onClicked: stepperShell.increment(root.setting.step)
+                        background: Rectangle {
+                            radius: 10
+                            color: incBtn.down ? Appearance.m3colors.m3secondaryContainer
+                                : incBtn.hovered ? Appearance.m3colors.m3surfaceContainerHighest : "transparent"
+                        }
+                        contentItem: StyledText {
+                            text: "+"
+                            font.pixelSize: 17
+                            font.weight: Font.Medium
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            color: incBtn.down ? (Appearance.m3colors.m3onSecondaryContainer ?? Appearance.m3colors.m3onSurface) : Appearance.m3colors.m3onSurface
+                        }
                     }
                 }
-                TextField {
-                    id: numField
-                    objectName: "number:" + root.setting.path
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    horizontalAlignment: TextInput.AlignHCenter
-                    verticalAlignment: TextInput.AlignVCenter
-                    color: Appearance.m3colors.m3onSurface
-                    selectionColor: Appearance.m3colors.m3primary
-                    selectedTextColor: Appearance.m3colors.m3onPrimary
-                    background: Item {}
-                    text: String(Math.round(Number(root.value) * stepperShell.factor * 1000) / 1000)
-                    selectByMouse: true
-                    Accessible.name: root.accessibleTitle
-                    validator: DoubleValidator { bottom: root.setting.min; top: root.setting.max; decimals: 3; locale: "C" }
-                    function commitText() {
-                        if (!Config.ready || !root.writable || !root.available) return;
-                        const n = Number(text);
-                        if (!text.trim() || !Number.isFinite(n) || n < root.setting.min || n > root.setting.max)
-                            root.error = "Enter a value from " + root.setting.min + " to " + root.setting.max + (root.valueSuffix ? " " + root.valueSuffix : "") + ".";
-                        else root.commit(n / stepperShell.factor);
-                    }
-                    onEditingFinished: commitText()
-                    onActiveFocusChanged: if (!activeFocus) commitText()
-                }
-                StyledText {
-                    objectName: "unit:" + root.setting.path
-                    visible: root.valueSuffix.length > 0
-                    text: root.valueSuffix
-                    font.pixelSize: 12
-                    color: Appearance.m3colors.m3onSurfaceVariant
-                    Layout.rightMargin: 4
-                }
-                Button {
-                    id: incBtn
-                    implicitWidth: 34
-                    Layout.fillHeight: true
-                    Accessible.name: "Increase " + root.accessibleTitle
-                    onClicked: stepperShell.increment(root.setting.step)
-                    background: Rectangle {
-                        radius: 10
-                        color: incBtn.down ? Appearance.m3colors.m3secondaryContainer
-                            : incBtn.hovered ? Appearance.m3colors.m3surfaceContainerHighest : "transparent"
-                    }
-                    contentItem: StyledText {
-                        text: "+"
-                        font.pixelSize: 17
-                        font.weight: Font.Medium
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                        color: incBtn.down ? (Appearance.m3colors.m3onSecondaryContainer ?? Appearance.m3colors.m3onSurface) : Appearance.m3colors.m3onSurface
-                    }
-                }
+            }
+        }
+    }
+    Component {
+        id: dockPinsEditor
+        DockPinEditor {
+            pins: root.value
+            onEdited: next => root.commit(next)
+        }
+    }
+    Component {
+        id: dockMonitorEditor
+        DockMonitorEditor {
+            overrides: root.value
+            onEdited: next => root.commit(next)
+        }
+    }
+    Component {
+        id: barMonitorEditor
+        BarMonitorEditor {
+            overrides: root.value
+            onEdited: next => {
+                root.commit(next)
+                Config.flushPendingWrites()
             }
         }
     }
@@ -270,6 +364,7 @@ Rectangle {
             currentIndex: choices.findIndex(c => c.value === root.value)
             displayText: currentIndex < 0 ? String(root.value) : currentText
             Accessible.name: root.setting.title
+            Accessible.description: root.helpText
             onActivated: index => root.commit(choices[index].value)
         }
     }
@@ -295,6 +390,7 @@ Rectangle {
                 text: String(root.value ?? "")
                 selectByMouse: true
                 Accessible.name: root.setting.title
+                Accessible.description: root.helpText
                 placeholderText: root.setting.path === "language.ui" ? "auto" : parent.isColor ? "Wallpaper automatic (or #006878)" : ""
                 onEditingFinished: {
                     if (["light.night.from", "light.night.to"].includes(root.setting.path)
@@ -340,6 +436,7 @@ Rectangle {
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
                 Accessible.name: root.setting.title
+                Accessible.description: root.helpText
             }
             RowLayout {
                 SettingsButton {

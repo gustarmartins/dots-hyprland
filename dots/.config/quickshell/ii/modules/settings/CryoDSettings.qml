@@ -8,6 +8,7 @@ import qs.modules.common.widgets
 ColumnLayout {
     id: root
     spacing: 14
+    signal openPerformance()
     property string appFilter: ""
     property int appPage: 0
     readonly property int appPageSize: 12
@@ -90,6 +91,10 @@ ColumnLayout {
         StyledText {
             Layout.fillWidth: true; wrapMode: Text.WordWrap
             text: FocusMode.statusText + ". Gives supported focused apps CPU priority. Off restores its CPU and optional hardware boosts."
+        }
+        SettingsButton {
+            text: "Window priority, app rules and hardware controls"
+            onClicked: root.openPerformance()
         }
         ColumnLayout {
             objectName: "cryodPerformanceOptions"

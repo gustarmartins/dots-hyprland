@@ -23,26 +23,6 @@ Variants {
     id: root
     model: Quickshell.screens
 
-    property var workspaceRules: []
-    property Process workspaceRulesProcess: Process {
-        command: ["hyprctl", "-j", "workspacerules"]
-        running: true
-        stdout: StdioCollector {
-            onStreamFinished: {
-                try {
-                    const rules = JSON.parse(text);
-                    if (Array.isArray(rules)) root.workspaceRules = rules;
-                } catch (error) { console.warn("[Background] Workspace rules unavailable:", error); }
-            }
-        }
-    }
-    property Connections workspaceRulesConnection: Connections {
-        target: Hyprland
-        function onRawEvent(event) {
-            if (event.name === "configreloaded") root.workspaceRulesProcess.running = true;
-        }
-    }
-
     LazyLoader {
         id: bgLoader
         required property var modelData
@@ -61,7 +41,7 @@ Variants {
         readonly property var monitorInfo: HyprlandData.monitors.find(m => m.name === bgRoot.modelData.name) ?? null
         readonly property int activeWorkspaceId: bgRoot.monitor?.activeWorkspace?.id ?? bgRoot.monitorInfo?.activeWorkspace?.id ?? 1
         property int workspaceChunkSize: Config?.options.bar.workspaces.shown ?? 10
-        readonly property real workspaceFraction: WorkspacePlacement.fraction(root.workspaceRules,
+        readonly property real workspaceFraction: WorkspacePlacement.fraction(WorkspaceRules.rules,
             bgRoot.modelData.name, bgRoot.activeWorkspaceId, workspaceChunkSize)
         // Wallpaper
         property bool wallpaperIsVideo: Config.options.background.wallpaperPath.endsWith(".mp4") || Config.options.background.wallpaperPath.endsWith(".webm") || Config.options.background.wallpaperPath.endsWith(".mkv") || Config.options.background.wallpaperPath.endsWith(".avi") || Config.options.background.wallpaperPath.endsWith(".mov")

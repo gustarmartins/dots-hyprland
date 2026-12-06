@@ -228,10 +228,61 @@ class Lifecycle(unittest.TestCase):
         self.tracks = []
         self.w = self.watcher()
         del self.w.__dict__['check_osu_active']
-        self.w.check_audio_graph = lambda: (True, True, False)
+        self.w.check_audio_graph = lambda apps=None: m.PlaybackState('osu!', True, False)
         with patch.object(self.w, 'cleanup_idle_spatial_sink') as cleanup:
             self.w.update()
             cleanup.assert_called_once()
         self.assertEqual(self.current, 'astra-osu')
+
+    def test_emulator_default_persists_by_device_and_mode_and_honors_manual_choice(self):
+        self.tracks = []
+        self.w.update()
+        self.cfg['devices'] = [dict(id='headset', match_prefixes=['usb-headset'], mode='on',
+                                    emulator_presets={'on': 'race-preset'})]
+        m.write(m.CONFIG, self.cfg)
+        running = '101'
+        self.w.check_audio_graph = lambda apps=None: m.PlaybackState(emulator_session=running)
+        with patch.object(m, 'route', return_value='usb-headset'), patch.object(m, 'installed_presets', return_value={'race-preset'}):
+            self.w.update()
+            self.assertEqual(self.current, 'race-preset')
+            self.manual()
+            self.w.update()
+            self.assertEqual(self.current, 'manual')
+            running = '102'
+            self.w.update()
+            self.assertEqual(self.current, 'race-preset')
+            self.w.stop()
+            self.assertEqual(self.current, 'manual')
+            self.w = self.watcher()
+            self.w.load_session()
+            self.w.check_audio_graph = lambda apps=None: m.PlaybackState(emulator_session=running)
+            self.w.update()
+            self.assertEqual(self.current, 'race-preset')
+            self.cfg['devices'][0]['mode'] = 'off'
+            m.write(m.CONFIG, self.cfg)
+            self.w.update()
+            self.assertEqual(self.current, 'manual')
+            self.cfg['devices'][0]['mode'] = 'on'
+            m.write(m.CONFIG, self.cfg)
+            with patch.object(m, 'route', return_value='speakers'):
+                self.w.update()
+                self.assertEqual(self.current, 'manual')
+            self.w.update()
+            self.assertEqual(self.current, 'race-preset')
+            running = ''
+            self.w.update()
+            self.assertEqual(self.current, 'manual')
+
+    def test_emulator_audio_detection_requires_running_playback(self):
+        for prop, name in [('application.name','Eden'), ('node.name','PipeWire ALSA [Eglantine]'),
+                           ('application.process.binary','eglantine-local'), ('node.name','alsa_playback.Eden.AppImage')]:
+            props = {'media.class': 'Stream/Output/Audio', 'object.serial': '91', prop: name}
+            node = {'info': {'state': 'running', 'props': props}}
+            with patch.object(m,'run',return_value=Mock(returncode=0,stdout=json.dumps([node]))):
+                self.assertEqual(m.audio_graph_state().emulator_session, '91')
+            node['info']['state'] = 'idle'
+            with patch.object(m,'run',return_value=Mock(returncode=0,stdout=json.dumps([node]))):
+                self.assertFalse(m.audio_graph_state().emulator_session)
+        self.assertFalse(m.emulator_session({'application.name':'Firefox','media.name':'Eden'}))
 
 if __name__=='__main__':unittest.main()

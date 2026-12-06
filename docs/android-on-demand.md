@@ -9,7 +9,7 @@ timer are masked. No permanent background service replaces them.
 request. A deliberate operation runs as:
 
 ```sh
-android-adb-on-demand run --now --device munch --max-seconds 900 -- python3 /path/to/installer.py
+android-adb-on-demand run --now --device phone --max-seconds 900 -- python3 /path/to/installer.py
 android-adb-on-demand run --now --endpoint HOST:PORT --max-seconds 30 -- adb -s HOST:PORT shell id
 ```
 
@@ -29,9 +29,9 @@ query is used for cleanup. The private directory is deleted after the service's
 children are stopped. Cleanup output distinguishes a retired connection from a
 persistent connection and refuses to claim success when retirement is uncertain.
 
-`adbc fe`, `adbc ultra`, `adbc munch`, explicit endpoint selectors and
+`adbc phone`, `adbc primary`, explicit endpoint selectors and
 `adb-connect-all` now perform ephemeral connectivity probes. They do not leave
-transports registered after returning. `adbc fe -- COMMAND ...` runs a short
+transports registered after returning. `adbc phone -- COMMAND ...` runs a short
 operation. The default operation limit is60 seconds, configurable up to one
 hour. `adb-wifi-connect watch` and asynchronous batches refuse before ADB starts.
 The reconnect helper requires `--now` and defaults to one attempt; standalone

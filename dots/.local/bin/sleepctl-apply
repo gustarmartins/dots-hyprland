@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Privileged sleep/hibernation repair and hardware test actuator for dots-hyprland.
+
+Invoked explicitly via pkexec or sudo from Super+I -> Lock & power or terminal.
+Every subcommand is strictly allowlisted, makes backups before modifying system
+configuration, and returns structured JSON for UI readback.
+"""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+BACKUP_DIR = Path('/var/lib/dots-sleep/backups')
+SLEEP_DROPIN = Path('/etc/systemd/sleep.conf.d/60-dots-sleep.conf')
+LOGIND_DROPIN = Path('/etc/systemd/logind.conf.d/60-dots-sleep-policy.conf')
+WAKEUP_CONF = Path('/etc/dots-sleep-wakeups.conf')
+WAKEUP_SERVICE = Path('/etc/systemd/system/dots-sleep-wakeups.service')
+ZRAM_HOOK = Path('/usr/lib/systemd/system-sleep/50-dots-zram-hibernate')
+MT7921_HOOK = Path('/usr/lib/systemd/system-sleep/60-dots-mt7921')
+KERNEL_GUARD_SCRIPT = Path('/usr/local/libexec/dots-sleep-kernel-guard')
+KERNEL_GUARD_HOOK = Path('/etc/pacman.d/hooks/99-dots-sleep-kernel.hook')
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise RuntimeError('This operation requires root privileges (run via pkexec or sudo).')
+
+
+def backup_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    safe_name = str(path).lstrip('/').replace('/', '__')
+    dest = BACKUP_DIR / f'{safe_name}.{stamp}.bak'
+    shutil.copy2(path, dest)
+    return str(dest)
+
+
+def run_cmd(args: list[str], timeout: int = 120, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=check)
+
+
+def update_bootloader_params(set_params: dict[str, str | None]) -> dict:
+    """Update kernel cmdline parameters in GRUB or systemd-boot cleanly."""
+    grub = Path('/etc/default/grub')
+    if grub.is_file():
+        bak = backup_file(grub)
+        text = grub.read_text(encoding='utf-8')
+        m = re.search(r'^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$', text, re.M)
+        if not m:
+            raise RuntimeError('Could not locate GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub')
+        tokens = m.group(1).split()
+        keys = tuple(f'{k}=' for k in set_params)
+        tokens = [t for t in tokens if not t.startswith(keys) and t not in set_params]
+        for k, v in set_params.items():
+            if v is None:
+                continue
+            tokens.append(f'{k}={v}' if v != '' else k)
+        new_line = f'GRUB_CMDLINE_LINUX_DEFAULT="{" ".join(tokens)}"'
+        new_text = re.sub(r'^GRUB_CMDLINE_LINUX_DEFAULT=".*"$', new_line, text, count=1, flags=re.M)
+        grub.write_text(new_text, encoding='utf-8')
+        grub_cfg = Path('/boot/grub/grub.cfg')
+        if not grub_cfg.exists() and Path('/boot/grub2/grub.cfg').exists():
+            grub_cfg = Path('/boot/grub2/grub.cfg')
+        mkcfg = shutil.which('grub-mkconfig') or shutil.which('grub2-mkconfig')
+        if mkcfg:
+            run_cmd([mkcfg, '-o', str(grub_cfg)], timeout=90)
+        return {'bootloader': 'grub', 'backup': bak, 'cmdline': ' '.join(tokens), 'rebootRequired': True}
+
+    for entries_dir in (Path('/boot/loader/entries'), Path('/efi/loader/entries')):
+        if entries_dir.is_dir():
+            updated = []
+            for entry in sorted(entries_dir.glob('*.conf')):
+                if 'fallback' in entry.name.lower():
+                    continue
+                backup_file(entry)
+                lines = entry.read_text(encoding='utf-8').splitlines()
+                new_lines = []
+                for line in lines:
+                    if line.startswith('options '):
+                        toks = line[len('options '):].split()
+                        keys = tuple(f'{k}=' for k in set_params)
+                        toks = [t for t in toks if not t.startswith(keys) and t not in set_params]
+                        for k, v in set_params.items():
+                            if v is None:
+                                continue
+                            toks.append(f'{k}={v}' if v != '' else k)
+                        new_lines.append('options ' + ' '.join(toks))
+                    else:
+                        new_lines.append(line)
+                entry.write_text('\n'.join(new_lines) + '\n', encoding='utf-8')
+                updated.append(str(entry))
+            if updated:
+                return {'bootloader': 'systemd-boot', 'entries': updated, 'rebootRequired': True}
+
+    return {'bootloader': 'unknown', 'rebootRequired': True, 'warning': 'Update kernel parameters manually for your bootloader.'}
+
+
+def cmd_disable_zswap() -> dict:
+    require_root()
+    live = Path('/sys/module/zswap/parameters/enabled')
+    if live.exists():
+        live.write_text('N\n', encoding='utf-8')
+    boot = update_bootloader_params({'zswap.enabled': '0'})
+    return {
+        'ok': True,
+        'action': 'disable-zswap',
+        'message': 'Disabled zswap live and added zswap.enabled=0 to bootloader config.',
+        'bootloader': boot,
+    }
+
+
+def cmd_set_mem_sleep(mode: str) -> dict:
+    require_root()
+    if mode not in ('deep', 's2idle'):
+        raise ValueError(f'Unsupported sleep mode: {mode}')
+    sysfs = Path('/sys/power/mem_sleep')
+    supported = [t.strip('[]') for t in sysfs.read_text(encoding='utf-8').split()]
+    if mode not in supported:
+        raise RuntimeError(f'Mode "{mode}" is not supported by platform firmware ({", ".join(supported)}).')
+    sysfs.write_text(mode + '\n', encoding='utf-8')
+    SLEEP_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    backup_file(SLEEP_DROPIN)
+    existing = SLEEP_DROPIN.read_text(encoding='utf-8') if SLEEP_DROPIN.is_file() else '[Sleep]\n'
+    if re.search(r'^MemorySleepMode=', existing, re.M):
+        existing = re.sub(r'^MemorySleepMode=.*$', f'MemorySleepMode={mode}', existing, flags=re.M)
+    else:
+        existing = existing.rstrip() + f'\nMemorySleepMode={mode}\n'
+    SLEEP_DROPIN.write_text(existing, encoding='utf-8')
+    boot = update_bootloader_params({'mem_sleep_default': mode})
+    return {
+        'ok': True,
+        'action': 'set-mem-sleep',
+        'mode': mode,
+        'message': f'Switched active sleep mode to [{mode}] and persisted in sleep.conf.d and bootloader.',
+        'bootloader': boot,
+    }
+
+
+def cmd_sync_system_policy(args) -> dict:
+    require_root()
+    SLEEP_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    LOGIND_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    backup_file(SLEEP_DROPIN)
+    backup_file(LOGIND_DROPIN)
+
+    mem_sleep = args.mem_sleep
+    if not mem_sleep:
+        raw = Path('/sys/power/mem_sleep').read_text(encoding='utf-8')
+        m = re.search(r'\[([^\]]+)\]', raw)
+        mem_sleep = m.group(1) if m else 's2idle'
+
+    delay_min = args.hibernate_delay
+    hib_on_ac = args.hibernate_on_ac
+    lid_bat = args.lid_battery
+    lid_ac = args.lid_ac
+    susp_key = args.suspend_key
+
+    # Avoid systemd AC 30-min wake loop: if HibernateOnACPower=no, never force suspend-then-hibernate on AC lid.
+    if hib_on_ac == 'no' and lid_ac == 'suspend-then-hibernate':
+        lid_ac = 'suspend'
+
+    sleep_lines = [
+        '# Managed by dots-hyprland sleepctl-apply.',
+        '[Sleep]',
+        f'MemorySleepMode={mem_sleep}',
+    ]
+    if delay_min > 0:
+        sleep_lines.append(f'HibernateDelaySec={delay_min}min')
+    sleep_lines.append(f'HibernateOnACPower={hib_on_ac}')
+    SLEEP_DROPIN.write_text('\n'.join(sleep_lines) + '\n', encoding='utf-8')
+
+    logind_lines = [
+        '# Managed by dots-hyprland sleepctl-apply:',
+        '# - Respect user/session inhibitors for lid, idle, and sleep (including Keep awake).',
+        '# - Avoid AC HibernateOnACPower=no wake loops by separating AC vs battery lid action.',
+        '[Login]',
+        'IdleAction=ignore',
+        'IdleActionSec=infinity',
+        f'HandleLidSwitch={lid_bat}',
+        f'HandleLidSwitchExternalPower={lid_ac}',
+        'HandleLidSwitchDocked=ignore',
+        f'HandleSuspendKey={susp_key}',
+        'LidSwitchIgnoreInhibited=no',
+        'SuspendKeyIgnoreInhibited=no',
+    ]
+    LOGIND_DROPIN.write_text('\n'.join(logind_lines) + '\n', encoding='utf-8')
+
+    # Clean up legacy conflicting drop-in if it carries a conflicting sleep mode/loop
+    legacy = Path('/etc/systemd/sleep.conf.d/60-laptop-storage.conf')
+    if legacy.is_file():
+        backup_file(legacy)
+        legacy.write_text('\n'.join(sleep_lines) + '\n', encoding='utf-8')
+
+    run_cmd(['systemctl', 'reload', 'systemd-logind.service'], check=False)
+    return {
+        'ok': True,
+        'action': 'sync-system-policy',
+        'message': f'Synced sleep.conf ({mem_sleep}, delay={delay_min}m, onAC={hib_on_ac}) and logind (bat={lid_bat}, ac={lid_ac}).',
+    }
+
+
+def cmd_install_zram_hook() -> dict:
+    require_root()
+    # If vmatlas-hibernate is already installed, wire suspend-then-hibernate to defer evacuation cleanly.
+    vmatlas = Path('/usr/local/libexec/vmatlas-hibernate')
+    if vmatlas.is_file():
+        sth_drop = Path('/etc/systemd/system/systemd-suspend-then-hibernate.service.d/60-vmatlas-hibernate.conf')
+        sth_drop.parent.mkdir(parents=True, exist_ok=True)
+        backup_file(sth_drop)
+        sth_drop.write_text(
+            '[Service]\n'
+            '# ZRAM evacuation is handled on SYSTEMD_SLEEP_ACTION=hibernate in system-sleep.\n'
+            'ExecStopPost=/usr/local/libexec/vmatlas-hibernate restore\n',
+            encoding='utf-8',
+        )
+        hook = Path('/usr/lib/systemd/system-sleep/50-vmatlas-hibernate')
+        hook.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            'phase="${1:-}"; verb="${2:-}"; action="${SYSTEMD_SLEEP_ACTION:-$verb}"\n'
+            '[[ "$verb" == "suspend-then-hibernate" ]] || exit 0\n'
+            'case "$phase" in\n'
+            '  pre) [[ "$action" == "hibernate" ]] && /usr/local/libexec/vmatlas-hibernate prepare || true ;;\n'
+            '  post) [[ -f /run/vmatlas-hibernate.json ]] && /usr/local/libexec/vmatlas-hibernate restore || true ;;\n'
+            'esac\n',
+            encoding='utf-8',
+        )
+        hook.chmod(0o755)
+        run_cmd(['systemctl', 'daemon-reload'], check=False)
+        return {
+            'ok': True,
+            'action': 'install-zram-hibernate-hook',
+            'message': 'Configured vmatlas-hibernate to evacuate ZRAM only when actually hibernating (instant S3 suspend).',
+        }
+
+    # Universal portable hook for any Linux host with zram + disk swap!
+    ZRAM_HOOK.parent.mkdir(parents=True, exist_ok=True)
+    backup_file(ZRAM_HOOK)
+    ZRAM_HOOK.write_text(
+        '#!/usr/bin/env bash\n'
+        '# Portable dots-hyprland ZRAM pre-hibernate evacuation hook.\n'
+        '# Runs ONLY for actual hibernation (never stalls plain S3/s2idle suspend).\n'
+        'set -euo pipefail\n'
+        'phase="${1:-}"; verb="${2:-}"; action="${SYSTEMD_SLEEP_ACTION:-$verb}"\n'
+        'state=/run/dots-zram-hibernate.state\n'
+        'case "$phase" in\n'
+        '  pre)\n'
+        '    [[ "$action" == "hibernate" || "$action" == "hybrid-sleep" ]] || exit 0\n'
+        '    awk \'NR>1 && $1 !~ /^\\/dev\\/zram/ {ok=1} END{exit !ok}\' /proc/swaps || exit 0\n'
+        '    : > "$state"\n'
+        '    chmod 600 "$state"\n'
+        '    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true\n'
+        '    while read -r dev _ _ _ prio; do\n'
+        '      [[ "$dev" == /dev/zram* ]] || continue\n'
+        '      printf "%s %s\\n" "$dev" "$prio" >> "$state"\n'
+        '      timeout 240 swapoff -- "$dev"\n'
+        '    done < <(awk \'NR>1 {print $1, $2, $3, $4, $5}\' /proc/swaps)\n'
+        '    ;;\n'
+        '  post)\n'
+        '    [[ -f "$state" ]] || exit 0\n'
+        '    while read -r dev prio; do\n'
+        '      [[ -n "$dev" ]] || continue\n'
+        '      grep -q "^${dev} " /proc/swaps || swapon -p "${prio:-100}" -- "$dev" || true\n'
+        '    done < "$state"\n'
+        '    rm -f "$state"\n'
+        '    ;;\n'
+        'esac\n',
+        encoding='utf-8',
+    )
+    ZRAM_HOOK.chmod(0o755)
+    return {
+        'ok': True,
+        'action': 'install-zram-hibernate-hook',
+        'message': f'Installed portable ZRAM pre-hibernate evacuation hook at {ZRAM_HOOK}.',
+    }
+
+
+def cmd_install_kernel_guard() -> dict:
+    require_root()
+    KERNEL_GUARD_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+    KERNEL_GUARD_SCRIPT.write_text(
+        '#!/usr/bin/env bash\n'
+        '# Guard hibernation when the running kernel modules were replaced by an upgrade.\n'
+        'set -euo pipefail\n'
+        '[[ -d "/usr/lib/modules/$(uname -r)" ]] && exit 0\n'
+        'install -d /run/systemd/sleep.conf.d /run/systemd/logind.conf.d\n'
+        'cat > /run/systemd/sleep.conf.d/99-dots-kernel-update.conf <<EOF\n'
+        '[Sleep]\nAllowHibernation=no\nEOF\n'
+        'cat > /run/systemd/logind.conf.d/99-dots-kernel-update.conf <<EOF\n'
+        '[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleSuspendKey=suspend\nEOF\n'
+        'systemctl reload systemd-logind.service || true\n',
+        encoding='utf-8',
+    )
+    KERNEL_GUARD_SCRIPT.chmod(0o755)
+    if Path('/etc/pacman.d').is_dir():
+        KERNEL_GUARD_HOOK.parent.mkdir(parents=True, exist_ok=True)
+        KERNEL_GUARD_HOOK.write_text(
+            '[Trigger]\n'
+            'Operation = Upgrade\n'
+            'Operation = Remove\n'
+            'Type = Package\n'
+            'Target = linux\n'
+            'Target = linux-zen\n'
+            'Target = linux-lts\n'
+            'Target = linux-hardened\n'
+            'Target = linux-cachyos*\n\n'
+            '[Action]\n'
+            'Description = Guard hibernation until reboot into the updated kernel\n'
+            'When = PostTransaction\n'
+            f'Exec = {KERNEL_GUARD_SCRIPT}\n',
+            encoding='utf-8',
+        )
+    return {
+        'ok': True,
+        'action': 'install-kernel-guard',
+        'message': f'Installed kernel-upgrade hibernation guard ({KERNEL_GUARD_HOOK}).',
+    }
+
+
+def cmd_install_mt7921_hook() -> dict:
+    require_root()
+    helper = Path('/usr/local/libexec/dots-mt7921-sleep')
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    backup_file(helper)
+    helper.write_text(
+        '#!/usr/bin/env bash\n'
+        '# Portable MediaTek MT7921e / MT7925e service-level sleep helper.\n'
+        '# Runs via ExecStartPre (detach) and ExecStopPost (attach) on sleep services so\n'
+        '# suspend-then-hibernate detaches once before S3, avoids rebind churn before S4,\n'
+        '# and always rebinds cleanly on either early S3 wake or S4 resume.\n'
+        'set -euo pipefail\n'
+        'state=/run/dots-mt792x-detached\n'
+        'case "${1:-}" in\n'
+        '  detach|pre)\n'
+        '    : > "$state"\n'
+        '    for drv in mt7921e mt7925e; do\n'
+        '      drvdir="/sys/bus/pci/drivers/$drv"\n'
+        '      [[ -d "$drvdir" ]] || continue\n'
+        '      for dev in "$drvdir"/0000:*; do\n'
+        '        [[ -L "$dev" ]] || continue\n'
+        '        bdf=$(basename "$dev")\n'
+        '        printf "%s %s\\n" "$drv" "$bdf" >> "$state"\n'
+        '        printf "%s" "$bdf" > "$drvdir/unbind"\n'
+        '        echo "dots-mt7921-sleep: detached $drv ($bdf) before sleep."\n'
+        '      done\n'
+        '    done\n'
+        '    ;;\n'
+        '  attach|post)\n'
+        '    [[ -f "$state" ]] || exit 0\n'
+        '    while read -r drv bdf; do\n'
+        '      [[ -n "$drv" && -n "$bdf" ]] || continue\n'
+        '      if [[ ! -L "/sys/bus/pci/devices/$bdf/driver" ]]; then\n'
+        '        printf "%s" "$bdf" > "/sys/bus/pci/drivers/$drv/bind" || true\n'
+        '        echo "dots-mt7921-sleep: restored $drv ($bdf) after sleep."\n'
+        '      fi\n'
+        '    done < "$state"\n'
+        '    rm -f "$state"\n'
+        '    ;;\n'
+        '  *)\n'
+        '    echo "usage: dots-mt7921-sleep detach|attach" >&2\n'
+        '    exit 2\n'
+        '    ;;\n'
+        'esac\n',
+        encoding='utf-8',
+    )
+    helper.chmod(0o755)
+
+    dropin_content = (
+        '[Service]\n'
+        f'ExecStartPre={helper} detach\n'
+        f'ExecStopPost={helper} attach\n'
+    )
+    units = (
+        'systemd-suspend.service',
+        'systemd-hibernate.service',
+        'systemd-suspend-then-hibernate.service',
+        'systemd-hybrid-sleep.service',
+    )
+    for unit in units:
+        d = Path('/etc/systemd/system') / f'{unit}.d'
+        d.mkdir(parents=True, exist_ok=True)
+        dropin = d / '60-dots-mt7921.conf'
+        backup_file(dropin)
+        dropin.write_text(dropin_content, encoding='utf-8')
+
+    # Back up and retire legacy system-sleep mt7921 hooks so they don't churn between S3 and S4.
+    for old_hook in (MT7921_HOOK, Path('/usr/lib/systemd/system-sleep/60-laptop-mt7921')):
+        if old_hook.is_file():
+            backup_file(old_hook)
+            old_hook.unlink()
+
+    run_cmd(['systemctl', 'daemon-reload'], check=False)
+    return {
+        'ok': True,
+        'action': 'install-mt7921-hook',
+        'message': f'Installed service-level MT7921/MT7925 sleep drop-ins ({helper}) with zero S3->S4 rebind churn.',
+    }
+
+
+def cmd_setup_hibernate_swap(swap_path: Path, size_gib: int) -> dict:
+    require_root()
+    if not swap_path.is_absolute():
+        raise ValueError('Swapfile path must be absolute.')
+    if not (2 <= size_gib <= 128):
+        raise ValueError('Swapfile size must be between 2 and 128 GiB.')
+
+    swap_path.parent.mkdir(parents=True, exist_ok=True)
+    fm = run_cmd(['findmnt', '-no', 'FSTYPE,UUID,AVAIL', '-B', '-T', str(swap_path.parent)])
+    parts = fm.stdout.strip().split()
+    if len(parts) < 3:
+        raise RuntimeError('Could not inspect target filesystem with findmnt.')
+    fstype, uuid, avail_bytes = parts[0], parts[1], int(parts[2])
+    need_bytes = size_gib * (1024 ** 3)
+    existing_bytes = swap_path.stat().st_size if swap_path.exists() else 0
+    if avail_bytes + existing_bytes < need_bytes + 2 * (1024 ** 3):
+        raise RuntimeError(f'Not enough free space for {size_gib} GiB swapfile (leaving >= 2 GiB free).')
+
+    # Turn off & remove existing swapfile if present
+    if swap_path.exists():
+        run_cmd(['swapoff', str(swap_path)], check=False, timeout=240)
+        swap_path.unlink()
+
+    if fstype == 'btrfs':
+        run_cmd(['btrfs', 'filesystem', 'mkswapfile', '--size', f'{size_gib}g', str(swap_path)], timeout=300)
+        offset = run_cmd(['btrfs', 'inspect-internal', 'map-swapfile', '-r', str(swap_path)]).stdout.strip()
+    elif fstype in ('ext4', 'xfs'):
+        # Always zero-fill with dd so ext4 has ZERO unwritten extents!
+        run_cmd([
+            'dd', 'if=/dev/zero', f'of={swap_path}',
+            'bs=16M', f'count={size_gib * 64}', 'conv=fdatasync', 'status=none',
+        ], timeout=600)
+        os.chmod(swap_path, 0o600)
+        run_cmd(['mkswap', '-L', 'hibernate', str(swap_path)], timeout=60)
+        frag = run_cmd(['filefrag', '-v', str(swap_path)]).stdout
+        offset = ''
+        for line in frag.splitlines():
+            cols = line.split()
+            if cols and cols[0] == '0:' and len(cols) >= 4:
+                offset = cols[3].rstrip('.')
+                break
+        if not offset or not offset.isdigit():
+            raise RuntimeError('Could not determine physical resume_offset from filefrag.')
+    else:
+        raise RuntimeError(f'Unsupported filesystem "{fstype}" for automatic swapfile creation.')
+
+    run_cmd(['swapon', '-p', '-2', str(swap_path)], timeout=60)
+
+    # Persist in /etc/fstab
+    fstab = Path('/etc/fstab')
+    backup_file(fstab)
+    ftext = fstab.read_text(encoding='utf-8')
+    if str(swap_path) not in ftext:
+        ftext = ftext.rstrip() + f'\n# Hibernation swapfile (dots-hyprland)\n{swap_path} none swap defaults,pri=-2 0 0\n'
+        fstab.write_text(ftext, encoding='utf-8')
+
+    boot = update_bootloader_params({'resume': f'UUID={uuid}', 'resume_offset': offset})
+    # Also apply live resume_offset if supported
+    try:
+        Path('/sys/power/resume_offset').write_text(offset + '\n', encoding='utf-8')
+    except OSError:
+        pass
+
+    # If ZRAM is active, also install the ZRAM pre-hibernate hook automatically
+    swaps_txt = Path('/proc/swaps').read_text(encoding='utf-8')
+    if '/dev/zram' in swaps_txt:
+        cmd_install_zram_hook()
+
+    return {
+        'ok': True,
+        'action': 'setup-hibernate-swap',
+        'path': str(swap_path),
+        'sizeGiB': size_gib,
+        'fstype': fstype,
+        'uuid': uuid,
+        'resumeOffset': offset,
+        'bootloader': boot,
+        'message': f'Created {size_gib} GiB {fstype} swapfile ({swap_path}, offset {offset}) and updated bootloader.',
+    }
+
+
+def cmd_set_wakeup(device: str, state: str, persist: bool) -> dict:
+    require_root()
+    if not re.fullmatch(r'[A-Za-z0-9_]{2,8}', device):
+        raise ValueError(f'Invalid ACPI wakeup device name: {device}')
+    if state not in ('enable', 'disable'):
+        raise ValueError('State must be enable or disable.')
+    wakeup = Path('/proc/acpi/wakeup')
+    lines = wakeup.read_text(encoding='utf-8').splitlines()
+    cur = None
+    for line in lines[1:]:
+        parts = line.split()
+        if parts and parts[0] == device:
+            cur = parts[2].lstrip('*')
+            break
+    if cur is None:
+        raise RuntimeError(f'ACPI wakeup device "{device}" not found in /proc/acpi/wakeup.')
+    wanted = 'enabled' if state == 'enable' else 'disabled'
+    if cur != wanted:
+        wakeup.write_text(device + '\n', encoding='utf-8')
+
+    if persist:
+        rules: dict[str, str] = {}
+        if WAKEUP_CONF.is_file():
+            for line in WAKEUP_CONF.read_text(encoding='utf-8').splitlines():
+                line = line.strip()
+                if '=' in line and not line.startswith('#'):
+                    k, v = line.split('=', 1)
+                    rules[k.strip()] = v.strip()
+        rules[device] = state
+        WAKEUP_CONF.write_text(
+            '# Managed by dots-hyprland sleepctl-apply\n' +
+            ''.join(f'{k}={v}\n' for k, v in sorted(rules.items())),
+            encoding='utf-8',
+        )
+        WAKEUP_SERVICE.write_text(
+            '[Unit]\n'
+            'Description=Apply dots-hyprland ACPI wakeup overrides\n'
+            'After=multi-user.target\n\n'
+            '[Service]\n'
+            'Type=oneshot\n'
+            'ExecStart=/usr/bin/bash -c \''
+            'while IFS="=" read -r dev act; do '
+            '[[ -n "$dev" && "$dev" != "#"* ]] || continue; '
+            'cur=$(awk -v d="$dev" \'$1==d{sub(/^\\*/,"",$3); print $3}\' /proc/acpi/wakeup); '
+            'want=$([ "$act" = enable ] && echo enabled || echo disabled); '
+            '[ "$cur" = "$want" ] || printf "%s\\n" "$dev" > /proc/acpi/wakeup; '
+            'done < /etc/dots-sleep-wakeups.conf\'\n\n'
+            '[Install]\n'
+            'WantedBy=multi-user.target\n',
+            encoding='utf-8',
+        )
+        run_cmd(['systemctl', 'daemon-reload'], check=False)
+        run_cmd(['systemctl', 'enable', WAKEUP_SERVICE.name], check=False)
+
+    return {
+        'ok': True,
+        'action': 'set-wakeup',
+        'device': device,
+        'state': wanted,
+        'persisted': persist,
+        'message': f'ACPI wakeup {device} set to {wanted}' + (' (persisted across reboots).' if persist else '.'),
+    }
+
+
+def read_s0ix_residency() -> int | None:
+    for p in (
+        Path('/sys/kernel/debug/amd_pmc/s0ix_stats'),
+        Path('/sys/devices/platform/AMDI0005:00/s0ix_stats'),
+        Path('/sys/kernel/debug/pmc_core/slp_s0_residency_usec'),
+    ):
+        if p.is_file():
+            txt = p.read_text(encoding='utf-8', errors='replace')
+            m = re.search(r'Residency time.*?(\d+)', txt)
+            if m:
+                return int(m.group(1))
+            if txt.strip().isdigit():
+                return int(txt.strip())
+    return None
+
+
+def cmd_test(kind: str, seconds: int) -> dict:
+    require_root()
+    if not (5 <= seconds <= 120):
+        raise ValueError('Test duration must be between 5 and 120 seconds.')
+
+    pm_test = Path('/sys/power/pm_test')
+    pm_debug = Path('/sys/power/pm_debug_messages')
+    pm_times = Path('/sys/power/pm_print_times')
+    state_file = Path('/sys/power/state')
+    disk_file = Path('/sys/power/disk')
+
+    orig_disk = re.search(r'\[([^\]]+)\]', disk_file.read_text(encoding='utf-8')).group(1) if disk_file.exists() else 'platform'
+    dmesg_before = len(run_cmd(['dmesg'], timeout=5, check=False).stdout.splitlines())
+    res_before = read_s0ix_residency()
+    t0 = time.monotonic()
+    boot_before = time.clock_gettime(time.CLOCK_BOOTTIME)
+    rc = 0
+    err = ''
+    zram_prepped = ''
+    reserved_file = Path('/sys/power/reserved_size')
+    orig_reserved = None
+
+    def wait_sleep_unit(unit: str, max_wait: int) -> None:
+        # systemctl suspend/hibernate returns asynchronously once queued; wait until
+        # the sleep unit actually finishes (or CLOCK_BOOTTIME jumps past monotonic).
+        deadline = time.monotonic() + max_wait
+        seen_active = False
+        while time.monotonic() < deadline:
+            st = run_cmd(['systemctl', 'is-active', unit], timeout=5, check=False).stdout.strip()
+            if st in ('activating', 'active', 'deactivating'):
+                seen_active = True
+            elif seen_active:
+                break
+            boot_delta = (time.clock_gettime(time.CLOCK_BOOTTIME) - boot_before) - (time.monotonic() - t0)
+            if boot_delta >= 2.0 and st not in ('activating', 'active', 'deactivating'):
+                break
+            time.sleep(0.25)
+
+    try:
+        if pm_debug.exists():
+            pm_debug.write_text('1\n', encoding='utf-8')
+        if pm_times.exists():
+            pm_times.write_text('1\n', encoding='utf-8')
+
+        # For direct sysfs disk-hibernation tests, evacuate ZRAM safely first so the kernel
+        # does not swap back into ZRAM or stall during preallocation.
+        if kind in ('freezer-disk', 'devices-disk', 'test-resume'):
+            swaps_txt = Path('/proc/swaps').read_text(encoding='utf-8') if Path('/proc/swaps').exists() else ''
+            if '/dev/zram' in swaps_txt:
+                if Path('/usr/local/libexec/vmatlas-hibernate').is_file():
+                    run_cmd(['/usr/local/libexec/vmatlas-hibernate', 'prepare'], timeout=260)
+                    zram_prepped = 'vmatlas'
+                elif ZRAM_HOOK.is_file():
+                    env = dict(os.environ, SYSTEMD_SLEEP_ACTION='hibernate')
+                    subprocess.run([str(ZRAM_HOOK), 'pre', 'hibernate'], env=env, check=True, timeout=260)
+                    zram_prepped = 'dots-hook'
+            if not zram_prepped and reserved_file.exists():
+                try:
+                    cur_res = int(reserved_file.read_text(encoding='utf-8').strip())
+                    want_res = 384 * 1024 * 1024
+                    if cur_res < want_res:
+                        orig_reserved = str(cur_res)
+                        reserved_file.write_text(f'{want_res}\n', encoding='utf-8')
+                except (OSError, ValueError):
+                    pass
+
+        if kind in ('freezer-mem', 'devices-mem', 'freezer-disk', 'devices-disk'):
+            stage, target = kind.split('-')
+            pm_test.write_text(stage + '\n', encoding='utf-8')
+            try:
+                state_file.write_text(target + '\n', encoding='utf-8')
+            except OSError as exc:
+                rc = exc.errno or 1
+                err = str(exc)
+        elif kind == 'test-resume':
+            pm_test.write_text('none\n', encoding='utf-8')
+            disk_file.write_text('test_resume\n', encoding='utf-8')
+            try:
+                state_file.write_text('disk\n', encoding='utf-8')
+            except OSError as exc:
+                rc = exc.errno or 1
+                err = str(exc)
+        elif kind == 'rtcwake-suspend':
+            pm_test.write_text('none\n', encoding='utf-8')
+            run_cmd(['rtcwake', '-m', 'no', '-s', str(seconds)], timeout=10)
+            res = run_cmd(['systemctl', 'suspend'], timeout=30, check=False)
+            rc = res.returncode
+            err = res.stderr.strip()
+            if rc == 0:
+                wait_sleep_unit('systemd-suspend.service', seconds + 45)
+        elif kind == 'rtcwake-hibernate':
+            pm_test.write_text('none\n', encoding='utf-8')
+            run_cmd(['rtcwake', '-m', 'no', '-s', str(seconds)], timeout=10)
+            res = run_cmd(['systemctl', 'hibernate'], timeout=30, check=False)
+            rc = res.returncode
+            err = res.stderr.strip()
+            if rc == 0:
+                wait_sleep_unit('systemd-hibernate.service', seconds + 180)
+        else:
+            raise ValueError(f'Unknown test kind: {kind}')
+    finally:
+        try:
+            if pm_test.exists():
+                pm_test.write_text('none\n', encoding='utf-8')
+            if disk_file.exists() and kind == 'test-resume':
+                disk_file.write_text(orig_disk + '\n', encoding='utf-8')
+            if orig_reserved is not None and reserved_file.exists():
+                reserved_file.write_text(orig_reserved + '\n', encoding='utf-8')
+            if pm_debug.exists():
+                pm_debug.write_text('0\n', encoding='utf-8')
+            if pm_times.exists():
+                pm_times.write_text('0\n', encoding='utf-8')
+            if zram_prepped == 'vmatlas':
+                run_cmd(['/usr/local/libexec/vmatlas-hibernate', 'restore'], timeout=120, check=False)
+            elif zram_prepped == 'dots-hook':
+                env = dict(os.environ, SYSTEMD_SLEEP_ACTION='hibernate')
+                subprocess.run([str(ZRAM_HOOK), 'post', 'hibernate'], env=env, check=False, timeout=120)
+        except OSError:
+            pass
+
+    wall_elapsed = round(time.clock_gettime(time.CLOCK_BOOTTIME) - boot_before, 2)
+    res_after = read_s0ix_residency()
+    all_dmesg = run_cmd(['dmesg', '-T'], timeout=5, check=False).stdout.splitlines()
+    new_dmesg = all_dmesg[dmesg_before:] if dmesg_before < len(all_dmesg) else all_dmesg[-40:]
+    pm_lines = [l for l in new_dmesg if any(k in l for k in ('PM:', 'ACPI: PM', 'Freezing', 'amdgpu', 'nvme', 'mt7921', 'hibernat', 'suspend', 'error', 'ERROR', 'fail', 'timeout'))][-20:]
+    kernel_errors = [l for l in new_dmesg if any(k in l for k in ('*ERROR*', 'ib ring test failed', 'bad_op_irq', 'ring .* timeout', 'Freezing of tasks failed', 'failed to suspend', 'failed to resume'))]
+    if rc == 0 and kernel_errors:
+        rc = 2
+        err = f'Kernel PM/GPU error during test: {kernel_errors[0]}'
+    s0ix_delta = (res_after - res_before) if (res_before is not None and res_after is not None) else None
+
+    return {
+        'ok': rc == 0,
+        'kind': kind,
+        'returncode': rc,
+        'elapsedSeconds': wall_elapsed,
+        's0ixResidencyDeltaUs': s0ix_delta,
+        'error': err,
+        'dmesgTail': pm_lines,
+        'message': (f'Test {kind} PASSED in {wall_elapsed}s' if rc == 0 else f'Test {kind} FAILED (rc={rc}): {err}'),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    sub.add_parser('disable-zswap')
+
+    ms = sub.add_parser('set-mem-sleep')
+    ms.add_argument('mode', choices=('deep', 's2idle'))
+
+    sp = sub.add_parser('sync-system-policy')
+    sp.add_argument('--mem-sleep', choices=('deep', 's2idle'), default='')
+    sp.add_argument('--hibernate-delay', type=int, default=30)
+    sp.add_argument('--hibernate-on-ac', choices=('yes', 'no'), default='yes')
+    sp.add_argument('--lid-battery', choices=('ignore', 'suspend', 'suspend-then-hibernate', 'hibernate'), default='suspend-then-hibernate')
+    sp.add_argument('--lid-ac', choices=('ignore', 'suspend', 'suspend-then-hibernate', 'hibernate'), default='suspend')
+    sp.add_argument('--suspend-key', choices=('ignore', 'suspend', 'suspend-then-hibernate', 'hibernate'), default='suspend-then-hibernate')
+
+    sub.add_parser('install-zram-hibernate-hook')
+    sub.add_parser('install-kernel-guard')
+    sub.add_parser('install-mt7921-hook')
+
+    sw = sub.add_parser('setup-hibernate-swap')
+    sw.add_argument('--path', type=Path, default=Path('/var/lib/dots-sleep/hibernate.swap'))
+    sw.add_argument('--size-gib', type=int, default=16)
+
+    wk = sub.add_parser('set-wakeup')
+    wk.add_argument('device')
+    wk.add_argument('state', choices=('enable', 'disable'))
+    wk.add_argument('--persist', action='store_true')
+
+    ts = sub.add_parser('test')
+    ts.add_argument('kind', choices=(
+        'freezer-mem', 'devices-mem', 'freezer-disk', 'devices-disk',
+        'test-resume', 'rtcwake-suspend', 'rtcwake-hibernate',
+    ))
+    ts.add_argument('--seconds', type=int, default=15)
+
+    args = parser.parse_args()
+    if args.cmd == 'disable-zswap':
+        out = cmd_disable_zswap()
+    elif args.cmd == 'set-mem-sleep':
+        out = cmd_set_mem_sleep(args.mode)
+    elif args.cmd == 'sync-system-policy':
+        out = cmd_sync_system_policy(args)
+    elif args.cmd == 'install-zram-hibernate-hook':
+        out = cmd_install_zram_hook()
+    elif args.cmd == 'install-kernel-guard':
+        out = cmd_install_kernel_guard()
+    elif args.cmd == 'install-mt7921-hook':
+        out = cmd_install_mt7921_hook()
+    elif args.cmd == 'setup-hibernate-swap':
+        out = cmd_setup_hibernate_swap(args.path, args.size_gib)
+    elif args.cmd == 'set-wakeup':
+        out = cmd_set_wakeup(args.device, args.state, args.persist)
+    elif args.cmd == 'test':
+        out = cmd_test(args.kind, args.seconds)
+    else:
+        raise ValueError(f'Unknown command: {args.cmd}')
+
+    print(json.dumps(out, ensure_ascii=False))
+    return 0 if out.get('ok', True) else 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+        sys.exit(1)

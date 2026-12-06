@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import pwd
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,7 +19,7 @@ loader.exec_module(vm)
 def row(pid, name='eglantine', state='T'):
     return dict(
         pid=str(pid), comm=name, raw_comm=name, cmdline='/usr/bin/' + name,
-        uid=os.getuid(), user='gus', start=int(pid) * 10, owned=True,
+        uid=os.getuid(), user=pwd.getpwuid(os.getuid()).pw_name, start=int(pid) * 10, owned=True,
         rss=19 << 20, swap=3 << 30, total_mem=(19 << 20) + (3 << 30),
         pcpu=0.0, pmem=0.1, state=state, oom_score=100, elapsed=500, threads=4,
     )

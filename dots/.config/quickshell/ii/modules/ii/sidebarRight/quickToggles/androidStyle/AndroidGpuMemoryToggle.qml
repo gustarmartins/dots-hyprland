@@ -1,5 +1,6 @@
 import qs.modules.common.models.quickToggles
 
-AndroidQuickToggleButton {
+AndroidMemoryActionButton {
+    actionIds: ["gpu-report", "gpu-evict"]
     toggleModel: GpuMemoryToggle {}
 }

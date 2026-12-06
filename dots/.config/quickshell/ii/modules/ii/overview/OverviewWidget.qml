@@ -76,10 +76,13 @@ Item {
         return (Config.options.overview.orderBottomUp ? root.gridRows - ri - 1 : ri) * root.gridColumns + (Config.options.overview.orderRightLeft ? root.gridColumns - ci - 1 : ci) + 1
     }
 
+    readonly property alias glassSurface: overviewBackground
+
     StyledRectangularShadow {
         target: overviewBackground
+        radius: overviewBackground.radius
     }
-    Rectangle { // Background
+    GlassSurface { // Background
         id: overviewBackground
         property real padding: 18
         property real headingHeight: 48
@@ -90,9 +93,9 @@ Item {
         implicitWidth: workspaceColumnLayout.implicitWidth + padding * 2
         implicitHeight: workspaceColumnLayout.implicitHeight + padding * 2 + headingHeight + footerHeight
         radius: root.largeWorkspaceRadius + padding
-        color: Qt.alpha(Appearance.m3colors.m3surfaceContainerLow, 0.9)
-        border.width: 1
-        border.color: Qt.alpha(Appearance.m3colors.m3outlineVariant, 0.5)
+        baseColor: Appearance.m3colors.m3surfaceContainerLow
+        surfaceOpacity: (DesktopEffects.settings.panel_opacity ?? 90) / 100
+        bevelWidth: 18
 
         RowLayout {
             anchors { left: parent.left; right: parent.right; top: parent.top; margins: overviewBackground.padding }
@@ -215,7 +218,7 @@ Item {
                     }
                 }
                 delegate: OverviewWindow {
-                    id: window
+                    id: preview
                     required property var modelData
                     property int monitorId: windowData?.monitor ?? -1
                     property var monitor: HyprlandData.monitors.find(m => m.id == monitorId)
@@ -265,8 +268,8 @@ Item {
                         repeat: false
                         running: false
                         onTriggered: {
-                            window.x = Math.round(xWithinWorkspaceWidget + xOffset)
-                            window.y = Math.round(yWithinWorkspaceWidget + yOffset)
+                            preview.x = Math.round(preview.xWithinWorkspaceWidget + preview.xOffset)
+                            preview.y = Math.round(preview.yWithinWorkspaceWidget + preview.yOffset)
                         }
                     }
 
@@ -277,55 +280,55 @@ Item {
                         id: dragArea
                         anchors.fill: parent
                         hoverEnabled: true
-                        onEntered: hovered = true // For hover color change
-                        onExited: hovered = false // For hover color change
+                        onEntered: preview.hovered = true
+                        onExited: preview.hovered = false
                         acceptedButtons: Qt.LeftButton | Qt.MiddleButton
                         drag.target: parent
                         onPressed: (mouse) => {
-                            root.draggingFromWorkspace = windowData?.workspace.id
-                            window.pressed = true
-                            window.Drag.active = true
-                            window.Drag.source = window
-                            window.Drag.hotSpot.x = mouse.x
-                            window.Drag.hotSpot.y = mouse.y
-                            // console.log(`[OverviewWindow] Dragging window ${windowData?.address} from position (${window.x}, ${window.y})`)
+                            root.draggingFromWorkspace = preview.windowData?.workspace?.id ?? -1
+                            preview.pressed = true
+                            preview.Drag.active = true
+                            preview.Drag.source = preview
+                            preview.Drag.hotSpot.x = mouse.x
+                            preview.Drag.hotSpot.y = mouse.y
                         }
                         onReleased: {
                             const targetWorkspace = root.draggingTargetWorkspace
-                            window.pressed = false
-                            window.Drag.active = false
+                            preview.pressed = false
+                            preview.Drag.active = false
                             root.draggingFromWorkspace = -1
-                            if (targetWorkspace !== -1 && targetWorkspace !== windowData?.workspace.id) {
-                                Hyprland.dispatch(`hl.dsp.window.move({ workspace = ${targetWorkspace}, follow = false, window = "address:${window.windowData?.address}" })`)
+                            if (!preview.windowData?.address) return;
+                            if (targetWorkspace !== -1 && targetWorkspace !== preview.windowData?.workspace?.id) {
+                                Hyprland.dispatch(`hl.dsp.window.move({ workspace = ${targetWorkspace}, follow = false, window = "address:${preview.windowData?.address}" })`)
                                 updateWindowPosition.restart()
                             }
                             else {
-                                if (!window.windowData.floating) {
+                                if (!preview.windowData.floating) {
                                     updateWindowPosition.restart()
                                     return
                                 }
-                                const percentageX = (window.x - xOffset) / root.workspaceImplicitWidth
-                                const percentageY = (window.y - yOffset) / root.workspaceImplicitHeight
-                                Hyprland.dispatch(`hl.dsp.window.move({ x = "${percentageX * root.screen.width}", y = "${percentageY * root.screen.height}", window = "address:${window.windowData?.address}" })`)
+                                const percentageX = (preview.x - preview.xOffset) / root.workspaceImplicitWidth
+                                const percentageY = (preview.y - preview.yOffset) / root.workspaceImplicitHeight
+                                Hyprland.dispatch(`hl.dsp.window.move({ x = "${percentageX * root.screen.width}", y = "${percentageY * root.screen.height}", window = "address:${preview.windowData?.address}" })`)
                             }
                         }
                         onClicked: (event) => {
-                            if (!windowData) return;
+                            if (!preview.windowData?.address) return;
 
                             if (event.button === Qt.LeftButton) {
                                 GlobalStates.overviewOpen = false
-                                Hyprland.dispatch(`hl.dsp.focus({window = "address:${windowData.address}"})`)
+                                Hyprland.dispatch(`hl.dsp.focus({window = "address:${preview.windowData.address}"})`)
                                 event.accepted = true
                             } else if (event.button === Qt.MiddleButton) {
-                                Hyprland.dispatch(`hl.dsp.window.close({window = "address:${windowData.address}"})`)
+                                Hyprland.dispatch(`hl.dsp.window.close({window = "address:${preview.windowData.address}"})`)
                                 event.accepted = true
                             }
                         }
 
                         StyledToolTip {
                             extraVisibleCondition: false
-                            alternativeVisibleCondition: dragArea.containsMouse && !window.Drag.active
-                            text: `${windowData?.title}\n[${windowData?.class}] ${windowData?.xwayland ? "[XWayland] " : ""}`
+                            alternativeVisibleCondition: dragArea.containsMouse && !preview.Drag.active
+                            text: preview.windowData ? `${preview.windowData.title}\n[${preview.windowData.class}]${preview.windowData.xwayland ? " [XWayland]" : ""}` : ""
                         }
                     }
                 }

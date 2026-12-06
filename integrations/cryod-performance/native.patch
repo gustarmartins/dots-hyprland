@@ -1,0 +1,227 @@
+--- a/native/desktop/focus_performance.h
++++ b/native/desktop/focus_performance.h
+@@ -229,12 +229,64 @@
+     return !lstat(p->marker,&st) && S_ISREG(st.st_mode) && st.st_uid==0 && !(st.st_mode&022) &&
+         em_readat(AT_FDCWD,p->marker,text,sizeof(text))==2 && !strcmp(text,"1\n");
+ }
++/* Match the root helper's request against the current authenticated inventory. */
++static const struct focus_window *fp_match_target(struct focus_performance *p,
++        const struct focus_session *s,struct json_object *record) {
++    uint64_t generation,epoch,first,slot,pid,birth;
++    struct json_object *app=NULL;
++    p->reason="selected-window-gone";
++    if(!record || !focus_u64(record,"generation",&generation) || generation!=p->generation ||
++       !focus_u64(record,"epoch",&epoch) || epoch!=s->epoch ||
++       !focus_u64(record,"first",&first) || !first || !focus_u64(record,"slot",&slot) || !slot ||
++       !focus_u64(record,"pid",&pid) || !focus_u64(record,"birth",&birth) ||
++       !json_object_object_get_ex(record,"app",&app) || !json_object_is_type(app,json_type_string))return NULL;
++    const struct focus_window *target=NULL;
++    for(size_t i=0;i<s->count;i++) {
++        const struct focus_window *w=&s->windows[i];
++        if(w->first_sequence==first && w->first_slot==slot &&
++           (uint64_t)w->identity.sample.identity.pid==pid && w->identity.sample.identity.start_ticks==birth &&
++           !strcmp(w->app_id,json_object_get_string(app))) {target=w;break;}
++    }
++    if(!target)return NULL;
++    for(size_t i=0;i<s->count;i++) {
++        const struct focus_window *other=&s->windows[i];
++        if(other->identity.cgroup_dev==target->identity.cgroup_dev &&
++           other->identity.cgroup_ino==target->identity.cgroup_ino &&
++           (other->identity.sample.identity.pid!=target->identity.sample.identity.pid ||
++            strcmp(other->app_id,target->app_id))) {
++            p->reason="selected-scope-shared";return NULL;
++        }
++    }
++    p->reason="selected-scope-ineligible";
++    return target;
++}
++static const struct focus_window *fp_target(struct focus_performance *p,const struct focus_session *s) {
++    char path[PATH_MAX],raw[2048];
++    snprintf(path,sizeof(path),"/run/focus-mode/target-%u.json",p->uid);
++    int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
++    if(fd<0 && errno==ENOENT) {
++        for(size_t i=0;i<s->count;i++)if(s->windows[i].focused)return &s->windows[i];
++        return NULL;
++    }
++    struct stat st;
++    struct json_object *record=NULL;
++    if(fd>=0) {
++        if(!fstat(fd,&st) && S_ISREG(st.st_mode) && !st.st_uid && !(st.st_mode&022) &&
++           st.st_size>0 && st.st_size<(off_t)sizeof(raw) && read(fd,raw,sizeof(raw))==st.st_size)
++            record=focus_decode(raw,(size_t)st.st_size);
++        close(fd);
++    }
++    const struct focus_window *target=fp_match_target(p,s,record);
++    if(record)json_object_put(record);
++    return target;
++}
+ static struct json_object *fp_status(const struct focus_performance *p) {
+     struct json_object *o=json_object_new_object();
+     json_object_object_add(o,"schema",json_object_new_int(1));
+     json_object_object_add(o,"uid",json_object_new_int64(p->uid));
+     json_object_object_add(o,"daemon_generation",json_object_new_int64(p->generation));
+     json_object_object_add(o,"enabled",json_object_new_boolean(p->enabled));
++    json_object_object_add(o,"window_target_version",json_object_new_int(1));
+     json_object_object_add(o,"available",json_object_new_boolean(p->live && p->ready));
+     json_object_object_add(o,"active",json_object_new_boolean(p->leased && p->reason && !strcmp(p->reason,"focused-cpu-boost")));
+     json_object_object_add(o,"leased",json_object_new_boolean(p->leased));
+@@ -250,7 +302,8 @@
+         !focus_return_known(s,now) ? "waiting-for-active-session" : "no-isolated-focused-workload";
+     struct em_identity target;int fd=-1;
+     if(p->ready && p->permitted && p->enabled && focus_return_known(s,now)) {
+-        for(size_t i=0;i<s->count;i++)if(s->windows[i].focused) {fd=fp_scope(p,&s->windows[i],&target);break;}
++        const struct focus_window *window=fp_target(p,s);
++        if(window)fd=fp_scope(p,window,&target);
+     }
+     struct stat st={0};
+     if(fd>=0 && fstat(fd,&st)) {close(fd);fd=-1;}
+--- a/native/desktop/focus_session.h
++++ b/native/desktop/focus_session.h
+@@ -18,7 +18,8 @@
+ };
+ struct focus_window {
+     struct em_identity identity;
+-    uint64_t address;
++    uint64_t address, first_sequence;
++    unsigned first_slot;
+     uint64_t focused_since_ms;
+     int monitor, workspace;
+     bool focused, visible, fullscreen,workspace_known;
+@@ -239,6 +240,8 @@
+         json_object_object_add(p,"pid",json_object_new_int(w->identity.sample.identity.pid));
+         json_object_object_add(p,"start_ticks",json_object_new_int64(w->identity.sample.identity.start_ticks));
+         json_object_object_add(p,"uid",json_object_new_int64(w->identity.sample.identity.uid));
++        json_object_object_add(p,"first_sequence",json_object_new_uint64(w->first_sequence));
++        json_object_object_add(p,"window_slot",json_object_new_int64(w->first_slot));
+         json_object_object_add(p,"focused",json_object_new_boolean(w->focused));
+         json_object_object_add(p,"visible",json_object_new_boolean(w->visible));
+         json_object_object_add(p,"fullscreen",json_object_new_boolean(w->fullscreen));
+@@ -399,6 +402,20 @@
+             if (w->focused && ++focused>1) return "ambiguous-focus";
+             if (!em_read_process_mode((int)pid,s->uid,&w->identity,true) ||
+                 w->identity.sample.identity.start_ticks!=birth) return "unverified-window-identity";
++            w->first_sequence=sequence;
++            w->first_slot=(unsigned)i+1;
++            if(s->producer_kind==producer && s->epoch==epoch && s->sequence<UINT64_MAX &&
++               sequence==s->sequence+1 && !strcmp(s->session,session_name) && focus_is_fresh(s,now)) {
++                for(size_t j=0;j<s->count;j++) {
++                    const struct focus_window *old=&s->windows[j];
++                    if(old->address==address && !strcmp(old->app_id,w->app_id) &&
++                       runaway_same(old->identity.sample.identity,w->identity.sample.identity)) {
++                        w->first_sequence=old->first_sequence;
++                        w->first_slot=old->first_slot;
++                        break;
++                    }
++                }
++            }
+             if (w->focused) {
+                 w->focused_since_ms=history_source ? now : 0;
+                 if (same_history_peer && !strcmp(s->session,session_name) && s->sequence<UINT64_MAX && sequence==s->sequence+1 &&
+--- a/native/desktop/focus_mode_control.py
++++ b/native/desktop/focus_mode_control.py
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env python3
+ """Performance master and optional hardware choice; CryoD owns CPU effects."""
++import focus_panel
+ import fcntl
+ import json
+ import os
+@@ -130,6 +131,8 @@
+ 
+ def hardware_set(uid, enabled):
+     path = ROOT / f'hardware-{uid}.json'
++    if enabled and focus_panel.gpu_leased(ROOT, uid):
++        raise RuntimeError('Restore the custom GPU profile before requesting high clocks')
+     if path.exists():
+         record = json.loads(path.read_text())
+         if enabled:
+@@ -193,7 +196,7 @@
+         save_profile(uid, choice['hardware'])
+     except (OSError, ValueError, RuntimeError) as error:
+         errors.append(str(error))
+-    for operation in (lambda: cpu_set(uid, False), lambda: hardware_set(uid, False)):
++    for operation in (lambda: focus_panel.retire(ROOT, uid), lambda: cpu_set(uid, False), lambda: hardware_set(uid, False)):
+         try:
+             value = operation()
+             if 'daemon_generation' in value:
+@@ -206,6 +209,8 @@
+ 
+ 
+ def hardware_choice(uid, enabled):
++    if enabled and focus_panel.gpu_leased(ROOT, uid):
++        raise RuntimeError('Restore the custom GPU profile before requesting high clocks')
+     if enabled and (not (ROOT / f'enabled-{uid}').exists() or not snapshot()['enabled']):
+         raise RuntimeError('Turn Performance on before enabling hardware boost')
+     try:
+@@ -218,7 +223,8 @@
+ 
+ 
+ def main():
+-    if len(sys.argv) != 2 or sys.argv[1] not in ('on', 'off', 'toggle', 'hardware-on', 'hardware-off', 'status'):
++    panel = len(sys.argv) == 3 and sys.argv[1] == 'panel'
++    if not panel and (len(sys.argv) != 2 or sys.argv[1] not in ('on', 'off', 'toggle', 'hardware-on', 'hardware-off', 'status')):
+         raise RuntimeError('usage: focus-mode-apply {on|off|toggle|hardware-on|hardware-off|status}')
+     if os.geteuid() != 0:
+         raise RuntimeError('Root helper required')
+@@ -234,7 +240,9 @@
+     with (ROOT / 'control.lock').open('a') as lock:
+         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+         command = sys.argv[1]
+-        if command == 'status':
++        if panel:
++            result = focus_panel.apply(ROOT, uid, json.loads(sys.argv[2]), snapshot)
++        elif command == 'status':
+             result = dict(snapshot(), hardware_requested=profile(uid)['hardware'],
+                           hardware_leased=(ROOT / f'hardware-{uid}.json').exists())
+         elif command.startswith('hardware-'):
+--- a/native/desktop/build.sh
++++ b/native/desktop/build.sh
+@@ -50,7 +50,7 @@
+     $(pkg-config --libs libbpf json-c glib-2.0 openssl) -o "$out/cryod-network-observer"
+ cp -- "$here/desktop_guard.py" "$here/desktop_guard_legacy.py" "$out/"
+ cp -- "$here/helpers/memory-tool-apply" "$here/helpers/zram-tier-manager" "$here/zram_activity.py" "$here/cryod.service" "$out/"
+-cp -- "$here/runaway.conf" "$here/focus_mode_control.py" "$out/"
++cp -- "$here/runaway.conf" "$here/focus_mode_control.py" "$here/focus_panel.py" "$out/"
+ cp -- "$here/integration/focus-mode-apply" "$here/integration/focus-mode-warm" "$out/"
+ cp -- "$here/integration/memory-tools.sh" "$out/"
+ cp -- "$here/cryod-session-fallback.service" "$out/"
+@@ -70,7 +70,7 @@
+         raise SystemExit('Native artifact lacks eager symbol binding: '+name)
+ files=[src/'build.sh',src/'runaway.conf',src/'integration/memory-tools.sh']+list(cpp.glob('*.h'))+[cpp/'cryoproc.c',cpp/'cryod_policy.c',cpp/'cryod_background_cpu.c',cpp/'cryod_heavy_model.c']+list(src.glob('*.py'))+list(src.glob('*.h'))+list(src.glob('*.c'))+list(src.glob('*.service'))+list((src/'helpers').iterdir())+list((src/'integration').glob('focus-mode-*'))
+ manifest={'schema':1,'sources':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+-          'artifacts':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.is_file() and p.name in ('cryod-desktop','cryod-session-bridge','cryod-app-launch','cryod-control','cryod-control-client','cryod-memory-worker','cryod-freezer-worker','cryod-media-observer','cryod-network-observer','network-activity.bpf.o','local-socket-activity.bpf.o', 'async-task.bpf.o','ipc-file.bpf.o','ipc-table.bpf.o','executable-identity.bpf.o','memory-stall.bpf.o','application-lineage.bpf.o','desktop_guard.py','desktop_guard_legacy.py','zram_activity.py','memory-tool-apply','memory-tools.sh','zram-tier-manager','cryod.service','cryod-session-fallback.service','runaway.conf','focus_mode_control.py','focus-mode-apply','focus-mode-warm')}}
++          'artifacts':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.is_file() and p.name in ('cryod-desktop','cryod-session-bridge','cryod-app-launch','cryod-control','cryod-control-client','cryod-memory-worker','cryod-freezer-worker','cryod-media-observer','cryod-network-observer','network-activity.bpf.o','local-socket-activity.bpf.o', 'async-task.bpf.o','ipc-file.bpf.o','ipc-table.bpf.o','executable-identity.bpf.o','memory-stall.bpf.o','application-lineage.bpf.o','desktop_guard.py','desktop_guard_legacy.py','zram_activity.py','memory-tool-apply','memory-tools.sh','zram-tier-manager','cryod.service','cryod-session-fallback.service','runaway.conf','focus_mode_control.py','focus_panel.py','focus-mode-apply','focus-mode-warm')}}
+ manifest['native_binding']={name:'eager' for name in native}
+ manifest.update(layout)
+ (out/'source-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+--- a/native/desktop/install.py
++++ b/native/desktop/install.py
+@@ -44,7 +44,7 @@
+ PRESERVED_CLIENTS = frozenset(('/home/owner/.local/bin/vminfo',))
+ TIER_LOCK = Path('/run/lock/vmatlas-zram-tier.lock')
+ ARTIFACTS = ('cryod-desktop', 'cryod-session-bridge', 'cryod-app-launch', 'cryod-control', 'cryod-control-client', 'cryod-memory-worker', 'cryod-freezer-worker', 'cryod-media-observer', 'cryod-network-observer', 'network-activity.bpf.o','local-socket-activity.bpf.o', 'async-task.bpf.o','ipc-file.bpf.o','ipc-table.bpf.o','executable-identity.bpf.o','memory-stall.bpf.o','application-lineage.bpf.o', 'desktop_guard.py', 'desktop_guard_legacy.py',
+-             'zram_activity.py', 'memory-tool-apply', 'memory-tools.sh', 'zram-tier-manager', 'cryod.service', 'cryod-session-fallback.service', 'runaway.conf', 'focus_mode_control.py', 'focus-mode-apply', 'focus-mode-warm')
++             'zram_activity.py', 'focus_panel.py', 'memory-tool-apply', 'memory-tools.sh', 'zram-tier-manager', 'cryod.service', 'cryod-session-fallback.service', 'runaway.conf', 'focus_mode_control.py', 'focus-mode-apply', 'focus-mode-warm')
+ WRITER_LOCKS = tuple(Path('/var/lib/cryod-desktop') / name
+                     for name in ('emergency-receipts.jsonl', 'focus-mode.lock', 'history.lock',
+                                  'process-memory.lock', 'process-memory-transactions.lock', 'freezer-transactions.lock',
+@@ -221,7 +221,7 @@
+     for name in ARTIFACTS:
+         if digest(build / name) != manifest['artifacts'][name]:
+             raise RuntimeError('Artifact changed after build: ' + name)
+-    for name in ('desktop_guard.py', 'desktop_guard_legacy.py', 'zram_activity.py', 'focus_mode_control.py'):
++    for name in ('desktop_guard.py', 'desktop_guard_legacy.py', 'zram_activity.py', 'focus_mode_control.py', 'focus_panel.py'):
+         compile(bounded_bytes(build / name), name, 'exec')
+     for name in ('memory-tool-apply', 'memory-tools.sh', 'zram-tier-manager', 'focus-mode-apply', 'focus-mode-warm'):
+         run('bash', '-n', str(build / name))
+--- a/native/desktop/arch_migration.py
++++ b/native/desktop/arch_migration.py
+@@ -340,7 +340,7 @@
+     expected = {Path(p).name for p in selected['files'] if str(Path(p).parent) == ARCH}
+     if {p.name for p in path(ARCH).iterdir()} != expected:
+         raise RuntimeError('Unmanaged package runtime entries prevent adoption')
+-    for name in ('desktop_guard.py', 'desktop_guard_legacy.py', 'zram_activity.py', 'focus_mode_control.py'):
++    for name in ('desktop_guard.py', 'desktop_guard_legacy.py', 'zram_activity.py', 'focus_mode_control.py', 'focus_panel.py'):
+         compile(install.bounded_bytes(path(ARCH)/name), name, 'exec')
+     for name in ('memory-tool-apply', 'memory-tools.sh', 'zram-tier-manager'):
+         install.run('bash', '-n', str(path(ARCH)/name))

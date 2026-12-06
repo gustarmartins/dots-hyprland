@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch illogical-impulse wallpaper, palette & greeter config for ii-greeter sync
+
+[Path]
+PathChanged=%h/.local/state/quickshell/user/generated/colors.json
+PathChanged=%h/.config/illogical-impulse/config.json
+PathChanged=%h/.config/illogical-impulse/greeter.json
+PathChanged=%h/.config/hypr/monitors.lua
+
+[Install]
+WantedBy=default.target

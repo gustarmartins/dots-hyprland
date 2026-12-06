@@ -11,6 +11,7 @@ import Quickshell
 PopupWindow {
     id: root
     required property QsMenuHandle trayItemMenuHandle
+    readonly property string edge: BarPlacement.anchorFor(anchor.window?.screen ?? null)
     property string trayItemId: ""
     property real popupBackgroundMargin: 0
 
@@ -66,9 +67,9 @@ PopupWindow {
             anchors {
                 left: parent.left
                 right: parent.right
-                verticalCenter: Config.options.bar.vertical ? parent.verticalCenter : undefined
-                top: Config.options.bar.vertical ? undefined : Config.options.bar.bottom ? undefined : parent.top
-                bottom: Config.options.bar.vertical ? undefined : Config.options.bar.bottom ? parent.bottom : undefined
+                verticalCenter: (root.edge === "left" || root.edge === "right") ? parent.verticalCenter : undefined
+                top: root.edge === "top" ? parent.top : undefined
+                bottom: root.edge === "bottom" ? parent.bottom : undefined
                 margins: root.padding
             }
 

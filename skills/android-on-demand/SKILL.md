@@ -1,13 +1,13 @@
 ---
 name: android-on-demand
-description: Perform Android ADB or Tailscale diagnostics and reconnection only for a current explicit need, with a temporary bounded connection and no unattended discovery or background polling. Use for device investigations, delivery preflight and connection recovery on this workstation.
+description: Perform Android ADB or Tailscale diagnostics and reconnection only for a current explicit need, with a temporary bounded connection and no unattended discovery or background polling. Use for device investigations, delivery preflight and connection recovery on the owner's workstation.
 ---
 
 # Android on demand
 
-The on-demand directive replaces unattended device polling and reconnect
+The owner's November 2 directive replaces unattended device polling and reconnect
 loops. An active engineering goal does not itself authorize idle telemetry.
-Read `~/ANDROID_DEVICE_LAB.md` before device access.
+Read `/home/owner/ANDROID_DEVICE_LAB.md` before device access.
 
 Start with retained evidence. Do not contact a phone merely because it is online,
 an agent resumed or a build is running. For FE, prefer existing CryoD receipts,

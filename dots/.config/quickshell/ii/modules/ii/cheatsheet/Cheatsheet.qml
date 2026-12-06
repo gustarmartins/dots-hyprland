@@ -1,6 +1,7 @@
 import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
+import qs.modules.ii.calculator
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -26,6 +27,10 @@ Scope { // Scope
             "icon": "experiment",
             "name": Translation.tr("Elements")
         },
+        {
+            "icon": "calculate",
+            "name": Translation.tr("Calculator")
+        },
     ]
 
     Loader {
@@ -50,8 +55,7 @@ Scope { // Scope
             implicitWidth: cheatsheetBackground.width + Appearance.sizes.elevationMargin * 2
             implicitHeight: cheatsheetBackground.height + Appearance.sizes.elevationMargin * 2
             WlrLayershell.namespace: "quickshell:cheatsheet"
-            // Setting this value makes it take its sweet time to open
-            // WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+            WlrLayershell.keyboardFocus: swipeView.currentIndex === 3 ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
             color: "transparent"
 
             mask: Region {
@@ -177,6 +181,11 @@ Scope { // Scope
                         CheatsheetKeybinds {}
                         CheatsheetGestures {}
                         CheatsheetPeriodicTable {}
+                        CalculatorContent {
+                            id: cheatsheetCalculator
+                            compact: false
+                            onCloseRequested: cheatsheetRoot.hide()
+                        }
                     }
                 }
             }

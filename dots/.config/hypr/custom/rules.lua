@@ -38,19 +38,7 @@ rule({
     opaque = true,
 })
 rule({ match = { class = "^(dev\\.eden_emu\\.eden|eden|Eden)$" }, content = "game", idle_inhibit = "always", no_blur = true, no_shadow = true, no_anim = true, opaque = true })
--- Content is a static rule: match the main window before a game title is loaded.
-rule({
-    name = "mekki_eglantine_game_content",
-    match = { class = "^(dev\\.eglantine\\.eglantine|Eglantine|eglantine)$" },
-    content = "game",
-    idle_inhibit = "always",
-    no_blur = true,
-    no_shadow = true,
-    no_anim = true,
-    opaque = true,
-    rounding = 0,
-    border_size = 0,
-})
+-- Add extra per-machine game window classes in ~/.config/hypr/custom/game_classes.txt.
 
 local game_classes_file = io.open(os.getenv("HOME") .. "/.config/hypr/custom/game_classes.txt", "r")
 if game_classes_file then
@@ -80,20 +68,10 @@ end
 -- })
 
 -- rule({ match = { class = "^(scrcpy)$" }, float = true, size = { 416, 896 }, center = true })
--- rule({ match = { title = "^(Mi_9T_Pro)$" }, float = true, size = { 400, 866 }, center = true })
--- rule({ match = { title = "^(S23_Ultra)$" }, float = true, size = { 400, 858 }, center = true })
 -- rule({ match = { class = "^(org.kde.plasma-systemmonitor)$" }, float = true, size = { 1900, 900 }, center = true })
 -- rule({ match = { class = "^(solaar)$" }, float = true, size = { 951, 569 }, center = true })
 -- rule({ match = { class = "^(Windscribe)$" }, float = true, center = true, no_anim = true })
 -- rule({ match = { class = "^(vmscope-float)$" }, float = true, size = { 980, 720 }, center = true })
-
--- Native Quickshell blur regions already exclude rounded corners and shadows.
--- Permit the translucent material instead of the old alpha=1 popup exclusion.
-hl.layer_rule({
-    name = "mekki_native_glass",
-    match = { namespace = "^quickshell:(popup|sidebarLeft|sidebarRight|onScreenDisplay)$" },
-    ignore_alpha = 0.01,
-})
 
 -- MKW presentation: avoid desktop decoration work on the game surface.
 rule({

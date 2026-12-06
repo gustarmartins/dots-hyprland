@@ -17,7 +17,8 @@ Item {
     property bool focusingThisMonitor: HyprlandData.activeWorkspace?.monitor == monitor?.name
     property var biggestWindow: HyprlandData.biggestWindowForWorkspace(root.monitor?.activeWorkspace?.id)
 
-    implicitWidth: colLayout.implicitWidth
+    implicitWidth: Math.min(280, Math.max(appText.implicitWidth, titleText.implicitWidth))
+    implicitHeight: colLayout.implicitHeight
 
     ColumnLayout {
         id: colLayout
@@ -28,9 +29,11 @@ Item {
         spacing: -4
 
         StyledText {
+            id: appText
             Layout.fillWidth: true
             font.pixelSize: Appearance.font.pixelSize.smaller
-            color: Appearance.colors.colSubtext
+            font.weight: Appearance.liquidGlass.enabled ? Font.Medium : Font.Normal
+            color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barSubtleForegroundColor : Appearance.colors.colSubtext
             elide: Text.ElideRight
             text: root.focusingThisMonitor && root.activeWindow?.activated && root.biggestWindow ? 
                 root.activeWindow?.appId :
@@ -39,9 +42,11 @@ Item {
         }
 
         StyledText {
+            id: titleText
             Layout.fillWidth: true
             font.pixelSize: Appearance.font.pixelSize.small
-            color: Appearance.colors.colOnLayer0
+            font.weight: Appearance.liquidGlass.enabled ? Font.DemiBold : Font.Normal
+            color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer0
             elide: Text.ElideRight
             text: root.focusingThisMonitor && root.activeWindow?.activated && root.biggestWindow ? 
                 root.activeWindow?.title :

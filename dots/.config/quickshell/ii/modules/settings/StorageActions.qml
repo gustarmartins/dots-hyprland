@@ -87,4 +87,16 @@ ColumnLayout {
         }
     }
     StyledText { Layout.fillWidth: true; wrapMode: Text.WordWrap; visible: text.length > 0; text: root.error; color: Appearance.m3colors.m3error }
+    Process {
+        id: indexHelper
+        command: ["/usr/bin/test", "-x", "/usr/bin/dolphin-size-index"]
+        running: true
+        onExited: (code, status) => indexControls.active = code === 0
+    }
+    Loader {
+        id: indexControls
+        Layout.fillWidth: true
+        active: false
+        source: active ? "DolphinSizeIndex.qml" : ""
+    }
 }

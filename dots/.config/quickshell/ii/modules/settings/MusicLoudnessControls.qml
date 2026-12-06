@@ -26,7 +26,7 @@ ColumnLayout {
         Layout.fillWidth: true
         SettingsCheckBox {
             objectName: "musicLoudnessEdenDefault"
-            text: "Start Eden and Eglantine unmuted at +10 dB"
+            text: "Start Eden and Eglantine unmuted at +12 dB"
             checked: MusicLoudness.edenDefault
             enabled: !MusicLoudness.busy
             onToggled: MusicLoudness.setEdenDefault(checked)
@@ -73,20 +73,64 @@ ColumnLayout {
         }
         RowLayout {
             Layout.fillWidth: true
-            StyledText { Layout.fillWidth: true; text: "Match target (LUFS)" }
+            StyledText {
+                objectName: "musicLoudnessTargetLabel"
+                Layout.fillWidth: true
+                text: MusicLoudness.outputDeviceName ? ("Target loudness · " + MusicLoudness.outputDeviceName) : "Target loudness (LUFS)"
+                wrapMode: Text.WordWrap
+            }
             TextField {
                 id: target
                 objectName: "musicLoudnessTarget"
                 Layout.preferredWidth: 86
                 text: String(MusicLoudness.targetLufs)
-                validator: DoubleValidator {}
+                validator: DoubleValidator { bottom: -30; top: -8; decimals: 1 }
                 color: Appearance.m3colors.m3onSurface
                 background: Rectangle { radius: 8; color: Appearance.m3colors.m3surfaceContainerHigh; border.color: target.activeFocus ? Appearance.m3colors.m3primary : Appearance.m3colors.m3outlineVariant }
                 Accessible.name: "Loudness matching target in LUFS"
             }
             SettingsButton { text: "Save"; palette.buttonText: Appearance.m3colors.m3onSurface; enabled: target.acceptableInput && !MusicLoudness.busy; onClicked: MusicLoudness.setTarget(Number.fromLocaleString(Qt.locale(), target.text)) }
         }
-        StyledText { Layout.fillWidth: true; text: "Match loudness measures 8 seconds through the current effects, using available peak headroom. Pause other audio first so it measures only your selected app. Manual − / + still works with other apps playing. Known song changes, closed streams or a disconnected effects pipeline reset the gain."; wrapMode: Text.WordWrap; font.pixelSize: 12 }
+        Flow {
+            Layout.fillWidth: true
+            spacing: 6
+            Repeater {
+                model: [
+                    { id: "quiet", label: "Quiet (−20)", lufs: -20 },
+                    { id: "relaxed", label: "Relaxed (−18)", lufs: -18 },
+                    { id: "balanced", label: "Balanced (−16)", lufs: -16 },
+                    { id: "loud", label: "Loud (−14)", lufs: -14 }
+                ]
+                delegate: SettingsButton {
+                    required property var modelData
+                    objectName: "musicLoudnessPreset_" + modelData.id
+                    text: modelData.label
+                    implicitHeight: 34
+                    leftPadding: 12
+                    rightPadding: 12
+                    prominent: Math.abs(MusicLoudness.targetLufs - modelData.lufs) < 0.05
+                    enabled: !MusicLoudness.busy
+                    onClicked: MusicLoudness.setTarget(modelData.lufs)
+                }
+            }
+        }
+        StyledText {
+            Layout.fillWidth: true
+            text: "More negative = quieter (−18 is relaxed for loud USB headphones like QCY, −16 is balanced, −14 is streaming-loud, −12 is very loud). Saved separately per audio output."
+            wrapMode: Text.WordWrap
+            font.pixelSize: 12
+            color: Appearance.m3colors.m3onSurfaceVariant
+        }
+        StyledText {
+            objectName: "musicLoudnessCeilingNotice"
+            Layout.fillWidth: true
+            visible: MusicLoudness.ceilingCapped
+            text: "This preset caps peaks at " + MusicLoudness.ceiling.toFixed(1) + " dB, so loudness is capped at " + MusicLoudness.effectiveTargetLufs.toFixed(1) + " LUFS to avoid squashing dynamics."
+            wrapMode: Text.WordWrap
+            font.pixelSize: 12
+            color: Appearance.m3colors.m3primary
+        }
+        StyledText { Layout.fillWidth: true; text: "Match loudness listens for 8 seconds and levels the current song once — turning loud tracks down and safely boosting quiet ones without clipping. Pause other audio first so only your selected app is measured. Manual − / + always works, and gain resets when the song or app changes."; wrapMode: Text.WordWrap; font.pixelSize: 12 }
         SettingsCheckBox {
             objectName: "musicLoudnessSettingsAutoMatch"
             text: "Auto match loudness"
@@ -100,7 +144,7 @@ ColumnLayout {
             Layout.fillWidth: true
             setting: Catalog.loudnessInterval
         }
-        StyledText { Layout.fillWidth: true; visible: MusicLoudness.autoMatch; text: "Adjusts up or down by at most 1 dB per check, from −12 to +6 dB. Quiet passages and mixed audio are skipped. Manual − / + or Reset turns automatic matching off."; wrapMode: Text.WordWrap; font.pixelSize: 12 }
+        StyledText { Layout.fillWidth: true; visible: MusicLoudness.autoMatch; text: "Checks shortly after a new song starts, then every interval above. Turns loud songs down fast (up to −3 dB per check) and nudges quiet ones up gently (+1 dB max), within −12 to +6 dB. Quiet intros, silence, and mixed apps are skipped. Manual − / + or Reset turns auto match off."; wrapMode: Text.WordWrap; font.pixelSize: 12 }
         SettingsButton { text: "Reset music loudness"; palette.buttonText: Appearance.m3colors.m3onSurface; onClicked: MusicLoudness.reset() }
     }
     StyledText { Layout.fillWidth: true; visible: MusicLoudness.error.length > 0; text: MusicLoudness.error; wrapMode: Text.WordWrap; color: Appearance.m3colors.m3error }

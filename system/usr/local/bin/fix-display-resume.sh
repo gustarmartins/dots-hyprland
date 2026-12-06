@@ -16,4 +16,4 @@ if [ ! -S "$SOCK" ]; then
 fi
 
 echo "fix-display-resume: re-applying Lua monitor profiles"
-hyprctl eval 'local monitors = require("monitors"); hl.monitor(monitors.aoc); hl.monitor(monitors.arzopa)'
+hyprctl eval 'package.loaded["monitors"] = nil; require("monitors")'

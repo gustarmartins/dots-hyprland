@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
-import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Hyprland
 import Quickshell.Services.UPower
@@ -16,23 +15,19 @@ Scope {
     property bool showBarBackground: Config.options.bar.showBackground
 
     Variants {
-        // For each monitor
-        model: {
-            const screens = Quickshell.screens;
-            const list = Config.options.bar.screenList;
-            if (!list || list.length === 0)
-                return screens;
-            return screens.filter(screen => list.includes(screen.name));
-        }
+        model: BarPlacement.screensFor(true)
         LazyLoader {
             id: barLoader
             required property ShellScreen modelData
-            property bool fullscreen: HyprlandData.monitorHasFullscreen(modelData?.name ?? "")
+            readonly property string outputName: modelData?.name ?? ""
+            property bool fullscreen: HyprlandData.monitorHasFullscreen(outputName)
             property bool superRevealEnabled: Config?.options?.bar?.autoHide?.showWhenPressingSuper?.enable ?? true
-            active: GlobalStates.barOpen && !GlobalStates.screenLocked
+            active: outputName.length > 0 && GlobalStates.barOpen && !GlobalStates.screenLocked
                 && (!fullscreen || (GlobalStates.superDown && superRevealEnabled))
             component: PanelWindow { // Bar window
                 id: barRoot
+                readonly property bool onRight: BarPlacement.edgeFor(barLoader.outputName) === "right"
+                readonly property bool autoHide: BarPlacement.autoHideFor(barLoader.outputName)
                 screen: barLoader.modelData
                 visible: !barLoader.fullscreen || superShow
 
@@ -45,7 +40,7 @@ Scope {
                     onTriggered: {
                         barRoot.superShow = true
                         // Peeking at a hidden bar must not also open the overview on release.
-                        if (Config?.options.bar.autoHide.enable || barLoader.fullscreen)
+                        if (barRoot.autoHide || barLoader.fullscreen)
                             GlobalStates.superReleaseMightTrigger = false
                     }
                 }
@@ -63,20 +58,37 @@ Scope {
                 property bool superShow: false
                 property bool mustShow: hoverRegion.containsMouse || superShow
                 exclusionMode: ExclusionMode.Ignore
-                exclusiveZone: (Config?.options.bar.autoHide.enable && (!mustShow || !Config?.options.bar.autoHide.pushWindows)) ? 0 :
-                    Appearance.sizes.baseVerticalBarWidth + (Config.options.bar.cornerStyle === 1 ? Appearance.sizes.hyprlandGapsOut : 0)
+                readonly property int dockZone: DockPlacement.barZones[barLoader.outputName] ?? 0
+                exclusiveZone: (barRoot.autoHide && (!mustShow || !Config.options.bar.autoHide.pushWindows))
+                    ? dockZone : Math.max(dockZone, Appearance.sizes.baseVerticalBarWidth + (Config.options.bar.cornerStyle === 1 ? Appearance.sizes.hyprlandGapsOut : 0))
                 WlrLayershell.namespace: "quickshell:verticalBar"
                 // WlrLayershell.layer: WlrLayer.Overlay // TODO enable this when bar can hide when fullscreen
-                implicitWidth: Appearance.sizes.verticalBarWidth + Appearance.rounding.screenRounding
+                readonly property bool useHugCorners: bar.showBarBackground && Config.options.bar.cornerStyle === 0
+                implicitWidth: Appearance.sizes.verticalBarWidth + (useHugCorners ? Appearance.rounding.screenRounding : 0)
                 mask: Region {
                     item: hoverMaskRegion
                 }
+                readonly property bool glassBlurActive: !barLoader.fullscreen
+                    && (!barRoot.autoHide || barRoot.mustShow)
+                    && Config.options.appearance.transparency.enable
+                    && DesktopEffects.settings.blur !== false
+                    && (Config.options.bar.showBackground || !Config.options.bar.borderless || Appearance.liquidGlass.enabled)
+                Region {
+                    id: verticalBarBlurRegion
+                    SurfaceRegion { surface: Config.options.bar.showBackground ? barContent.barSurface : null }
+                    SurfaceRegion { surface: !Config.options.bar.showBackground ? barContent.topIslandSurface : null }
+                    SurfaceRegion { surface: !Config.options.bar.showBackground ? barContent.topCenterSurface : null }
+                    SurfaceRegion { surface: !Config.options.bar.showBackground ? barContent.middleCenterSurface : null }
+                    SurfaceRegion { surface: !Config.options.bar.showBackground ? barContent.bottomCenterSurface : null }
+                    SurfaceRegion { surface: !Config.options.bar.showBackground ? barContent.bottomIslandSurface : null }
+                }
+                BackgroundEffect.blurRegion: barRoot.glassBlurActive ? verticalBarBlurRegion : null
                 color: "transparent"
 
                 // Positioning
                 anchors {
-                    left: !Config.options.bar.bottom
-                    right: Config.options.bar.bottom
+                    left: !barRoot.onRight
+                    right: barRoot.onRight
                     top: true
                     bottom: true
                 }
@@ -114,7 +126,7 @@ Scope {
                             bottom: parent.bottom
                             left: parent.left
                             right: undefined
-                            leftMargin: (Config?.options.bar.autoHide.enable && !mustShow) ? -Appearance.sizes.verticalBarWidth : 0
+                            leftMargin: (barRoot.autoHide && !mustShow) ? -Appearance.sizes.verticalBarWidth : 0
                             rightMargin: 0
                         }
                         Behavior on anchors.leftMargin {
@@ -126,7 +138,7 @@ Scope {
 
                         states: State {
                             name: "right"
-                            when: Config.options.bar.bottom
+                            when: barRoot.onRight
                             AnchorChanges {
                                 target: barContent
                                 anchors {
@@ -138,8 +150,8 @@ Scope {
                             }
                             PropertyChanges {
                                 target: barContent
-                                anchors.topMargin: 0
-                                anchors.rightMargin: (Config?.options.bar.autoHide.enable && !mustShow) ? -Appearance.sizes.barHeight : 0
+                                anchors.leftMargin: 0
+                                anchors.rightMargin: (barRoot.autoHide && !mustShow) ? -Appearance.sizes.verticalBarWidth : 0
                             }
                         }
                     }
@@ -158,7 +170,7 @@ Scope {
 
                         states: State {
                             name: "right"
-                            when: Config.options.bar.bottom
+                            when: barRoot.onRight
                             AnchorChanges {
                                 target: roundDecorators
                                 anchors {
@@ -186,7 +198,7 @@ Scope {
                                 corner: RoundCorner.CornerEnum.TopLeft
                                 states: State {
                                     name: "bottom"
-                                    when: Config.options.bar.bottom
+                                    when: barRoot.onRight
                                     PropertyChanges {
                                         topCorner.corner: RoundCorner.CornerEnum.TopRight
                                     }
@@ -196,8 +208,8 @@ Scope {
                                 id: bottomCorner
                                 anchors {
                                     bottom: parent.bottom
-                                    left: !Config.options.bar.bottom ? parent.left : undefined
-                                    right: Config.options.bar.bottom ? parent.right : undefined
+                                    left: !barRoot.onRight ? parent.left : undefined
+                                    right: barRoot.onRight ? parent.right : undefined
                                 }
                                 implicitSize: Appearance.rounding.screenRounding
                                 color: showBarBackground ? Appearance.colors.colLayer0 : "transparent"
@@ -205,7 +217,7 @@ Scope {
                                 corner: RoundCorner.CornerEnum.BottomLeft
                                 states: State {
                                     name: "bottom"
-                                    when: Config.options.bar.bottom
+                                    when: barRoot.onRight
                                     PropertyChanges {
                                         bottomCorner.corner: RoundCorner.CornerEnum.BottomRight
                                     }
@@ -218,46 +230,4 @@ Scope {
         }
     }
 
-    IpcHandler {
-        target: "bar"
-
-        function toggle(): void {
-            GlobalStates.barOpen = !GlobalStates.barOpen
-        }
-
-        function close(): void {
-            GlobalStates.barOpen = false
-        }
-
-        function open(): void {
-            GlobalStates.barOpen = true
-        }
-    }
-
-    GlobalShortcut {
-        name: "barToggle"
-        description: "Toggles bar on press"
-
-        onPressed: {
-            GlobalStates.barOpen = !GlobalStates.barOpen;
-        }
-    }
-
-    GlobalShortcut {
-        name: "barOpen"
-        description: "Opens bar on press"
-
-        onPressed: {
-            GlobalStates.barOpen = true;
-        }
-    }
-
-    GlobalShortcut {
-        name: "barClose"
-        description: "Closes bar on press"
-
-        onPressed: {
-            GlobalStates.barOpen = false;
-        }
-    }
 }

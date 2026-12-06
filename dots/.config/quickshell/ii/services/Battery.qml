@@ -69,7 +69,7 @@ Singleton {
         Quickshell.execDetached([
             "notify-send", 
             Translation.tr("Critically low battery"), 
-            Translation.tr("Please charge!\nAutomatic suspend triggers at %1%").arg(Config.options.battery.suspend), 
+            Translation.tr("Please charge!\nAutomatic sleep/hibernate triggers at %1%").arg(Config.options.battery.suspend), 
             "-u", "critical",
             "-a", "Shell",
             "--hint=int:transient:1",
@@ -80,7 +80,7 @@ Singleton {
 
     onIsSuspendingAndNotChargingChanged: {
         if (root.available && isSuspendingAndNotCharging) {
-            Quickshell.execDetached(["bash", "-c", `systemctl suspend || loginctl suspend`]);
+            Quickshell.execDetached(["bash", "-c", `"$HOME/.local/bin/sleepctl" action critical || systemctl hibernate || systemctl suspend || loginctl suspend`]);
         }
     }
 
@@ -98,11 +98,21 @@ Singleton {
     }
 
     onIsPluggedInChanged: {
+        Idle.requestSync();
         if (!root.available || !root.soundEnabled) return;
         if (isPluggedIn) {
             Audio.playSystemSound("power-plug")
         } else {
             Audio.playSystemSound("power-unplug")
+        }
+    }
+
+    // Keep sleep/lid inhibitors and hypridle synced whenever AC power changes,
+    // even if Settings or Quick Settings have not instantiated Idle yet.
+    Connections {
+        target: UPower
+        function onOnBatteryChanged() {
+            if (root.available) Idle.schedulePowerSync();
         }
     }
 }

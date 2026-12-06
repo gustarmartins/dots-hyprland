@@ -117,6 +117,9 @@ deletion_prompt "$empty_dir_listfile"
 ##############################################################################################################################
 
 printf "${STY_CYAN}Undo install step 2...\n${STY_RST}"
+if [[ -f /usr/local/libexec/dots-hyprland/tweaksctl-apply ]]; then
+  v sudo rm -- /usr/local/libexec/dots-hyprland/tweaksctl-apply
+fi
 user=$(whoami)
 warn_undo_break_system(){
   printf "${STY_YELLOW}WARNING: The command below could break your system functionality. If you are unsure about it, just skip the command.${STY_RST}\n"

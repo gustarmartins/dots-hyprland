@@ -19,7 +19,7 @@ Singleton {
         }
     }
     function normalized(settings) {
-        return Object.assign({motion_source: "custom", animation_profile: root.settings.animation_profile ?? "", profile_tempo: 100, profile_travel: -1, profile_bounce: 0, profile_workspace_style: "preset", profile_window_style: "preset"}, settings);
+        return Object.assign({blur_variant: "kawase", acrylic_bulb: 72, acrylic_refraction: 42, acrylic_clarity: 84, acrylic_aberration: 2, acrylic_tint_alpha: 2, motion_source: "custom", animation_profile: root.settings.animation_profile ?? "", profile_tempo: 100, profile_travel: -1, profile_bounce: 0, profile_workspace_style: "preset", profile_window_style: "preset"}, settings);
     }
     function reloadPresets() { presets.reload(); }
     FileView {

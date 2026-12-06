@@ -36,14 +36,36 @@ QtObject {
     (common / 'widgets/StyledText.qml').write_text('import QtQuick\nText {}\n')
     (common / 'widgets/SettingsButton.qml').write_text('import QtQuick.Controls\nButton {}\n')
     shutil.copy2(repo / 'dots/.config/quickshell/ii/modules/settings/StorageActions.qml', root / 'StorageActions.qml')
+    shutil.copy2(repo / 'dots/.config/quickshell/ii/modules/settings/DolphinSizeIndex.qml', root / 'DolphinSizeIndex.qml')
     (root / 'tst_storage.qml').write_text('''import QtQuick
 import QtTest
 import Quickshell.Io
 Item {
  width: 800; height: 900
  StorageActions { id: controls; width: 760 }
+ DolphinSizeIndex { id: index; width: 760; visible: false }
  TestCase {
   name: "StorageSettings"; when: windowShown
+  function clickReady(button) {
+   tryVerify(() => button.visible && button.enabled && button.width > 0 && button.height > 0);
+   waitForRendering(index);
+   mouseClick(button);
+  }
+  function test_index_controls() {
+   controls.visible=false; index.visible=true;
+   let proc=findChild(index, "indexCommand"), master=findChild(index, "indexMaster");
+   verify(proc !== null && master !== null);
+   proc.running=false;
+   index.state=({enabled:true,active:true,trees:3,filesystems:{btrfs:true,ext4:true,ntfs3:true}});
+   let fs=findChild(index, "index-ntfs3");
+   verify(fs.visible); clickReady(fs);
+   compare(Recorder.lastCommand, ["/usr/bin/dolphin-size-index","set","ntfs3","off"]);
+   proc.running=false; clickReady(master);
+   compare(Recorder.lastCommand, ["/usr/bin/dolphin-size-index","disable"]);
+   proc.running=false; index.state=({enabled:false}); verify(!fs.visible);
+   clickReady(master); compare(Recorder.lastCommand, ["/usr/bin/dolphin-size-index","enable"]);
+   index.visible=false; controls.visible=true;
+  }
   function test_controls() {
    let master = findChild(controls, "storageMaster");
    let features = findChild(controls, "storageFeatures");

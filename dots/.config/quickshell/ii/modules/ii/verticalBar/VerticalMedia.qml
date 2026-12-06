@@ -5,6 +5,7 @@ import qs
 import qs.modules.common.functions
 
 import QtQuick
+import Quickshell
 import QtQuick.Layouts
 import Quickshell.Services.Mpris
 
@@ -37,7 +38,7 @@ MouseArea {
         } else if (event.button === Qt.ForwardButton || event.button === Qt.RightButton) {
             activePlayer.next();
         } else if (event.button === Qt.LeftButton) {
-            GlobalStates.mediaControlsOpen = !GlobalStates.mediaControlsOpen
+            GlobalStates.toggleMediaFromBar(root.QsWindow.window.screen)
         }
     }
 

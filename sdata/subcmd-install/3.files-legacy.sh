@@ -67,6 +67,7 @@ esac
 case "${SKIP_HYPRLAND}" in
   true) true;;
   *)
+    install_file "dots/.config/hypr/shaders/acrylicfinish.frag" "$XDG_CONFIG_HOME/hypr/shaders/acrylicfinish.frag"
     install_dir__sync dots/.config/hypr/hyprland "$XDG_CONFIG_HOME"/hypr/hyprland
     if [ -f "${XDG_CONFIG_HOME}/hypr/hyprland.conf" ]; then
       mv "${XDG_CONFIG_HOME}/hypr/hyprland.conf" "${XDG_CONFIG_HOME}/hypr/hyprland.conf.old" # disable old config

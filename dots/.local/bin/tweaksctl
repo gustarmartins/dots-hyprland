@@ -1,0 +1,1047 @@
+#!/usr/bin/env python3
+"""tweaksctl - Fast, zero-sudo read-only system audit + user-level tweak manager
+for Super+I -> System tuning (dots-hyprland).
+
+Reports detected settings and offers optional audio, gaming and maintenance profiles.
+
+Subcommands:
+  tweaksctl scan                      # JSON snapshot of all tweaks (<50ms, no sudo)
+  tweaksctl apply-user <id> [id...]   # Apply user-level (~/.config) tweaks
+  tweaksctl revert-user <id> [id...]  # Revert user-level tweaks from backup/defaults
+"""
+import argparse
+import datetime
+import glob
+import grp
+import json
+import os
+import platform
+import pwd
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import syslog
+import time
+from pathlib import Path
+
+HOME = Path.home()
+USER = pwd.getpwuid(os.getuid()).pw_name
+USER_BACKUP_DIR = HOME / ".local/state/dots-tweaks/backups"
+
+PW_LOW_LATENCY = HOME / ".config/pipewire/pipewire.conf.d/10-low-latency.conf"
+PW_CLIENT_HQ = HOME / ".config/pipewire/client.conf.d/20-hq-audio.conf"
+PW_PULSE_HQ = HOME / ".config/pipewire/pipewire-pulse.conf.d/20-hq-audio.conf"
+WP_FORCE_SUSPEND = HOME / ".config/wireplumber/wireplumber.conf.d/51-force-suspend.conf"
+WP_OSU_LAZER = HOME / ".config/wireplumber/wireplumber.conf.d/52-osu-lazer.conf"
+WP_EDEN_AUDIO = HOME / ".config/wireplumber/wireplumber.conf.d/53-eden.conf"
+
+
+def read_text(path) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def read_int(path) -> int | None:
+    s = read_text(path)
+    if s is None:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def user_groups() -> set[str]:
+    pw = pwd.getpwuid(os.getuid())
+    names = {grp.getgrgid(pw.pw_gid).gr_name}
+    for g in grp.getgrall():
+        if pw.pw_name in g.gr_mem:
+            names.add(g.gr_name)
+    return names
+
+
+def runtime_groups() -> set[str]:
+    names = set()
+    for gid in os.getgroups():
+        try:
+            names.add(grp.getgrgid(gid).gr_name)
+        except KeyError:
+            pass
+    return names
+
+
+def unit_enabled_state(unit: str, user: bool = False) -> str:
+    """Fast filesystem-first systemd unit check (avoids slow systemctl spawns)."""
+    roots = (
+        [HOME / ".config/systemd/user", Path("/etc/systemd/user")]
+        if user
+        else [Path("/etc/systemd/system")]
+    )
+    unit_paths = (
+        [HOME / ".config/systemd/user" / unit, Path("/usr/lib/systemd/user") / unit]
+        if user
+        else [Path("/etc/systemd/system") / unit, Path("/usr/lib/systemd/system") / unit]
+    )
+    exists = any(p.exists() for p in unit_paths)
+    if not exists:
+        return "not-found"
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for wants in root.glob("*.wants"):
+            if (wants / unit).exists():
+                return "enabled"
+        for requires in root.glob("*.requires"):
+            if (requires / unit).exists():
+                return "enabled"
+    return "disabled"
+
+
+def unit_is_active(unit: str, user: bool = False) -> bool:
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", "--quiet", unit]
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5).returncode == 0
+    except Exception:
+        return False
+
+
+def detect_pipewire_rt() -> dict:
+    """Inspect live pipewire process limits & data-loop scheduling without spawning tools."""
+    pw_pid = None
+    for pid_dir in glob.glob("/proc/[0-9]*"):
+        pid = os.path.basename(pid_dir)
+        if read_text(f"{pid_dir}/comm") == "pipewire":
+            try:
+                if os.stat(pid_dir).st_uid == os.getuid():
+                    pw_pid = pid
+                    break
+            except OSError:
+                pass
+    if not pw_pid:
+        return {"running": False, "pid": None, "policy": "not running", "label": "stopped", "prio": 0,
+                "limit_rtprio": 0, "limit_memlock": 0, "swap_kb": 0}
+
+    limit_rtprio = 0
+    limit_memlock = 0
+    limits_txt = read_text(f"/proc/{pw_pid}/limits") or ""
+    for line in limits_txt.splitlines():
+        if line.startswith("Max realtime priority"):
+            tok = line[26:].split()[0]
+            limit_rtprio = 99 if tok == "unlimited" else int(tok) if tok.isdigit() else 0
+        elif line.startswith("Max locked memory"):
+            tok = line[26:].split()[0]
+            limit_memlock = -1 if tok == "unlimited" else int(tok) if tok.isdigit() else 0
+
+    swap_kb = 0
+    for line in (read_text(f"/proc/{pw_pid}/status") or "").splitlines():
+        if line.startswith("VmSwap:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                swap_kb = int(parts[1])
+
+    # Inspect data-loop thread scheduling via /proc/<pid>/task/<tid>/comm + sched
+    best_policy = "TS"
+    best_prio = 0
+    best_nice = 0
+    reset_flag = getattr(os, "SCHED_RESET_ON_FORK", 0x40000000)
+    for task_dir in glob.glob(f"/proc/{pw_pid}/task/*"):
+        tcomm = read_text(f"{task_dir}/comm") or ""
+        if not tcomm.startswith("data-loop"):
+            continue
+        tid = int(os.path.basename(task_dir))
+        try:
+            pol = os.sched_getscheduler(tid) & ~reset_flag
+            param = os.sched_getparam(tid)
+            if pol == os.SCHED_FIFO:
+                best_policy, best_prio = "FF", param.sched_priority
+                break
+            elif pol == os.SCHED_RR and best_policy != "FF":
+                best_policy, best_prio = "RR", param.sched_priority
+        except OSError:
+            pass
+    try:
+        best_nice = os.getpriority(os.PRIO_PROCESS, int(pw_pid))
+    except OSError:
+        best_nice = 0
+
+    label = f"{best_policy} {best_prio}" if best_policy in ("FF", "RR") else f"SCHED_OTHER (nice {best_nice})"
+    return {
+        "running": True,
+        "pid": int(pw_pid),
+        "policy": best_policy,
+        "prio": best_prio,
+        "nice": best_nice,
+        "label": label,
+        "limit_rtprio": limit_rtprio,
+        "limit_memlock": limit_memlock,
+        "swap_kb": swap_kb,
+    }
+
+
+def detect_hardware_summary(pw_rt: dict) -> dict:
+    cpu = "Unknown CPU"
+    for line in (read_text("/proc/cpuinfo") or "").splitlines():
+        if line.lower().startswith("model name"):
+            cpu = line.split(":", 1)[1].strip()
+            break
+    ram_gb = None
+    for line in (read_text("/proc/meminfo") or "").splitlines():
+        if line.startswith("MemTotal:"):
+            ram_gb = round(int(line.split()[1]) / (1024 * 1024), 1)
+            break
+    return {
+        "systemActionsAvailable": os.access("/usr/local/libexec/dots-hyprland/tweaksctl-apply", os.X_OK) and os.access("/usr/bin/pkexec", os.X_OK),
+        "host": platform.node(),
+        "user": USER,
+        "kernel": platform.release(),
+        "cpu": cpu,
+        "threads": os.cpu_count() or 1,
+        "ramGb": ram_gb,
+        "pipewireRt": pw_rt["label"] if pw_rt["running"] else "PipeWire stopped",
+    }
+
+
+def check_all_tweaks() -> dict:
+    t0 = time.perf_counter()
+    configured_groups = user_groups()
+    active_groups = runtime_groups()
+    pw_rt = detect_pipewire_rt()
+    cmdline = read_text("/proc/cmdline") or ""
+    modules_dep = read_text(f"/lib/modules/{platform.release()}/modules.dep") or ""
+
+    def kmod_exists(mod_name: str) -> bool:
+        return f"/{mod_name}.ko" in modules_dep or Path(f"/sys/module/{mod_name}").is_dir()
+
+    tweaks = []
+
+    def add(item: dict):
+        item["recommended"] = False  # Older panels read this key. Each profile is opt-in.
+        tweaks.append(item)
+
+    # ── 1. AUDIO, PIPEWIRE & OSU! ───────────────────────────────────────
+
+    # 1.1 Realtime audio group & limits
+    limits_rt = Path("/etc/security/limits.d/99-realtime-privileges.conf")
+    limits_pw = Path("/etc/security/limits.d/95-pipewire.conf")
+    in_rt_cfg = "realtime" in configured_groups and "audio" in configured_groups
+    in_rt_now = "realtime" in active_groups
+    has_rt_limits = limits_rt.is_file() or limits_pw.is_file()
+    if in_rt_cfg and in_rt_now and has_rt_limits and pw_rt["limit_rtprio"] >= 98 and pw_rt["limit_memlock"] == -1:
+        rt_status = "applied"
+    elif in_rt_cfg and has_rt_limits and not in_rt_now:
+        rt_status = "partial"
+    elif pw_rt["policy"] in ("FF", "RR") and pw_rt["prio"] >= 20 and in_rt_cfg and has_rt_limits:
+        rt_status = "partial"
+    else:
+        rt_status = "missing"
+    mlock_str = "unlimited" if pw_rt["limit_memlock"] == -1 else f"{pw_rt['limit_memlock'] // (1024 * 1024)} MiB"
+    swap_str = f", {pw_rt['swap_kb'] // 1024} MiB process swap" if pw_rt["swap_kb"] >= 1024 else ""
+    grp_note = []
+    if "realtime" not in configured_groups:
+        grp_note.append("realtime group absent")
+    elif "realtime" not in active_groups:
+        grp_note.append("realtime in /etc/group — relogin to activate")
+    if "audio" not in configured_groups:
+        grp_note.append("audio group absent")
+    add({
+        "id": "realtime_audio_privileges",
+        "category": "audio",
+        "title": "Audio group privileges",
+        "summary": "Grant the audio and realtime groups high scheduling priorities and unlimited locked memory.",
+        "why": "Check the PipeWire data thread and xruns first. RTKit or the realtime portal can already provide realtime scheduling. Group limits apply to other processes in these groups after login.",
+        "source": "PAM limits",
+        "scope": "system",
+        "status": rt_status,
+        "current": f"PW {pw_rt['label']} · rtprio={pw_rt['limit_rtprio']} · memlock={mlock_str}{swap_str}" + (f" ({', '.join(grp_note)})" if grp_note else ""),
+        "target": "Groups realtime and audio · rtprio 98 · unlimited memlock",
+        "canApply": rt_status != "applied",
+        "canRevert": False,
+        "rebootRequired": False,
+        "reloginRequired": not in_rt_now,
+    })
+
+    # 1.2 PipeWire RT clock & adaptive rate config
+    pw_ll_txt = read_text(PW_LOW_LATENCY) or ""
+    has_rate_match = bool(re.search(r"^\s*default\.clock\.rate\.match\s*=\s*true\b", pw_ll_txt, re.M))
+    broken_rtkit = bool(re.search(r"^\s*rt\.time\.(?:soft|hard)\s*=\s*-1\b", pw_ll_txt, re.M)) and pw_rt["limit_rtprio"] < 80
+    if PW_LOW_LATENCY.is_file() and has_rate_match and not broken_rtkit and pw_rt["policy"] in ("FF", "RR"):
+        pw_clk_status = "applied"
+    elif PW_LOW_LATENCY.is_file():
+        pw_clk_status = "partial"
+    else:
+        pw_clk_status = "missing"
+    add({
+        "id": "pipewire_rt_clock",
+        "category": "audio",
+        "title": "PipeWire clock and scheduling",
+        "summary": "Allow several graph rates and set a default quantum of 1024 frames. Applying restarts audio.",
+        "why": "Devices and clients negotiate the graph rate. Compare the active rate, latency and xruns during playback. This profile also changes realtime module settings.",
+        "source": "PipeWire",
+        "scope": "user",
+        "status": pw_clk_status,
+        "current": f"{'Configured' if PW_LOW_LATENCY.is_file() else 'Default'} · live {pw_rt['label']}" + (" (rt.time=-1 breaks rtkit!)" if broken_rtkit else ""),
+        "target": "Adaptive 44.1–192 kHz · Q=1024 (min 128) · RT active",
+        "canApply": True,
+        "canRevert": PW_LOW_LATENCY.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 1.3 Audiophile PipeWire resampling & shaped5 dither (user profile)
+    hq_client_ok = PW_CLIENT_HQ.is_file() and "shaped5" in (read_text(PW_CLIENT_HQ) or "")
+    hq_pulse_ok = PW_PULSE_HQ.is_file() and "shaped5" in (read_text(PW_PULSE_HQ) or "")
+    wp_susp_ok = WP_FORCE_SUSPEND.is_file()
+    if hq_client_ok and hq_pulse_ok and wp_susp_ok:
+        hq_status = "applied"
+    elif hq_client_ok or hq_pulse_ok or wp_susp_ok:
+        hq_status = "partial"
+    else:
+        hq_status = "missing"
+    add({
+        "id": "pipewire_hq_music",
+        "category": "audio",
+        "title": "Music resampling and dither",
+        "summary": "Set resampling quality to 10 and shaped dither for clients. Applying restarts audio.",
+        "why": "More costly resampling can help when converting rates. Dither matters when reducing bit depth. The profile also requests a one-second ALSA idle timeout if the corresponding rule is absent.",
+        "source": "PipeWire",
+        "scope": "user",
+        "status": hq_status,
+        "current": f"client={'on' if hq_client_ok else 'off'} · pulse={'on' if hq_pulse_ok else 'off'} · rate-renegotiate={'on' if wp_susp_ok else 'off'}",
+        "target": "resample.quality=10 · dither=shaped5 · suspend=1s",
+        "canApply": hq_status != "applied",
+        "canRevert": hq_client_ok or hq_pulse_ok,
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 1.4 osu!lazer & osu!stable WirePlumber audio rule (user profile)
+    osu_txt = read_text(WP_OSU_LAZER) or ""
+    osu_ok = WP_OSU_LAZER.is_file() and "osu!" in osu_txt and "1/44100" in osu_txt
+    add({
+        "id": "wireplumber_osu_lazer",
+        "category": "audio",
+        "title": "osu! stream settings",
+        "summary": "Request 44.1 kHz and resampling quality 4 for matching osu! streams. Applying restarts audio.",
+        "why": "Check whether the running game matches the stream rule, then compare audio errors and timing at the same device rate and buffer size.",
+        "source": "WirePlumber",
+        "scope": "user",
+        "status": "applied" if osu_ok else "missing",
+        "current": "52-osu-lazer.conf installed" if osu_ok else "Not configured (inherits global music settings)",
+        "target": "osu! -> 44.1 kHz · resample.quality=4",
+        "canApply": not osu_ok,
+        "canRevert": WP_OSU_LAZER.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 1.5 USB Audio / HID autosuspend & HDA power-save disable (system profile)
+    hda_ps = read_int("/sys/module/snd_hda_intel/parameters/power_save")
+    udev_audio = Path("/etc/udev/rules.d/90-dots-audio-power.rules")
+    desktop_usb_keep = Path("/etc/udev/rules.d/50-usb-keep-powered.rules").is_file() or Path("/etc/udev/rules.d/99-usb-keep-powered.rules").is_file()
+    if udev_audio.is_file() or (desktop_usb_keep and (hda_ps in (None, 0))):
+        aud_pwr_status = "applied"
+    elif desktop_usb_keep or (hda_ps == 0):
+        aud_pwr_status = "partial"
+    else:
+        aud_pwr_status = "missing"
+    hda_str = f"snd_hda power_save={hda_ps}" if hda_ps is not None else "no snd_hda_intel"
+    add({
+        "id": "usb_audio_no_autosuspend",
+        "category": "audio",
+        "title": "USB audio, input and HDA power saving",
+        "summary": "Keep matching USB audio and HID devices awake and turn off HDA power saving.",
+        "why": "Consider this if an audio or input device drops out after idle. It affects devices across both USB classes and may increase battery use. A rule for the affected device has a narrower scope.",
+        "source": "USB and HDA",
+        "scope": "system",
+        "status": aud_pwr_status,
+        "current": f"{hda_str} · USB audio/HID rule={'installed' if (udev_audio.is_file() or desktop_usb_keep) else 'missing'}",
+        "target": "snd_hda power_save=0 · USB Audio & HID autosuspend=-1",
+        "canApply": aud_pwr_status != "applied",
+        "canRevert": udev_audio.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # ── 2. GAMING, WINE/PROTON & INPUT ──────────────────────────────────
+
+    # 2.1 NTSYNC module persistent load
+    ntsync_dev = Path("/dev/ntsync").exists()
+    ntsync_conf = Path("/etc/modules-load.d/ntsync.conf")
+    ntsync_persist = ntsync_conf.is_file() and "ntsync" in (read_text(ntsync_conf) or "")
+    ntsync_avail = ntsync_dev or kmod_exists("ntsync")
+    if ntsync_dev and ntsync_persist:
+        nt_status = "applied"
+    elif ntsync_dev:
+        nt_status = "partial"
+    elif not ntsync_avail:
+        nt_status = "info"
+    else:
+        nt_status = "missing"
+    add({
+        "id": "ntsync_module",
+        "category": "gaming",
+        "title": "Wine and Proton synchronization driver",
+        "summary": "Load the ntsync module and request it at startup.",
+        "why": "A compatible Wine or Proton build must actually use the device. Compare frame times in the same game before deciding whether to keep the boot entry.",
+        "source": "Wine / Proton",
+        "scope": "system",
+        "status": nt_status,
+        "current": f"/dev/ntsync={'present' if ntsync_dev else 'absent'} · boot persist={'yes' if ntsync_persist else 'no'}",
+        "target": "/dev/ntsync loaded + /etc/modules-load.d/ntsync.conf",
+        "canApply": ntsync_avail and nt_status != "applied",
+        "canRevert": ntsync_conf.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 2.2 Split-lock mitigation off
+    slm = read_int("/proc/sys/kernel/split_lock_mitigate")
+    gaming_sysctl = Path("/etc/sysctl.d/90-dots-gaming.conf")
+    gaming_conf = read_text(gaming_sysctl) or ""
+    slm_persisted = bool(re.search(r"^\s*kernel\.split_lock_mitigate\s*=\s*0\s*(?:[#;].*)?$", gaming_conf, re.M))
+    if slm is None:
+        slm_status = "info"
+    elif slm == 0 and slm_persisted:
+        slm_status = "applied"
+    elif slm == 0:
+        slm_status = "partial"
+    else:
+        slm_status = "missing"
+    add({
+        "id": "split_lock_mitigate",
+        "removeLabel": "Enable mitigation",
+        "category": "gaming",
+        "title": "Split-lock mitigation",
+        "summary": "Turning mitigation off removes a system-wide safeguard against costly split locks.",
+        "why": "Some workloads stall when they trigger the mitigation. Check for matching kernel events and measure the affected title. Removing the safeguard can let one process delay unrelated workloads.",
+        "source": "Linux kernel",
+        "scope": "system",
+        "status": slm_status,
+        "current": "Not exposed on this CPU/kernel" if slm is None else f"live={slm} · profile file={'yes' if slm_persisted else 'no'}",
+        "target": "kernel.split_lock_mitigate = 0 (persisted)",
+        "canApply": slm is not None and slm_status != "applied",
+        "canRevert": slm_persisted,
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 2.3 vm.max_map_count >= 1048576
+    mmc = read_int("/proc/sys/vm/max_map_count") or 0
+    mmc_persisted = any(
+        "vm.max_map_count" in (read_text(f) or "")
+        for f in glob.glob("/etc/sysctl.d/*.conf")
+    )
+    if mmc >= 1048576 and mmc_persisted:
+        mmc_status = "applied"
+    elif mmc >= 1048576:
+        mmc_status = "applied"  # Arch modern default is already 1048576
+    else:
+        mmc_status = "missing"
+    add({
+        "id": "vm_max_map_count",
+        "category": "gaming",
+        "title": "Virtual memory map limit",
+        "summary": "Allow up to 1,048,576 memory mappings per process.",
+        "why": "Some games and emulators need many mappings. Recent Arch installations already set this value. A higher ceiling helps only when the workload reaches the existing limit.",
+        "source": "Linux VM",
+        "scope": "system",
+        "status": mmc_status,
+        "current": f"{mmc:,} ({'persisted in sysctl.d' if mmc_persisted else 'kernel/distro default'})",
+        "target": ">= 1,048,576",
+        "canApply": mmc < 1048576,
+        "canRevert": False,
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 2.4 Open file descriptors (nofile >= 524288 for Esync/Wine/builds)
+    soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
+    nofile_conf = Path("/etc/security/limits.d/90-dots-nofile.conf")
+    nofile_ok = soft_nofile >= 524288 and hard_nofile >= 1048576
+    add({
+        "id": "gaming_limits_nofile",
+        "category": "gaming",
+        "title": "Open file limits for login sessions",
+        "summary": "Set a soft limit of 524,288 and a hard limit of 1,048,576 for new logins.",
+        "why": "Check the failing process’s actual limits after a file-descriptor error. Raising the soft limit for every login can break older programs that use select().",
+        "source": "PAM limits",
+        "scope": "system",
+        "status": "applied" if nofile_ok else ("partial" if hard_nofile >= 524288 else "missing"),
+        "current": f"soft={soft_nofile:,} · hard={hard_nofile:,}",
+        "target": "soft 524,288 · hard 1,048,576",
+        "canApply": not nofile_ok,
+        "canRevert": nofile_conf.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": not nofile_ok,
+    })
+
+    # 2.5 GameMode readiness
+    gm_bin = shutil.which("gamemoderun")
+    in_gm_grp = "gamemode" in configured_groups
+    gm_limits = Path("/etc/security/limits.d/10-gamemode.conf").is_file()
+    if gm_bin and in_gm_grp and gm_limits:
+        gm_status = "applied"
+    elif gm_bin:
+        gm_status = "partial"
+    else:
+        gm_status = "info"
+    add({
+        "id": "gamemode_ready",
+        "category": "gaming",
+        "title": "GameMode scheduling privileges",
+        "summary": "Give members of the gamemode group permission to request a higher process priority.",
+        "why": "Useful for games launched with GameMode. Review other tools that already change the CPU governor or process priority.",
+        "source": "GameMode",
+        "scope": "system",
+        "status": gm_status,
+        "current": (f"gamemoderun installed · group={'yes' if in_gm_grp else 'no'} · limits={'yes' if gm_limits else 'no'}"
+                    if gm_bin else "gamemode package not installed (pacman -S gamemode)"),
+        "target": "gamemoderun + user in gamemode group + nice -10 limit",
+        "canApply": bool(gm_bin) and gm_status != "applied",
+        "canRevert": False,
+        "rebootRequired": False,
+        "reloginRequired": not in_gm_grp,
+    })
+
+    # 2.6 High-precision timer & DMA latency device permissions (CachyOS udev rule!)
+    hpet_rule = Path("/etc/udev/rules.d/40-dots-hpet-permissions.rules")
+    timer_devices = []
+    timer_matches = []
+    for name in ("hpet", "rtc0", "cpu_dma_latency"):
+        try:
+            device = Path("/dev", name).stat()
+        except FileNotFoundError:
+            continue
+        try:
+            group = grp.getgrgid(device.st_gid).gr_name
+        except KeyError:
+            group = str(device.st_gid)
+        mode = device.st_mode & 0o777
+        timer_devices.append(f"{name} {group} {mode:04o}")
+        timer_matches.append(group == "realtime" and mode == 0o660)
+    if not timer_matches:
+        tmr_status = "info"
+    elif all(timer_matches):
+        tmr_status = "applied"
+    elif any(timer_matches) or hpet_rule.is_file():
+        tmr_status = "partial"
+    else:
+        tmr_status = "missing"
+    add({
+        "id": "timer_permissions",
+        "removeLabel": "Remove device rule",
+        "category": "gaming",
+        "title": "Hardware timer and CPU latency access",
+        "summary": "Grant the realtime group read and write access to HPET, RTC0 and the CPU latency device.",
+        "why": "Use this when an application needs one of these devices. A process holding a low CPU latency request can increase power use across the machine.",
+        "source": "udev",
+        "scope": "system",
+        "status": tmr_status,
+        "current": (" · ".join(timer_devices) or "No matching devices") + (" · profile rule installed" if hpet_rule.is_file() else " · no profile rule"),
+        "target": "group=realtime mode=0660 on hpet, rtc0, cpu_dma_latency",
+        "canApply": bool(timer_devices) and tmr_status != "applied",
+        "canRevert": hpet_rule.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # ── 3. KERNEL, SCHEDULER & LATENCY ──────────────────────────────────
+
+    # 3.1 NMI watchdog off (CachyOS default!)
+    nmi = read_int("/proc/sys/kernel/nmi_watchdog")
+    nmi_persisted = bool(re.search(r"^\s*kernel\.nmi_watchdog\s*=\s*0\s*(?:[#;].*)?$", gaming_conf, re.M))
+    if nmi is None:
+        nmi_status = "info"
+    elif nmi == 0 and nmi_persisted:
+        nmi_status = "applied"
+    elif nmi == 0:
+        nmi_status = "partial"
+    else:
+        nmi_status = "missing"
+    add({
+        "id": "nmi_watchdog_off",
+        "removeLabel": "Enable watchdog",
+        "category": "kernel",
+        "title": "Hard-lockup watchdog",
+        "summary": "Turning off the NMI watchdog gives up hardware-assisted hard-lockup detection.",
+        "why": "This can free a performance counter on supported systems. Keep the detector when diagnosing freezes. A game latency benefit needs a workload measurement.",
+        "source": "Linux kernel",
+        "scope": "system",
+        "status": nmi_status,
+        "current": "Not available" if nmi is None else f"live={nmi} · profile file={'yes' if nmi_persisted else 'no'}",
+        "target": "kernel.nmi_watchdog = 0 (persisted)",
+        "canApply": nmi is not None and nmi_status != "applied",
+        "canRevert": nmi_persisted,
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 3.2 Transparent Hugepages = madvise & defrag = defer+madvise (CachyOS!)
+    thp_en = read_text("/sys/kernel/mm/transparent_hugepage/enabled") or ""
+    thp_df = read_text("/sys/kernel/mm/transparent_hugepage/defrag") or ""
+    thp_tmpf = Path("/etc/tmpfiles.d/90-dots-thp.conf")
+    thp_live_ok = "[madvise]" in thp_en and "[defer+madvise]" in thp_df
+    if thp_live_ok and thp_tmpf.is_file():
+        thp_status = "applied"
+    elif thp_live_ok:
+        thp_status = "applied"
+    elif not thp_en:
+        thp_status = "info"
+    else:
+        thp_status = "missing"
+    cur_en = next((t.strip("[]") for t in thp_en.split() if t.startswith("[")), "?")
+    cur_df = next((t.strip("[]") for t in thp_df.split() if t.startswith("[")), "?")
+    add({
+        "id": "thp_madvise",
+        "removeLabel": "Remove boot rule",
+        "category": "kernel",
+        "title": "Transparent huge pages for advised mappings",
+        "summary": "Use madvise for huge pages and defer+madvise for compaction.",
+        "why": "Programs that explicitly request huge pages can still enter direct reclaim and compaction. Compare frame times and memory pressure with the actual workload.",
+        "source": "Linux VM",
+        "scope": "system",
+        "status": thp_status,
+        "current": f"enabled={cur_en} · defrag={cur_df}",
+        "target": "enabled=madvise · defrag=defer+madvise",
+        "canApply": bool(thp_en) and not thp_live_ok,
+        "canRevert": thp_tmpf.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 3.3 Kernel preemption (preempt=full on linux-zen / linux-cachyos)
+    krel = platform.release()
+    preempt_full_cmd = "preempt=full" in cmdline.split()
+    pre_status = "applied" if preempt_full_cmd else "missing"
+    add({
+        "id": "kernel_preemption",
+        "removeLabel": "Remove boot option",
+        "category": "kernel",
+        "title": "Full preemption at boot",
+        "summary": "Request full kernel preemption through the bootloader. Takes effect on reboot.",
+        "why": "Support depends on the kernel build. Compare latency and throughput. The helper edits GRUB defaults or matching systemd-boot entries.",
+        "source": "Linux kernel",
+        "scope": "system",
+        "status": pre_status,
+        "current": f"kernel={krel} · cmdline preempt=full={'yes' if preempt_full_cmd else 'no'}",
+        "target": "preempt=full in bootloader cmdline",
+        "canApply": not preempt_full_cmd,
+        "canRevert": preempt_full_cmd,
+        "rebootRequired": True,
+        "reloginRequired": False,
+    })
+
+    # 3.4 Process priority / scheduler manager audit (CryoD / ananicy-cpp / scx)
+    cryod_active = unit_is_active("cryod.service") or unit_is_active("cryod-desktop.service")
+    ananicy_en = unit_enabled_state("ananicy-cpp.service")
+    scx_en = unit_enabled_state("scx_loader.service")
+    active_mgrs = []
+    if cryod_active:
+        active_mgrs.append("CryoD")
+    if unit_is_active("ananicy-cpp.service"):
+        active_mgrs.append("ananicy-cpp")
+    if unit_is_active("scx_loader.service"):
+        active_mgrs.append("scx_loader")
+    if active_mgrs:
+        sched_status = "applied"
+    elif ananicy_en == "disabled" or scx_en == "disabled":
+        sched_status = "missing"
+    else:
+        sched_status = "info"
+    add({
+        "id": "process_priority_manager",
+        "removeLabel": "Disable ananicy-cpp",
+        "category": "kernel",
+        "title": "Workload scheduling services",
+        "summary": "Inspect workload policy services and optionally enable ananicy-cpp.",
+        "why": "CryoD, scheduler loaders and ananicy-cpp have different roles. Check which service owns the priorities you want to change.",
+        "source": "systemd",
+        "scope": "system",
+        "status": sched_status,
+        "current": ("Active: " + ", ".join(active_mgrs)) if active_mgrs else f"ananicy-cpp={ananicy_en} · scx_loader={scx_en}",
+        "target": "CryoD or ananicy-cpp active (avoid running both)",
+        "canApply": (not cryod_active) and (ananicy_en == "disabled"),
+        "canRevert": ananicy_en == "enabled",
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # ── 4. NETWORKING & BUFFERBLOAT ─────────────────────────────────────
+
+    # 4.1 TCP BBR + CAKE qdisc (CachyOS default!)
+    cc = read_text("/proc/sys/net/ipv4/tcp_congestion_control") or "?"
+    qdisc = read_text("/proc/sys/net/core/default_qdisc") or "?"
+    tfo = read_int("/proc/sys/net/ipv4/tcp_fastopen")
+    net_conf = Path("/etc/sysctl.d/90-dots-network.conf")
+    bbr_avail = kmod_exists("tcp_bbr") or ("bbr" in (read_text("/proc/sys/net/ipv4/tcp_available_congestion_control") or ""))
+    cake_avail = kmod_exists("sch_cake")
+    if cc == "bbr" and qdisc == ("cake" if cake_avail else "fq") and tfo == 3:
+        net_status = "applied"
+    elif cc == "bbr" or qdisc == "cake":
+        net_status = "partial"
+    else:
+        net_status = "missing"
+    add({
+        "id": "tcp_bbr_cake",
+        "removeLabel": "Remove boot settings",
+        "category": "network",
+        "title": "TCP congestion control and default queue",
+        "summary": "Select BBR, a default queue discipline and client/server TCP Fast Open together.",
+        "why": "BBR concerns TCP senders. The effective queue depends on the interface and bottleneck. This profile sets a default and does not configure a CAKE bandwidth limit. Measure latency under load before changing it.",
+        "source": "Linux networking",
+        "scope": "system",
+        "status": net_status,
+        "current": f"tcp={cc} · qdisc={qdisc} · fastopen={tfo if tfo is not None else '?'}",
+        "target": f"tcp=bbr · qdisc={'cake' if cake_avail else 'fq'} · fastopen=3",
+        "canApply": bbr_avail and net_status != "applied",
+        "canRevert": net_conf.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # ── 5. STORAGE, MEMORY & ARCH MAINTENANCE ───────────────────────────
+
+    # 5.1 Storage I/O schedulers udev rule (CachyOS!)
+    io_rule_ours = Path("/etc/udev/rules.d/60-dots-ioscheduler.rules")
+    io_rule_any = io_rule_ours.is_file() or Path("/etc/udev/rules.d/60-ioscheduler.rules").is_file()
+    blk_summary = []
+    sched_matches = []
+    sched_supported = True
+    for d in sorted(glob.glob("/sys/block/nvme*") + glob.glob("/sys/block/sd*") + glob.glob("/sys/block/mmcblk[0-9]*")):
+        sched_txt = read_text(f"{d}/queue/scheduler")
+        if not sched_txt:
+            continue
+        cur_s = next((t.strip("[]") for t in sched_txt.split() if t.startswith("[")), "?")
+        rot = read_int(f"{d}/queue/rotational")
+        name = os.path.basename(d)
+        if not re.fullmatch(r"nvme[0-9]+n[0-9]+|sd[a-z]+|mmcblk[0-9]+", name) or rot not in (0, 1):
+            continue
+        if name.startswith("mmcblk") and rot:
+            continue
+        target = "none" if name.startswith("nvme") else ("bfq" if rot else "mq-deadline")
+        offered = sched_txt.replace("[", "").replace("]", "").split()
+        supported = target in offered
+        sched_supported = sched_supported and supported
+        sched_matches.append(cur_s == target)
+        detail = f"{name} {cur_s} → {target}"
+        blk_summary.append(detail if supported else detail + " (unavailable)")
+    if not sched_matches:
+        io_status = "info"
+    elif all(sched_matches) and io_rule_any:
+        io_status = "applied"
+    elif any(sched_matches) or io_rule_any:
+        io_status = "partial"
+    else:
+        io_status = "missing"
+    add({
+        "id": "io_schedulers_udev",
+        "removeLabel": "Remove device rule",
+        "category": "maintenance",
+        "title": "Per-drive I/O schedulers",
+        "summary": "Set persistent queue policies by drive type on supported devices.",
+        "why": "Compare I/O latency and throughput during the same workload on each drive. NVMe, SSD and HDD describe hardware classes. Their best-performing schedulers depend on the device and workload.",
+        "source": "Block layer",
+        "scope": "system",
+        "status": io_status,
+        "current": (", ".join(blk_summary) if blk_summary else "no block devices") + f" · udev={'yes' if io_rule_any else 'no'}",
+        "target": "NVMe=none · non-rotating sd/MMC=mq-deadline · rotating sd=bfq",
+        "canApply": bool(sched_matches) and sched_supported and io_status != "applied",
+        "canRevert": io_rule_ours.is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 5.2 Weekly SSD TRIM (fstrim.timer)
+    fstrim_en = unit_enabled_state("fstrim.timer")
+    add({
+        "id": "fstrim_timer",
+        "removeLabel": "Disable timer",
+        "category": "maintenance",
+        "title": "Periodic filesystem TRIM",
+        "summary": "Schedule periodic discard for eligible mounted filesystems.",
+        "why": "Useful for supported SSD and thin-provisioned storage. Check discard support through the storage stack and any existing periodic or online discard policy.",
+        "source": "util-linux",
+        "scope": "system",
+        "status": "applied" if fstrim_en == "enabled" else ("info" if fstrim_en == "not-found" else "missing"),
+        "current": f"fstrim.timer = {fstrim_en}",
+        "target": "fstrim.timer enabled",
+        "canApply": fstrim_en == "disabled",
+        "canRevert": fstrim_en == "enabled",
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 5.3 Automatic pacman cache cleanup (paccache.timer)
+    paccache_en = unit_enabled_state("paccache.timer")
+    add({
+        "id": "paccache_timer",
+        "removeLabel": "Disable timer",
+        "category": "maintenance",
+        "title": "Pacman package cache retention",
+        "summary": "Schedule removal of older cached package versions.",
+        "why": "This trades local rollback history for disk space. Check the retention policy and any existing cleanup job before enabling the timer.",
+        "source": "pacman-contrib",
+        "scope": "system",
+        "status": "applied" if paccache_en == "enabled" else ("info" if paccache_en == "not-found" else "missing"),
+        "current": (f"paccache.timer = {paccache_en}" if paccache_en != "not-found"
+                    else "pacman-contrib not installed (pacman -S pacman-contrib)"),
+        "target": "paccache.timer enabled",
+        "canApply": paccache_en == "disabled",
+        "canRevert": paccache_en == "enabled",
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # 5.4 ZRAM & VM swap responsiveness (respects vmatlas/vmscope!)
+    has_zram = Path("/dev/zram0").exists()
+    pc = read_int("/proc/sys/vm/page-cluster")
+    swappiness = read_int("/proc/sys/vm/swappiness")
+    dirty_bytes = read_int("/proc/sys/vm/dirty_bytes") or 0
+    dirty_ratio = read_int("/proc/sys/vm/dirty_ratio") or 0
+    vm_tuned = (pc == 0) and (dirty_bytes > 0 or dirty_ratio <= 10)
+    dirty_bg = read_int("/proc/sys/vm/dirty_background_bytes")
+    if pc == 0 and dirty_bytes == 256 * 1024**2 and dirty_bg == 32 * 1024**2:
+        vm_status = "applied"
+    elif has_zram or vm_tuned:
+        vm_status = "partial"
+    else:
+        vm_status = "missing"
+    dirty_str = f"dirty={dirty_bytes // (1024 * 1024)} MiB" if dirty_bytes > 0 else f"dirty_ratio={dirty_ratio}%"
+    add({
+        "id": "vm_zram_responsiveness",
+        "category": "maintenance",
+        "title": "Swap readahead and dirty-page limits",
+        "summary": "Set swap readahead to zero and bound dirty memory across the system.",
+        "why": "Fixed byte limits affect write throughput and latency. Check existing memory policy owners and measure swap, storage stalls and foreground latency under load.",
+        "source": "Linux VM",
+        "scope": "system",
+        "status": vm_status,
+        "current": f"zram={'on' if has_zram else 'off'} · page-cluster={pc} · swappiness={swappiness} · {dirty_str}",
+        "target": "page-cluster=0 · bounded dirty_bytes (256 MiB / 32 MiB bg)",
+        "canApply": not vm_tuned,
+        "canRevert": Path("/etc/sysctl.d/90-dots-vm.conf").is_file(),
+        "rebootRequired": False,
+        "reloginRequired": False,
+    })
+
+    # Compute summary counts
+    applicable = [t for t in tweaks if t["status"] != "info"]
+    applied_cnt = sum(1 for t in applicable if t["status"] == "applied")
+    scan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "ok": True,
+        "scanMs": scan_ms,
+        "system": detect_hardware_summary(pw_rt),
+        "categories": [
+            {"id": "all", "label": "All"},
+            {"id": "audio", "label": "Audio & osu!"},
+            {"id": "gaming", "label": "Gaming"},
+            {"id": "kernel", "label": "Kernel"},
+            {"id": "network", "label": "Network"},
+            {"id": "maintenance", "label": "Maintenance"},
+        ],
+        "summary": {
+            "total": len(applicable),
+            "applied": applied_cnt,
+            "recommendedMissing": [],
+            "userRecommendedMissing": [],
+            "systemRecommendedMissing": [],
+        },
+        "tweaks": tweaks,
+    }
+
+
+# ── User-scope apply / revert (no sudo required) ────────────────────────
+
+def _backup_user_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    USER_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    safe = str(path.relative_to(HOME)).replace("/", "__")
+    dest = USER_BACKUP_DIR / f"{safe}.{stamp}.bak"
+    shutil.copy2(path, dest)
+    return str(dest)
+
+
+def _write_user_file(path: Path, content: str) -> str | None:
+    bak = _backup_user_file(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return bak
+
+
+def _restart_audio_stack() -> None:
+    subprocess.run(
+        ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True,
+    )
+
+
+def apply_user_tweaks(ids: list[str]) -> dict:
+    pw_rt = detect_pipewire_rt()
+    results = {}
+    need_audio_restart = False
+
+    for tid in ids:
+        if tid == "pipewire_rt_clock":
+            # Use unlimited rt.time ONLY if user actually has native RLIMIT_RTPRIO >= 88;
+            # otherwise keep 200000us so rtkit fallback succeeds cleanly (RR 20).
+            has_native_rt = pw_rt["limit_rtprio"] >= 88
+            rt_time = -1 if has_native_rt else 200000
+            rtkit_en = "false" if has_native_rt else "true"
+            content = f"""context.properties = {{
+    # Follow each app's native sample rate when hardware supports it
+    default.clock.rate          = 44100
+    default.clock.rate.match    = true
+    default.clock.allowed-rates = [ 44100 48000 88200 96000 192000 ]
+
+    # Safe default quantum; low-latency apps (e.g. osu!) can lower per stream
+    default.clock.quantum       = 1024
+    default.clock.quantum.match = false
+    default.clock.min-quantum   = 128
+    default.clock.max-quantum   = 8192
+
+    mem.allow-mlock = true
+    loop.rt-prio    = 88
+}}
+
+# Real-time priority for PipeWire data loop (managed by dots-hyprland tweaksctl)
+module.rt.args = {{
+    nice.level       = -11
+    rt.prio          = 88
+    rt.time.soft     = {rt_time}
+    rt.time.hard     = {rt_time}
+    rlimits.enabled  = true
+    rtportal.enabled = false
+    rtkit.enabled    = {rtkit_en}
+}}
+"""
+            bak = _write_user_file(PW_LOW_LATENCY, content)
+            need_audio_restart = True
+            results[tid] = {"ok": True, "backup": bak, "mode": "native-FF88" if has_native_rt else "rtkit-RR20"}
+
+        elif tid == "pipewire_hq_music":
+            hq_content = """# High-quality audiophile resampling & 5th-order noise-shaped dither
+# (dots-hyprland System tuning)
+stream.properties = {
+    resample.quality     = 10
+    dither.method        = "shaped5"
+    dither.noise         = 0
+    channelmix.normalize = false
+}
+"""
+            susp_content = """monitor.alsa.rules = [
+  {
+    matches = [
+      {
+        # Allow ALSA sinks to idle-suspend briefly so PipeWire renegotiates native sample rate.
+        node.name = "~alsa_output.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        session.suspend-timeout-seconds = 1
+      }
+    }
+  }
+]
+"""
+            b1 = _write_user_file(PW_CLIENT_HQ, hq_content)
+            b2 = _write_user_file(PW_PULSE_HQ, hq_content)
+            b3 = None if WP_FORCE_SUSPEND.is_file() else _write_user_file(WP_FORCE_SUSPEND, susp_content)
+            need_audio_restart = True
+            results[tid] = {"ok": True, "backups": [b for b in (b1, b2, b3) if b]}
+
+        elif tid == "wireplumber_osu_lazer":
+            osu_content = """# osu!Lazer / osu! audio rule (dots-hyprland System tuning)
+# Keeps osu! at native 44.1 kHz with fast resampling (quality 4) while
+# music apps keep audiophile sinc-10 + shaped5 dithering.
+node.rules = [
+    {
+        matches = [
+            { application.process.binary = "osu!" }
+            { node.name = "ALSA plug-in [osu!]" }
+            { application.name = "ALSA plug-in [osu!]" }
+            { application.name = "~osu!.*" }
+        ]
+        actions = {
+            update-props = {
+                node.rate        = "1/44100"
+                resample.quality = 4
+            }
+        }
+    }
+]
+"""
+            bak = _write_user_file(WP_OSU_LAZER, osu_content)
+            need_audio_restart = True
+            results[tid] = {"ok": True, "backup": bak}
+
+        else:
+            results[tid] = {"ok": False, "error": f"Unknown user tweak: {tid}"}
+
+    if need_audio_restart:
+        _restart_audio_stack()
+
+    return {"ok": all(r.get("ok") for r in results.values()), "results": results}
+
+
+def revert_user_tweaks(ids: list[str]) -> dict:
+    results = {}
+    need_audio_restart = False
+    mapping = {
+        "pipewire_rt_clock": [PW_LOW_LATENCY],
+        "pipewire_hq_music": [PW_CLIENT_HQ, PW_PULSE_HQ],
+        "wireplumber_osu_lazer": [WP_OSU_LAZER],
+    }
+    for tid in ids:
+        files = mapping.get(tid)
+        if not files:
+            results[tid] = {"ok": False, "error": f"Not a revertible user tweak: {tid}"}
+            continue
+        removed = []
+        for f in files:
+            if f.is_file():
+                _backup_user_file(f)
+                f.unlink()
+                removed.append(str(f))
+                need_audio_restart = True
+        results[tid] = {"ok": True, "removed": removed}
+    if need_audio_restart:
+        _restart_audio_stack()
+    return {"ok": all(r.get("ok") for r in results.values()), "results": results}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="dots-hyprland System tuning inspector & user actuator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan", help="Inspect all tweaks and output JSON (no sudo)")
+    p_app = sub.add_parser("apply-user", help="Apply one or more user-scope tweaks")
+    p_app.add_argument("ids", nargs="+")
+    p_rev = sub.add_parser("revert-user", help="Revert one or more user-scope tweaks")
+    p_rev.add_argument("ids", nargs="+")
+    args = ap.parse_args()
+
+    if args.cmd == "scan":
+        print(json.dumps(check_all_tweaks()))
+        return
+    syslog.openlog("dots-tweaks")
+    try:
+        result = apply_user_tweaks(args.ids) if args.cmd == "apply-user" else revert_user_tweaks(args.ids)
+    except (OSError, subprocess.SubprocessError) as exc:
+        result = {"ok": False, "error": str(exc)}
+    for tid in args.ids:
+        item = result.get("results", {}).get(tid, {})
+        outcome = "finished" if item.get("ok") else "failed"
+        syslog.syslog(json.dumps({"action": args.cmd, "profile": tid, "result": outcome}))
+    print(json.dumps(result))
+    raise SystemExit(0 if result["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,6 +12,9 @@ import qs.modules.common.functions
 MouseArea {
     id: root
     required property SystemTrayItem item
+    readonly property string edge: BarPlacement.anchorFor(root.QsWindow.window?.screen ?? null)
+    readonly property int inward: edge === "left" ? Edges.Right : edge === "right" ? Edges.Left
+        : edge === "bottom" ? Edges.Top : Edges.Bottom
     property bool targetMenuOpen: false
 
     signal menuOpened(qsWindow: var)
@@ -53,12 +56,8 @@ MouseArea {
             anchor {
                 window: root.QsWindow.window
                 item: root
-                gravity: Config.options.bar.vertical
-                    ? (Config.options.bar.bottom ? Edges.Left : Edges.Right)
-                    : (Config.options.bar.bottom ? Edges.Top : Edges.Bottom)
-                edges: Config.options.bar.vertical
-                    ? (Config.options.bar.bottom ? Edges.Left : Edges.Right)
-                    : (Config.options.bar.bottom ? Edges.Top : Edges.Bottom)
+                gravity: root.inward
+                edges: root.inward
             }
             onMenuOpened: (window) => root.menuOpened(window);
             onMenuClosed: {
@@ -100,7 +99,7 @@ MouseArea {
         id: tooltip
         extraVisibleCondition: root.containsMouse
         alternativeVisibleCondition: extraVisibleCondition
-        anchorEdges: (!Config.options.bar.bottom && !Config.options.bar.vertical) ? Edges.Bottom : Edges.Top
+        anchorEdges: root.inward
     }
 
 }

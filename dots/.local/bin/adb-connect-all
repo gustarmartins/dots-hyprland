@@ -1,15 +1,1257 @@
-#!/usr/bin/env bash
-# A deliberate one-shot command. No detached workers or shared-server restart.
-set -euo pipefail
-args=(connect --now --all)
-while (($#)); do
-    case "$1" in
-        -a|--async) echo 'Background ADB batches are disabled; run the command in the foreground.' >&2; exit 2 ;;
-        -n|--no-kill|--now) shift ;;
-        -t|--timeout) (($# >= 2)) || exit 2; args+=(--timeout "$2"); shift 2 ;;
-        -h|--help) echo 'Usage: adb-connect-all [--timeout SECONDS] [HOST:PORT ...]'; exit 0 ;;
-        *:*) args+=(--endpoint "$1"); shift ;;
-        *) echo "Unknown option: $1" >&2; exit 2 ;;
-    esac
-done
-exec "${ANDROID_ADB_DEMAND_TOOL:-${HOME}/.local/bin/android-adb-on-demand}" "${args[@]}"
+#!/usr/bin/env python3
+"""Unified, fail-safe wireless ADB connector across Tailscale, LAN, mDNS & cache.
+
+Unifies all 2026 wireless ADB scripts (adb-connect-all, adb-wifi-connect, adbc,
+poco-connect, fe-adb-port, adb-wifi-connect.sh) into one fast, non-stalling,
+desktop+laptop portable CLI.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+# ---------------------------------------------------------------------------
+# Built-in device catalog (merged with ~/.config/adbc/devices.json).
+# Keep personal device serials and LAN IPs in ~/.config/adbc/devices.json
+# (see dots/.config/adbc/devices.example.json), never hardcoded here.
+# ---------------------------------------------------------------------------
+BUILTIN_DEVICES: dict[str, dict] = {}
+
+DEFAULT_PORTS = [5555, 6666, 7777, 22222]
+IGNORED_HOST_HINTS = (
+    socket.gethostname().lower(),
+    "archlinux", "desktop-", "laptop-", "work-", "windows", "macbook", "fedora", "ubuntu", "nixos",
+)
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+LAN_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+
+
+def endpoints_file() -> Path:
+    return Path(os.environ.get("ADB_KNOWN_ENDPOINTS_FILE", str(xdg_config_home() / "adb-wifi-connect/endpoints")))
+
+
+def devices_config_file() -> Path:
+    return Path(os.environ.get("ADBC_DEVICES_FILE", str(xdg_config_home() / "adbc/devices.json")))
+
+
+def adb_binary() -> str:
+    return os.environ.get("ANDROID_ADB_BINARY") or shutil.which("adb") or "adb"
+
+
+def tailscale_binary() -> str | None:
+    env_bin = os.environ.get("ADB_TAILSCALE_BINARY")
+    if env_bin:
+        return env_bin
+    return shutil.which("tailscale")
+
+
+def avahi_binary() -> str | None:
+    env_bin = os.environ.get("ADB_AVAHI_BINARY")
+    if env_bin:
+        return env_bin
+    return shutil.which("avahi-browse")
+
+
+def is_valid_endpoint(value: str) -> bool:
+    if value.startswith("["):
+        m = re.fullmatch(r"\[([0-9a-fA-F:]+)\]:([0-9]{1,5})", value)
+        if not m:
+            return False
+        try:
+            ipaddress.IPv6Address(m[1])
+        except ValueError:
+            return False
+        return 1 <= int(m[2]) <= 65535
+    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9_.-]*):([0-9]{1,5})", value)
+    return bool(m) and 1 <= int(m[2]) <= 65535
+
+
+def split_endpoint(ep: str) -> tuple[str, int] | None:
+    if not is_valid_endpoint(ep):
+        return None
+    if ep.startswith("["):
+        host, port_s = ep[1:].rsplit("]:", 1)
+    else:
+        host, port_s = ep.rsplit(":", 1)
+    return host, int(port_s)
+
+
+def classify_ip(host: str) -> str:
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return "other"
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in CGNAT_NET:
+            return "tailscale"
+        if any(ip in net for net in LAN_NETS):
+            return "lan"
+    elif isinstance(ip, ipaddress.IPv6Address):
+        if str(ip).startswith("fd7a:115c:a1e0:"):
+            return "tailscale"
+        if ip.is_private:
+            return "lan"
+    return "other"
+
+
+def norm_model(model: str) -> str:
+    return model.strip().replace("_", "-")
+
+
+def load_catalog() -> dict[str, dict]:
+    catalog = {k: {fk: (list(fv) if isinstance(fv, list) else fv) for fk, fv in v.items()}
+               for k, v in BUILTIN_DEVICES.items()}
+    cfg_path = devices_config_file()
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            alias_to_key = {a.lower(): k for k, v in catalog.items() for a in [k, *v["aliases"]]}
+            for raw_key, item in raw.items():
+                if not isinstance(item, dict):
+                    continue
+                target_key = alias_to_key.get(raw_key.lower())
+                if target_key is None:
+                    for a in item.get("aliases", []):
+                        if isinstance(a, str) and a.lower() in alias_to_key:
+                            target_key = alias_to_key[a.lower()]
+                            break
+                if target_key is None:
+                    target_key = raw_key.lower()
+                    catalog[target_key] = {
+                        "name": str(item.get("name") or raw_key),
+                        "ports": [],
+                        "models": [],
+                        "devices": [],
+                        "serials": [],
+                        "aliases": [target_key],
+                        "keywords": [target_key],
+                        "lan_hints": [],
+                    }
+                entry = catalog[target_key]
+                if item.get("name"):
+                    entry["name"] = str(item["name"])
+                # Merge ports preserving user-specified custom ports without losing built-in defaults
+                user_ports: list[int] = []
+                if isinstance(item.get("ports"), list):
+                    user_ports.extend(int(p) for p in item["ports"] if isinstance(p, int) and 1 <= p <= 65535)
+                elif isinstance(item.get("port"), int) and 1 <= item["port"] <= 65535:
+                    user_ports.append(int(item["port"]))
+                if user_ports:
+                    merged_ports: list[int] = []
+                    # Keep non-5555 specialized ports first, then user ports, then 5555 fallback
+                    for p in [*entry["ports"], *user_ports]:
+                        if p != 5555 and p not in merged_ports:
+                            merged_ports.append(p)
+                    for p in [*user_ports, *entry["ports"]]:
+                        if p not in merged_ports:
+                            merged_ports.append(p)
+                    entry["ports"] = merged_ports
+                for field in ("models", "devices", "serials", "aliases", "keywords", "lan_hints"):
+                    vals = item.get(field)
+                    if isinstance(vals, list):
+                        for val in vals:
+                            if isinstance(val, str) and val and val not in entry[field]:
+                                entry[field].append(val)
+    return catalog
+
+
+def build_alias_map(catalog: dict[str, dict]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for key, info in catalog.items():
+        mapping[key.lower()] = key
+        for a in info.get("aliases", []):
+            mapping[a.lower()] = key
+        for m in info.get("models", []):
+            mapping[m.lower()] = key
+            mapping[norm_model(m).lower()] = key
+        for d in info.get("devices", []):
+            mapping[d.lower()] = key
+    return mapping
+
+
+def match_device_key(
+    catalog: dict[str, dict],
+    *,
+    model: str = "",
+    device: str = "",
+    serial: str = "",
+    text: str = "",
+    port: int | None = None,
+) -> str | None:
+    m_low = norm_model(model).lower()
+    d_low = device.strip().lower()
+    s_low = serial.strip().lower()
+    t_low = text.lower()
+
+    for key, info in catalog.items():
+        if s_low and any(s_low == x.lower() for x in info.get("serials", [])):
+            return key
+        if m_low and any(m_low == norm_model(x).lower() for x in info.get("models", [])):
+            return key
+        if d_low and any(d_low == x.lower() for x in info.get("devices", [])):
+            return key
+    if t_low:
+        for key, info in catalog.items():
+            if any(kw.lower() in t_low for kw in info.get("keywords", [])):
+                return key
+    if port is not None and port != 5555:
+        matches = [k for k, info in catalog.items() if port in info.get("ports", [])]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def load_saved_endpoints(catalog: dict[str, dict]) -> list[dict]:
+    path = endpoints_file()
+    rows: list[dict] = []
+    if not path.is_file():
+        return rows
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split("|")
+        ep = parts[0].strip()
+        if not is_valid_endpoint(ep):
+            continue
+        model = parts[1].strip() if len(parts) >= 2 else ""
+        sdk = parts[2].strip() if len(parts) >= 3 else ""
+        parsed = split_endpoint(ep)
+        port = parsed[1] if parsed else None
+        key = match_device_key(catalog, model=model, port=port)
+        rows.append({"endpoint": ep, "model": model, "sdk": sdk, "key": key})
+    return rows
+
+
+def save_endpoints(existing: list[dict], updates: list[dict]) -> None:
+    """Atomically merge newly verified endpoints into ~/.config/adb-wifi-connect/endpoints."""
+    by_ep: dict[str, tuple[str, str]] = {}
+    for row in existing:
+        by_ep[row["endpoint"]] = (row.get("model", ""), row.get("sdk", ""))
+    changed = False
+    for upd in updates:
+        ep = upd.get("endpoint", "")
+        model = norm_model(upd.get("model", ""))
+        sdk = str(upd.get("sdk", "") or "")
+        if not is_valid_endpoint(ep) or not model:
+            continue
+        prev = by_ep.get(ep)
+        if prev != (model, sdk or (prev[1] if prev else "")):
+            by_ep[ep] = (model, sdk or (prev[1] if prev else ""))
+            changed = True
+    if not changed:
+        return
+    path = endpoints_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "".join(f"{ep}|{m}|{sdk}\n" for ep, (m, sdk) in by_ep.items())
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as fh:
+            tmp = Path(fh.name)
+            fh.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def run_bounded(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(args, proc.returncode, stdout or "", stderr or "")
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            stdout, stderr = proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return subprocess.CompletedProcess(args, 124, stdout or "", (stderr or "") + "timed out")
+    except OSError as exc:
+        return subprocess.CompletedProcess(args, 127, "", str(exc))
+
+
+def ensure_adb_server(reset: bool = False) -> tuple[bool, str]:
+    adb = adb_binary()
+    if reset:
+        run_bounded([adb, "kill-server"], timeout=4.0)
+    res = run_bounded([adb, "start-server"], timeout=6.0)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "adb start-server failed").strip()
+    return True, ""
+
+
+def parse_adb_devices(output: str, catalog: dict[str, dict]) -> list[dict]:
+    items: list[dict] = []
+    for line in output.splitlines():
+        s = line.strip()
+        if not s or s.startswith("List of devices") or s.startswith("*"):
+            continue
+        parts = s.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        attrs: dict[str, str] = {}
+        for tok in parts[2:]:
+            if ":" in tok:
+                k, v = tok.split(":", 1)
+                attrs[k] = v
+        is_tcp = is_valid_endpoint(serial)
+        parsed = split_endpoint(serial) if is_tcp else None
+        host = parsed[0] if parsed else ""
+        port = parsed[1] if parsed else None
+        route = classify_ip(host) if is_tcp else "usb"
+        model = norm_model(attrs.get("model", ""))
+        device = attrs.get("device", "")
+        key = match_device_key(
+            catalog,
+            model=model,
+            device=device,
+            serial="" if is_tcp else serial,
+            port=port,
+        )
+        items.append({
+            "serial": serial,
+            "state": state,
+            "isTcp": is_tcp,
+            "host": host,
+            "port": port,
+            "route": route,
+            "model": model,
+            "device": device,
+            "product": attrs.get("product", ""),
+            "transportId": attrs.get("transport_id", ""),
+            "key": key,
+        })
+    return items
+
+
+def list_adb_devices(catalog: dict[str, dict], timeout: float = 4.0) -> list[dict]:
+    res = run_bounded([adb_binary(), "devices", "-l"], timeout=timeout)
+    if res.returncode != 0:
+        return []
+    return parse_adb_devices(res.stdout, catalog)
+
+
+def probe_device_identity(serial: str, timeout: float = 2.0) -> dict:
+    """Safely query model/device/serialno/sdk ONLY for state=='device' transports."""
+    cmd = [
+        adb_binary(), "-s", serial, "shell",
+        "echo M=$(getprop ro.product.model); echo D=$(getprop ro.product.device); "
+        "echo S=$(getprop ro.serialno); echo K=$(getprop ro.build.version.sdk)",
+    ]
+    res = run_bounded(cmd, timeout=timeout)
+    info = {"model": "", "device": "", "hwSerial": "", "sdk": "", "responsive": False}
+    if res.returncode != 0:
+        return info
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("M="):
+            info["model"] = norm_model(line[2:])
+        elif line.startswith("D="):
+            info["device"] = line[2:].strip()
+        elif line.startswith("S="):
+            info["hwSerial"] = line[2:].strip()
+        elif line.startswith("K="):
+            info["sdk"] = line[2:].strip()
+    info["responsive"] = bool(info["model"] or info["device"] or info["hwSerial"])
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Discovery sources (Tailscale, mDNS/Avahi, ARP/Neighbors, Local /24 Subnets)
+# ---------------------------------------------------------------------------
+
+def discover_tailscale(catalog: dict[str, dict], timeout: float = 3.0) -> dict:
+    """Parse tailscale status --json proactively (handles dynamic IPs & dual LAN/TS routes)."""
+    ts_bin = tailscale_binary()
+    result = {
+        "available": False,
+        "selfOnline": False,
+        "peers": [],
+        "ipPairs": [],  # (lan_ip, ts_ip) belonging to the exact same physical peer
+    }
+    if not ts_bin:
+        return result
+    res = run_bounded([ts_bin, "status", "--json"], timeout=timeout)
+    if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+        return result
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return result
+    self_node = data.get("Self") or {}
+    result["available"] = True
+    result["selfOnline"] = bool(self_node.get("Online"))
+    backend = str(data.get("BackendState", ""))
+    if backend and backend not in ("Running",):
+        result["selfOnline"] = False
+
+    peers_raw = data.get("Peer") or {}
+    for peer in peers_raw.values():
+        if not isinstance(peer, dict):
+            continue
+        hostname = str(peer.get("HostName") or "")
+        dns_name = str(peer.get("DNSName") or "").rstrip(".")
+        os_name = str(peer.get("OS") or "").lower()
+        online = bool(peer.get("Online"))
+        active = bool(peer.get("Active"))
+        cur_addr = str(peer.get("CurAddr") or "")
+        last_seen = str(peer.get("LastSeen") or "")
+        ts_ips = [ip for ip in (peer.get("TailscaleIPs") or []) if ":" not in str(ip)]
+        if not ts_ips:
+            continue
+        ts_ip = str(ts_ips[0])
+
+        haystack = f"{hostname} {dns_name}".lower()
+        key = match_device_key(catalog, text=haystack)
+
+        # Skip non-phone PCs/servers unless explicitly matched to our Android catalog
+        if key is None:
+            if os_name in ("windows", "macos", "darwin", "ios"):
+                continue
+            if any(h in haystack for h in IGNORED_HOST_HINTS):
+                continue
+            if os_name != "android":
+                continue
+
+        lan_ip = ""
+        if cur_addr:
+            parsed = split_endpoint(cur_addr)
+            if parsed and classify_ip(parsed[0]) == "lan":
+                lan_ip = parsed[0]
+                result["ipPairs"].append((lan_ip, ts_ip))
+
+        result["peers"].append({
+            "key": key,
+            "hostname": hostname,
+            "dnsName": dns_name,
+            "os": os_name,
+            "tsIp": ts_ip,
+            "lanIp": lan_ip,
+            "online": online,
+            "active": active,
+            "lastSeen": last_seen,
+        })
+    return result
+
+
+def discover_mdns(catalog: dict[str, dict], timeout: float = 2.0) -> list[dict]:
+    """Discover Android 11+ Wireless Debugging (_adb-tls-connect._tcp) & _adb._tcp via Avahi in parallel."""
+    avahi = avahi_binary()
+    if not avahi:
+        return []
+    found: list[dict] = []
+    seen: set[str] = set()
+    services = ("_adb-tls-connect._tcp", "_adb._tcp")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = {
+            svc: pool.submit(run_bounded, [avahi, "--resolve", "--parsable", "--terminate", svc], timeout)
+            for svc in services
+        }
+        results = {svc: fut.result() for svc, fut in futs.items()}
+    for svc, res in results.items():
+        if res.returncode != 0 and not res.stdout:
+            continue
+        for line in res.stdout.splitlines():
+            fields = line.split(";")
+            if len(fields) < 9 or fields[0] != "=":
+                continue
+            ip_s = fields[7].strip()
+            port_s = fields[8].strip()
+            if not port_s.isdigit() or ":" in ip_s:
+                continue
+            ep = f"{ip_s}:{port_s}"
+            if ep in seen or not is_valid_endpoint(ep):
+                continue
+            seen.add(ep)
+            txt = " ".join(fields[3:])
+            # Extract serial from adb-<SERIAL>-... service instance names
+            m_ser = re.search(r"adb-([A-Za-z0-9]+)-", fields[3])
+            serial_hint = m_ser.group(1) if m_ser else ""
+            key = match_device_key(catalog, serial=serial_hint, text=txt, port=int(port_s))
+            found.append({
+                "endpoint": ep,
+                "host": ip_s,
+                "port": int(port_s),
+                "service": svc,
+                "key": key,
+                "source": "mdns",
+                "route": classify_ip(ip_s),
+            })
+    return found
+
+
+def discover_local_lan_info() -> tuple[list[ipaddress.IPv4Network], set[str], list[str]]:
+    """Return (local_lan_networks, self_ips, arp_neighbor_ips) without requiring root."""
+    networks: list[ipaddress.IPv4Network] = []
+    self_ips: set[str] = set()
+    neighbors: list[str] = []
+
+    res_addr = run_bounded(["ip", "-4", "-o", "addr", "show", "scope", "global"], timeout=2.0)
+    if res_addr.returncode == 0:
+        for line in res_addr.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            iface = parts[1]
+            if any(iface.startswith(p) for p in ("tailscale", "docker", "br-", "virbr", "veth", "waydroid", "tun", "wg")):
+                continue
+            try:
+                iface_ip = ipaddress.IPv4Interface(parts[3])
+            except ValueError:
+                continue
+            if iface_ip.ip in CGNAT_NET:
+                continue
+            if any(iface_ip.ip in net for net in LAN_NETS):
+                self_ips.add(str(iface_ip.ip))
+                net = iface_ip.network
+                # Cap sweep to /24 around host IP if local prefix is larger (e.g. /16)
+                if net.prefixlen < 24:
+                    net = ipaddress.IPv4Network(f"{iface_ip.ip}/24", strict=False)
+                if net not in networks:
+                    networks.append(net)
+
+    res_neigh = run_bounded(["ip", "-4", "neigh", "show"], timeout=2.0)
+    if res_neigh.returncode == 0:
+        for line in res_neigh.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            ip_s = parts[0]
+            state = parts[-1].upper()
+            if state in ("FAILED", "INCOMPLETE"):
+                continue
+            if ip_s in self_ips or ip_s.endswith(".1"):
+                continue
+            if classify_ip(ip_s) == "lan" and ip_s not in neighbors:
+                neighbors.append(ip_s)
+
+    return networks, self_ips, neighbors
+
+
+# ---------------------------------------------------------------------------
+# Fast async TCP pre-probing (zero stalls on closed/firewalled/offline ports)
+# ---------------------------------------------------------------------------
+
+async def _tcp_open(host: str, port: int, timeout: float, sem: asyncio.Semaphore) -> bool:
+    async with sem:
+        try:
+            conn = asyncio.open_connection(host, port)
+            _, writer = await asyncio.wait_for(conn, timeout=timeout)
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.2)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+
+async def probe_tcp_endpoints(
+    candidates: list[dict],
+    lan_timeout: float = 0.45,
+    ts_timeout: float = 1.35,
+    concurrency: int = 160,
+) -> list[dict]:
+    sem = asyncio.Semaphore(concurrency)
+    tasks = []
+    for cand in candidates:
+        t = ts_timeout if cand.get("route") == "tailscale" else lan_timeout
+        tasks.append(_tcp_open(cand["host"], cand["port"], t, sem))
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    return [c for c, ok in zip(candidates, results) if ok is True]
+
+
+def tcp_filter(candidates: list[dict], lan_timeout: float = 0.45, ts_timeout: float = 1.35) -> list[dict]:
+    if not candidates:
+        return []
+    if os.environ.get("ADB_SKIP_TCP_PROBE") == "1":
+        return list(candidates)
+    return asyncio.run(probe_tcp_endpoints(candidates, lan_timeout=lan_timeout, ts_timeout=ts_timeout))
+
+
+# ---------------------------------------------------------------------------
+# Core orchestration
+# ---------------------------------------------------------------------------
+
+def route_rank(route: str, prefer: str) -> int:
+    if route == "usb":
+        return 0
+    if prefer == "tailscale":
+        return {"tailscale": 1, "lan": 2, "other": 3}.get(route, 4)
+    # Default auto/lan: LAN first when reachable, Tailscale second
+    return {"lan": 1, "tailscale": 2, "other": 3}.get(route, 4)
+
+
+def adb_connect_one(endpoint: str, timeout: float) -> dict:
+    res = run_bounded([adb_binary(), "connect", endpoint], timeout=timeout)
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    low = f"{out} {err}".lower()
+    ok = res.returncode == 0 and ("connected to" in low or "already connected" in low) and "cannot connect" not in low and "failed" not in low
+    return {
+        "endpoint": endpoint,
+        "ok": ok,
+        "returncode": res.returncode,
+        "message": out or err,
+    }
+
+
+def adb_disconnect_one(endpoint: str, timeout: float = 2.5) -> None:
+    run_bounded([adb_binary(), "disconnect", endpoint], timeout=timeout)
+
+
+def build_candidate_list(
+    catalog: dict[str, dict],
+    saved: list[dict],
+    ts_info: dict,
+    mdns_list: list[dict],
+    arp_neighbors: list[str],
+    explicit_endpoints: list[str],
+    wanted_keys: set[str] | None,
+    include_offline_ts: bool,
+    prefer: str,
+) -> list[dict]:
+    by_ep: dict[str, dict] = {}
+
+    def add(host: str, port: int, key: str | None, source: str, prio: int):
+        ep = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        if not is_valid_endpoint(ep):
+            return
+        if wanted_keys is not None and key not in wanted_keys and source != "explicit":
+            return
+        route = classify_ip(host)
+        score = (route_rank(route, prefer), prio)
+        prev = by_ep.get(ep)
+        if prev is None or score < prev["score"]:
+            by_ep[ep] = {
+                "endpoint": ep,
+                "host": host,
+                "port": port,
+                "key": key,
+                "source": source,
+                "route": route,
+                "score": score,
+            }
+
+    # 1. Explicit host:port arguments
+    for ep in explicit_endpoints:
+        parsed = split_endpoint(ep)
+        if parsed:
+            add(parsed[0], parsed[1], match_device_key(catalog, port=parsed[1]), "explicit", 0)
+
+    # 2. mDNS live advertised wireless debugging services (highest dynamic accuracy)
+    for item in mdns_list:
+        add(item["host"], item["port"], item["key"], "mdns", 1)
+
+    # 3. Tailscale peers (both their active CurAddr LAN IP AND their Tailscale 100.x IP!)
+    for peer in ts_info.get("peers", []):
+        if not peer["online"] and not include_offline_ts:
+            continue
+        key = peer["key"]
+        ports = catalog[key]["ports"] if key and key in catalog else DEFAULT_PORTS
+        for idx, port in enumerate(ports):
+            if peer["lanIp"]:
+                add(peer["lanIp"], port, key, "tailscale-lan", 2 + idx)
+            add(peer["tsIp"], port, key, "tailscale", 4 + idx)
+
+    # 4. Saved endpoint cache (~/.config/adb-wifi-connect/endpoints)
+    for row in saved:
+        parsed = split_endpoint(row["endpoint"])
+        if not parsed:
+            continue
+        host, port = parsed
+        key = row["key"]
+        # Skip stale offline Tailscale IPs from cache if Tailscale confirms another IP or offline
+        if classify_ip(host) == "tailscale" and ts_info["available"] and not include_offline_ts:
+            online_ts_ips = {p["tsIp"] for p in ts_info["peers"] if p["online"]}
+            if not ts_info["selfOnline"] or host not in online_ts_ips:
+                continue
+        add(host, port, key, "cache", 6)
+
+    # 5. Built-in / user catalog LAN IP hints (essential when Tailscale is down!)
+    for key, info in catalog.items():
+        if wanted_keys is not None and key not in wanted_keys:
+            continue
+        for hint_ip in info.get("lan_hints", []):
+            for idx, port in enumerate(info.get("ports", [5555])):
+                add(hint_ip, port, key, "hint", 8 + idx)
+
+    # 6. Live ARP neighbors (catches DHCP IP changes on LAN immediately, e.g. M22!)
+    probe_ports = DEFAULT_PORTS
+    if wanted_keys is not None:
+        probe_ports = list(dict.fromkeys(
+            p for k in wanted_keys if k in catalog for p in catalog[k].get("ports", [5555])
+        )) or DEFAULT_PORTS
+    for ip_s in arp_neighbors:
+        for idx, port in enumerate(probe_ports):
+            guessed_key = match_device_key(catalog, port=port)
+            if wanted_keys is not None and guessed_key is not None and guessed_key not in wanted_keys:
+                continue
+            add(ip_s, port, guessed_key if wanted_keys is None or guessed_key in wanted_keys else None, "arp", 12 + idx)
+
+    return sorted(by_ep.values(), key=lambda c: c["score"])
+
+
+def build_subnet_sweep_candidates(
+    networks: list[ipaddress.IPv4Network],
+    self_ips: set[str],
+    already_probed_eps: set[str],
+    ports: list[int],
+    catalog: dict[str, dict],
+) -> list[dict]:
+    cands: list[dict] = []
+    for net in networks:
+        for ip in net.hosts():
+            ip_s = str(ip)
+            if ip_s in self_ips or ip_s.endswith(".1"):
+                continue
+            for port in ports:
+                ep = f"{ip_s}:{port}"
+                if ep in already_probed_eps:
+                    continue
+                cands.append({
+                    "endpoint": ep,
+                    "host": ip_s,
+                    "port": port,
+                    "key": match_device_key(catalog, port=port),
+                    "source": "lan-scan",
+                    "route": "lan",
+                    "score": (1, 20),
+                })
+    return cands
+
+
+def deduplicate_transports(
+    devices: list[dict],
+    ip_pairs: list[tuple[str, str]],
+    prefer: str,
+    keep_duplicates: bool,
+) -> tuple[list[dict], list[str]]:
+    """Disconnect duplicate TCP transports for the exact same physical device."""
+    if keep_duplicates:
+        return devices, []
+
+    # Build equivalence lookup for known same-device LAN<->Tailscale IP pairs from Tailscale CurAddr
+    pair_map: dict[str, str] = {}
+    for lan_ip, ts_ip in ip_pairs:
+        pair_map[ts_ip] = lan_ip
+
+    groups: dict[str, list[dict]] = {}
+    for dev in devices:
+        group_id: str | None = None
+        if dev.get("hwSerial"):
+            group_id = f"hw:{dev['hwSerial']}"
+        elif dev.get("key") and dev["state"] in ("device", "unauthorized", "authorizing"):
+            group_id = f"key:{dev['key']}"
+        elif dev["isTcp"] and dev["host"] in pair_map:
+            group_id = f"pair:{pair_map[dev['host']]}:{dev['port']}"
+        elif dev["isTcp"] and any(dev["host"] == lan_ip for lan_ip, _ in ip_pairs):
+            group_id = f"pair:{dev['host']}:{dev['port']}"
+        else:
+            group_id = f"raw:{dev['serial']}"
+        groups.setdefault(group_id, []).append(dev)
+
+    def sort_key(d: dict) -> tuple[int, int]:
+        state_rank = {"device": 0, "authorizing": 1, "unauthorized": 2, "offline": 3}.get(d["state"], 4)
+        return (state_rank, route_rank(d["route"], prefer))
+
+    kept: list[dict] = []
+    dropped: list[str] = []
+    for grp in groups.values():
+        grp_sorted = sorted(grp, key=sort_key)
+        winner = grp_sorted[0]
+        kept.append(winner)
+        for loser in grp_sorted[1:]:
+            if loser["isTcp"] and loser["serial"] != winner["serial"]:
+                adb_disconnect_one(loser["serial"])
+                dropped.append(loser["serial"])
+            else:
+                kept.append(loser)
+    return kept, dropped
+
+
+def color(text: str, code: str, use_color: bool) -> str:
+    return f"\033[{code}m{text}\033[0m" if use_color else text
+
+
+def render_summary(
+    catalog: dict[str, dict],
+    devices: list[dict],
+    ts_info: dict,
+    dropped: list[str],
+    wanted_keys: set[str] | None,
+    elapsed: float,
+    use_color: bool,
+) -> str:
+    lines: list[str] = []
+    connected = [d for d in devices if d["state"] == "device"]
+    unauth = [d for d in devices if d["state"] == "unauthorized"]
+    other_bad = [d for d in devices if d["state"] not in ("device", "unauthorized")]
+
+    ts_label = (
+        "Tailscale: online" if ts_info["available"] and ts_info["selfOnline"]
+        else ("Tailscale: offline (LAN fallback)" if ts_info["available"] else "Tailscale: unavailable (LAN mode)")
+    )
+    lines.append(color(f"ADB Connect All  ({ts_label}, {elapsed:.2f}s)", "1;36", use_color))
+
+    seen_keys: set[str] = set()
+    for d in sorted(connected, key=lambda x: (x.get("key") or "zzz", x["serial"])):
+        key = d.get("key") or "other"
+        seen_keys.add(key)
+        friendly = catalog[key]["name"] if key in catalog else (d.get("model") or "Android device")
+        sdk_s = f" SDK {d['sdk']}" if d.get("sdk") else ""
+        model_s = f" [{d['model']}]" if d.get("model") else ""
+        badge = color("  OK  ", "1;32", use_color)
+        lines.append(f"[{badge}] {key:<7} {friendly:<18} {d['serial']:<22} ({d['route']}{sdk_s}){model_s}")
+
+    for d in sorted(unauth, key=lambda x: x["serial"]):
+        key = d.get("key") or "other"
+        seen_keys.add(key)
+        friendly = catalog[key]["name"] if key in catalog else "Android device"
+        badge = color(" AUTH ", "1;33", use_color)
+        lines.append(
+            f"[{badge}] {key:<7} {friendly:<18} {d['serial']:<22} "
+            f"({d['route']}) — accept 'Allow USB debugging' prompt on device"
+        )
+
+    for d in other_bad:
+        key = d.get("key") or "other"
+        seen_keys.add(key)
+        friendly = catalog[key]["name"] if key in catalog else "Android device"
+        badge = color(" WARN ", "1;31", use_color)
+        lines.append(f"[{badge}] {key:<7} {friendly:<18} {d['serial']:<22} state={d['state']}")
+
+    # Show missing known devices concisely
+    check_keys = sorted(wanted_keys) if wanted_keys is not None else list(catalog.keys())
+    ts_by_key: dict[str, list[dict]] = {}
+    for p in ts_info.get("peers", []):
+        if p["key"]:
+            ts_by_key.setdefault(p["key"], []).append(p)
+
+    for key in check_keys:
+        if key in seen_keys or key not in catalog:
+            continue
+        peers = ts_by_key.get(key, [])
+        if any(p["online"] for p in peers):
+            note = "Tailscale peer online, ADB port closed"
+        elif peers:
+            note = "Tailscale offline, not found on LAN"
+        else:
+            note = "unreachable on LAN/Tailscale"
+        badge = color("  --  ", "2", use_color)
+        lines.append(f"[{badge}] {key:<7} {catalog[key]['name']:<18} {note}")
+
+    if dropped:
+        lines.append(color(f"Deduplicated {len(dropped)} duplicate transport(s): {', '.join(dropped)}", "2", use_color))
+
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    run_body: list[str] = []
+    if "--" in argv:
+        idx = argv.index("--")
+        argv, run_body = argv[:idx], argv[idx + 1:]
+
+    parser = argparse.ArgumentParser(
+        prog="adb-connect-all",
+        description="Smart, fail-safe wireless ADB connector across Tailscale, LAN, mDNS & cache.",
+    )
+    parser.add_argument("targets", nargs="*", help="Optional device aliases (from ~/.config/adbc/devices.json), 'all', or HOST:PORT endpoints")
+    parser.add_argument("-d", "--device", action="append", default=[], help="Target specific device alias")
+    parser.add_argument("-e", "--endpoint", action="append", default=[], help="Target explicit HOST:PORT endpoint")
+    parser.add_argument("-t", "--timeout", type=float, default=4.0, help="Per-device adb connect timeout in seconds (default: 4.0)")
+    parser.add_argument("--probe-timeout", type=float, default=0.45, help="LAN TCP pre-probe timeout in seconds (default: 0.45)")
+    parser.add_argument("--prefer", choices=("auto", "lan", "tailscale"), default="auto", help="Route preference when both LAN and Tailscale work")
+    parser.add_argument("--scan", action="store_true", help="Force full local /24 subnet sweep across ADB ports")
+    parser.add_argument("--no-scan", action="store_true", help="Disable automatic local /24 fallback subnet sweep")
+    parser.add_argument("--include-offline-tailscale", action="store_true", help="Also probe Tailscale peers reported offline")
+    parser.add_argument("--keep-duplicates", action="store_true", help="Do not disconnect duplicate LAN/Tailscale transports for the same device")
+    parser.add_argument("--switch-route", action="store_true", help="Probe alternate routes even for already-connected devices to switch to --prefer")
+    parser.add_argument("--retry-unauth", action="store_true", help="Disconnect and reconnect unauthorized transports once")
+    parser.add_argument("--reset-server", action="store_true", help="Restart shared ADB server before connecting")
+    parser.add_argument("--list", "--status", action="store_true", dest="list_only", help="List current ADB transports and known devices with zero network traffic")
+    parser.add_argument("--resolve", "--print-endpoint", dest="resolve_target", metavar="DEVICE", help="Connect if needed and print only the resolved serial/endpoint")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON summary")
+    # Legacy flags kept harmless for compatibility with old scripts/aliases
+    parser.add_argument("-n", "--no-kill", "--now", "--all", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    t0 = time.monotonic()
+    catalog = load_catalog()
+    alias_map = build_alias_map(catalog)
+    saved = load_saved_endpoints(catalog)
+
+    # Parse positional targets into aliases vs explicit endpoints vs subcommands
+    explicit_endpoints = list(args.endpoint)
+    wanted_keys_list: list[str] = []
+    select_all = False
+
+    raw_targets = list(args.targets) + list(args.device)
+    if args.resolve_target:
+        raw_targets.append(args.resolve_target)
+
+    for tok in raw_targets:
+        low = tok.lower()
+        if low in ("list", "ls", "status") and not args.resolve_target and not run_body:
+            args.list_only = True
+            continue
+        if low in ("all", "*"):
+            select_all = True
+            continue
+        if is_valid_endpoint(tok):
+            explicit_endpoints.append(tok)
+            continue
+        if low in alias_map:
+            wanted_keys_list.append(alias_map[low])
+            continue
+        print(f"Unknown device alias or endpoint: {tok} (known: {', '.join(sorted(catalog.keys()))})", file=sys.stderr)
+        return 2
+
+    wanted_keys: set[str] | None = None
+    if not select_all and (wanted_keys_list or explicit_endpoints):
+        wanted_keys = set(wanted_keys_list)
+
+    # Pure read-only list mode (no network probes)
+    if args.list_only:
+        current = list_adb_devices(catalog)
+        payload = {
+            "connected": current,
+            "knownDevices": {k: {"name": v["name"], "ports": v["ports"], "aliases": v["aliases"]} for k, v in catalog.items()},
+            "savedEndpoints": saved,
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Current ADB transports:")
+            if not current:
+                print("  (none)")
+            for d in current:
+                print(f"  {d['serial']:<24} {d['state']:<13} {d.get('key') or '-':<8} {d.get('model') or ''}")
+            print("\nKnown devices:")
+            for k, v in catalog.items():
+                print(f"  {k:<8} {v['name']:<18} ports={v['ports']}  aliases={','.join(v['aliases'])}")
+        return 0
+
+    ok_srv, srv_err = ensure_adb_server(reset=args.reset_server)
+    if not ok_srv:
+        print(f"adb start-server failed: {srv_err}", file=sys.stderr)
+        return 1
+
+    # Phase 1: Inspect existing transports & prune stale TCP offline ghosts
+    initial_devices = list_adb_devices(catalog)
+    for d in initial_devices:
+        if d["isTcp"] and d["state"] == "offline":
+            adb_disconnect_one(d["serial"])
+        elif d["isTcp"] and d["state"] == "unauthorized" and args.retry_unauth:
+            adb_disconnect_one(d["serial"])
+
+    # Fast path for --resolve if already connected and authorized!
+    if args.resolve_target and wanted_keys:
+        target_key = next(iter(wanted_keys))
+        ready_now = [d for d in initial_devices if d["state"] == "device" and d.get("key") == target_key]
+        if ready_now and not args.switch_route:
+            ready_now.sort(key=lambda d: route_rank(d["route"], args.prefer))
+            print(ready_now[0]["serial"])
+            return 0
+
+    # Refresh after pruning offline ghosts
+    current_devices = list_adb_devices(catalog)
+    healthy_keys = {d["key"] for d in current_devices if d["state"] == "device" and d.get("key")}
+    healthy_eps = {d["serial"] for d in current_devices if d["state"] == "device"}
+    unauth_eps = {d["serial"] for d in current_devices if d["state"] == "unauthorized"}
+    unauth_keys = {d["key"] for d in current_devices if d["state"] == "unauthorized" and d.get("key")}
+
+    # Phase 2: Parallel discovery (Tailscale + mDNS + local LAN info)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_ts = pool.submit(discover_tailscale, catalog)
+        f_mdns = pool.submit(discover_mdns, catalog)
+        f_lan = pool.submit(discover_local_lan_info)
+        ts_info = f_ts.result()
+        mdns_list = f_mdns.result()
+        lan_nets, self_ips, arp_neighbors = f_lan.result()
+
+    # Build primary candidates
+    candidates = build_candidate_list(
+        catalog=catalog,
+        saved=saved,
+        ts_info=ts_info,
+        mdns_list=mdns_list,
+        arp_neighbors=arp_neighbors,
+        explicit_endpoints=explicit_endpoints,
+        wanted_keys=wanted_keys,
+        include_offline_ts=args.include_offline_tailscale,
+        prefer=args.prefer,
+    )
+
+    # Filter out endpoints already healthy or already unauthorized (unless --retry-unauth)
+    # Also skip probing alternate routes for already-healthy devices unless --switch-route is set!
+    ts_peer_pairs = ts_info.get("ipPairs", [])
+    unauth_twin_eps: set[str] = set()
+    for uep in unauth_eps:
+        parsed = split_endpoint(uep)
+        if not parsed:
+            continue
+        u_host, u_port = parsed
+        for lan_ip, ts_ip in ts_peer_pairs:
+            if u_host == lan_ip:
+                unauth_twin_eps.add(f"{ts_ip}:{u_port}")
+            elif u_host == ts_ip:
+                unauth_twin_eps.add(f"{lan_ip}:{u_port}")
+
+    def should_skip_candidate(c: dict) -> bool:
+        ep = c["endpoint"]
+        key = c.get("key")
+        if ep in healthy_eps:
+            return True
+        if not args.retry_unauth and (ep in unauth_eps or ep in unauth_twin_eps or (key and key in unauth_keys and ep not in explicit_endpoints)):
+            return True
+        if not args.switch_route and key and key in healthy_keys and ep not in explicit_endpoints:
+            return True
+        return False
+
+    filtered_cands = [c for c in candidates if not should_skip_candidate(c)]
+
+    # Phase 3: Fast async TCP pre-filter (eliminates dead-IP adb connect stalls!)
+    probed_eps = {c["endpoint"] for c in filtered_cands}
+    open_cands = tcp_filter(filtered_cands, lan_timeout=args.probe_timeout, ts_timeout=max(1.2, args.probe_timeout * 3))
+
+    # Optional/fallback fast local /24 subnet sweep when devices are still missing or Tailscale is down
+    found_keys_so_far = set(healthy_keys) | set(unauth_keys) | {c["key"] for c in open_cands if c.get("key")}
+    target_key_set = wanted_keys if wanted_keys is not None else set(catalog.keys())
+    missing_keys = target_key_set - found_keys_so_far
+    should_scan = (
+        not args.no_scan
+        and bool(lan_nets)
+        and (args.scan or bool(missing_keys) or not ts_info["selfOnline"])
+    )
+    if should_scan:
+        if not args.scan and missing_keys:
+            scan_ports = list(dict.fromkeys(
+                [p for k in missing_keys if k in catalog for p in catalog[k].get("ports", [5555])] + [5555]
+            ))
+        else:
+            scan_ports = DEFAULT_PORTS
+        sweep_cands = [
+            c for c in build_subnet_sweep_candidates(
+                networks=lan_nets,
+                self_ips=self_ips,
+                already_probed_eps=probed_eps | healthy_eps | unauth_eps,
+                ports=scan_ports,
+                catalog=catalog,
+            )
+            if not should_skip_candidate(c)
+        ]
+        open_sweep = tcp_filter(sweep_cands, lan_timeout=min(0.35, args.probe_timeout), ts_timeout=1.0)
+        open_cands.extend(open_sweep)
+
+    # Group open candidates by device key so we connect devices in parallel and
+    # fall back cleanly to alternate routes (e.g. LAN -> Tailscale) if adb connect fails.
+    open_cands.sort(key=lambda c: c["score"])
+    connect_groups: list[list[dict]] = []
+    if args.keep_duplicates:
+        connect_groups = [[c] for c in open_cands]
+    else:
+        by_key: dict[str, list[dict]] = {}
+        for c in open_cands:
+            key = c.get("key")
+            if key and c["endpoint"] not in explicit_endpoints:
+                by_key.setdefault(key, []).append(c)
+            else:
+                connect_groups.append([c])
+        connect_groups.extend(by_key.values())
+
+    def connect_group(group: list[dict]) -> list[dict]:
+        attempts: list[dict] = []
+        for cand in group:
+            res = adb_connect_one(cand["endpoint"], args.timeout)
+            attempts.append(res)
+            if res["ok"]:
+                break
+        return attempts
+
+    # Phase 4: Bounded parallel adb connect (with per-device route fallback)
+    connect_results: list[dict] = []
+    attempted_eps: set[str] = set()
+    if connect_groups:
+        with ThreadPoolExecutor(max_workers=min(12, len(connect_groups))) as pool:
+            futs = [pool.submit(connect_group, grp) for grp in connect_groups]
+            for fut in as_completed(futs):
+                for item in fut.result():
+                    connect_results.append(item)
+                    attempted_eps.add(item["endpoint"])
+
+    # Re-read ADB devices; handle brief 'authorizing' and auto-heal single 'offline' bounce
+    final_devices = list_adb_devices(catalog)
+    if any(d["state"] == "authorizing" for d in final_devices):
+        time.sleep(0.9)
+        final_devices = list_adb_devices(catalog)
+
+    bounced_any = False
+    for d in final_devices:
+        if d["isTcp"] and d["state"] == "offline" and d["serial"] in attempted_eps:
+            adb_disconnect_one(d["serial"])
+            adb_connect_one(d["serial"], min(args.timeout, 3.0))
+            bounced_any = True
+    if bounced_any:
+        final_devices = list_adb_devices(catalog)
+
+    # Enrich ONLY healthy 'device' transports in parallel (NEVER touch unauthorized/offline!)
+    healthy_list = [d for d in final_devices if d["state"] == "device"]
+    if healthy_list:
+        with ThreadPoolExecutor(max_workers=min(8, len(healthy_list))) as pool:
+            fmap = {pool.submit(probe_device_identity, d["serial"], 2.0): d for d in healthy_list}
+            for fut, dev in fmap.items():
+                ident = fut.result()
+                if ident["model"]:
+                    dev["model"] = ident["model"]
+                if ident["device"]:
+                    dev["device"] = ident["device"]
+                if ident["hwSerial"]:
+                    dev["hwSerial"] = ident["hwSerial"]
+                if ident["sdk"]:
+                    dev["sdk"] = ident["sdk"]
+                if not dev.get("key"):
+                    dev["key"] = match_device_key(
+                        catalog,
+                        model=dev.get("model", ""),
+                        device=dev.get("device", ""),
+                        serial=dev.get("hwSerial", ""),
+                        port=dev.get("port"),
+                    )
+
+    # Also tag unauthorized transports via saved cache / Tailscale peers / LAN hints if key unknown
+    ip_to_key: dict[str, str] = {}
+    for p in ts_info.get("peers", []):
+        if p["key"]:
+            ip_to_key[p["tsIp"]] = p["key"]
+            if p["lanIp"]:
+                ip_to_key[p["lanIp"]] = p["key"]
+    for row in saved:
+        parsed = split_endpoint(row["endpoint"])
+        if parsed and row["key"]:
+            ip_to_key.setdefault(parsed[0], row["key"])
+    for k, info in catalog.items():
+        for h in info.get("lan_hints", []):
+            ip_to_key.setdefault(h, k)
+    for d in final_devices:
+        if not d.get("key") and d["isTcp"] and d["host"] in ip_to_key:
+            d["key"] = ip_to_key[d["host"]]
+
+    # Phase 5: Deduplicate duplicate transports for the exact same physical device
+    final_devices, dropped = deduplicate_transports(
+        final_devices, ts_peer_pairs, prefer=args.prefer, keep_duplicates=args.keep_duplicates
+    )
+
+    # Update ~/.config/adb-wifi-connect/endpoints with fresh verified TCP endpoints
+    save_updates = [
+        {"endpoint": d["serial"], "model": d.get("model", ""), "sdk": d.get("sdk", "")}
+        for d in final_devices
+        if d["isTcp"] and d["state"] == "device" and d.get("model")
+    ]
+    save_endpoints(saved, save_updates)
+
+    # Filter view if user requested specific targets
+    if wanted_keys is not None or explicit_endpoints:
+        relevant = [
+            d for d in final_devices
+            if (wanted_keys and d.get("key") in wanted_keys) or d["serial"] in explicit_endpoints
+        ]
+    else:
+        relevant = final_devices
+
+    # --resolve / --print-endpoint mode
+    if args.resolve_target:
+        ready_rel = [d for d in relevant if d["state"] == "device"]
+        if ready_rel:
+            ready_rel.sort(key=lambda d: route_rank(d["route"], args.prefer))
+            print(ready_rel[0]["serial"])
+            return 0
+        unauth_rel = [d for d in relevant if d["state"] == "unauthorized"]
+        if unauth_rel:
+            print(f"{args.resolve_target} found at {unauth_rel[0]['serial']} but is unauthorized.", file=sys.stderr)
+            return 3
+        print(f"Device '{args.resolve_target}' not found on USB, LAN, mDNS, or Tailscale.", file=sys.stderr)
+        return 1
+
+    # Run command mode (`adbc fe -- adb shell id`)
+    if run_body:
+        ready_rel = [d for d in relevant if d["state"] == "device"]
+        if not ready_rel:
+            print("No connected authorized device matched for command execution.", file=sys.stderr)
+            return 3 if any(d["state"] == "unauthorized" for d in relevant) else 1
+        ready_rel.sort(key=lambda d: route_rank(d["route"], args.prefer))
+        env = dict(os.environ)
+        if len(ready_rel) == 1:
+            env["ANDROID_SERIAL"] = ready_rel[0]["serial"]
+        cmd = run_body
+        if cmd[0] in ("shell", "push", "pull", "install", "logcat", "forward", "reverse", "bugreport", "reboot"):
+            cmd = [adb_binary(), "-s", ready_rel[0]["serial"], *cmd]
+        return subprocess.call(cmd, env=env)
+
+    elapsed = round(time.monotonic() - t0, 2)
+    if args.as_json:
+        print(json.dumps({
+            "elapsedSeconds": elapsed,
+            "tailscaleAvailable": ts_info["available"],
+            "tailscaleOnline": ts_info["selfOnline"],
+            "devices": relevant,
+            "deduplicated": dropped,
+            "connectAttempts": connect_results,
+        }, indent=2))
+    else:
+        print(render_summary(
+            catalog=catalog,
+            devices=relevant,
+            ts_info=ts_info,
+            dropped=dropped,
+            wanted_keys=wanted_keys,
+            elapsed=elapsed,
+            use_color=sys.stdout.isatty(),
+        ))
+
+    if any(d["state"] == "device" for d in relevant):
+        return 0
+    if any(d["state"] == "unauthorized" for d in relevant):
+        return 3
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -19,11 +19,11 @@ QuickToggleModel {
     altHoldLabel: Translation.tr("Evict VRAM")
 
     mainAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh gpu-report"])
+        MemoryTools.run("gpu-report")
     }
 
     altAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh gpu-evict"])
+        MemoryTools.run("gpu-evict")
     }
 
     Process {

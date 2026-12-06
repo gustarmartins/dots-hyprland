@@ -7,6 +7,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
+import "ai/Gemini4.js" as Gemini4
 import qs.services.ai
 
 /**
@@ -55,6 +56,8 @@ Singleton {
     property QtObject tokenCount: QtObject {
         property int input: -1
         property int output: -1
+        property int thoughts: -1
+        property int cached: -1
         property int total: -1
     }
 
@@ -91,7 +94,58 @@ Singleton {
 
     // Gemini: https://ai.google.dev/gemini-api/docs/function-calling
     // OpenAI: https://platform.openai.com/docs/guides/function-calling
-    property string currentTool: Config?.options.ai.tool ?? "search"
+    readonly property bool gemini4: Gemini4.supports(currentModelId) && models[currentModelId]?.model === currentModelId
+        && models[currentModelId]?.endpoint === "https://generativelanguage.googleapis.com/v1beta/models/" + currentModelId + ":streamGenerateContent?alt=sse"
+    readonly property var modelTools: gemini4 ? Gemini4.tools : (tools[models[currentModelId]?.api_format] ?? {})
+    property string toolOverride: ""
+    readonly property string currentTool: {
+        const choice = toolOverride || Config?.options.ai.tool || "search";
+        return choice in modelTools ? choice : "none";
+    }
+    property var geminiOptions: ({})
+    readonly property string thinkingLevel: Persistent.states?.ai?.thinkingLevel || "high"
+
+    function configureGemini(name, value) {
+        if (!gemini4) {
+            addMessage(Translation.tr("Choose Gemini 4 Hydrogen or Neon first."), interfaceRole);
+            return;
+        }
+        try {
+            if (name === "thinking" && value) {
+                if (!["low", "medium", "high", "xhigh"].includes(value))
+                    throw new Error("Choose low, medium, high, or xhigh.");
+                Persistent.states.ai.thinkingLevel = value;
+            } else if (name === "options" && value) {
+                geminiOptions = Gemini4.parseOptions(value);
+            }
+            addMessage(name === "thinking" ? "Thinking · " + thinkingLevel : JSON.stringify(geminiOptions), interfaceRole);
+        } catch (e) {
+            addMessage(String(e), interfaceRole);
+        }
+    }
+
+    function pendingGeminiCalls() {
+        const turns = messageIDs.map(id => messageByID[id]).filter(m => m && m.role !== interfaceRole);
+        const last = turns[turns.length - 1];
+        if (last?.role !== "assistant" || !Gemini4.supports(last.model)) return [];
+        return (last.providerParts || []).filter(p => p.functionCall).map(p => p.functionCall);
+    }
+
+    function respondGemini(value) {
+        const calls = pendingGeminiCalls();
+        if (requester.running || !gemini4 || !calls.length) {
+            addMessage(Translation.tr("There is no completed Gemini function request to answer."), interfaceRole);
+            return;
+        }
+        try {
+            const parts = Gemini4.responses(calls, value);
+            addMessage(value, "user");
+            messageByID[messageIDs[messageIDs.length - 1]].providerParts = parts;
+            requester.makeRequest();
+        } catch (e) {
+            addMessage(String(e), interfaceRole);
+        }
+    }
     property var tools: {
         "gemini": {
             "functions": [{"functionDeclarations": [
@@ -268,11 +322,25 @@ Singleton {
             "none": [],
         }
     }
-    property list<var> availableTools: Object.keys(root.tools[models[currentModelId]?.api_format] ?? {})
+    property list<var> availableTools: Object.keys(root.modelTools)
     property var toolDescriptions: {
         "functions": Translation.tr("Commands, edit configs, search.\nTakes an extra turn to switch to search mode if that's needed"),
         "search": Translation.tr("Gives the model search capabilities (immediately)"),
+        "urls": Translation.tr("Read public URLs in the prompt"),
+        "maps": Translation.tr("Ground place answers with Google Maps"),
+        "code": Translation.tr("Run calculations in Google’s code sandbox"),
         "none": Translation.tr("Disable tools")
+    }
+
+    function createGemini4(id, name, description) {
+        return aiModelComponent.createObject(root, {
+            name: name, model: id, icon: "google-gemini-symbolic", description: description,
+            homepage: "https://aistudio.google.com/docs/models/" + id,
+            endpoint: "https://generativelanguage.googleapis.com/v1beta/models/" + id + ":streamGenerateContent?alt=sse",
+            key_id: "gemini", key_get_link: "https://aistudio.google.com/app/apikey",
+            key_get_description: description, api_format: "gemini", omit_temperature: true,
+            thinkingLevel: "high", includeThoughts: true
+        });
     }
 
     // Model properties:
@@ -291,6 +359,10 @@ Singleton {
 	    // - includeReasoningInHistory: Send saved reasoning_content back to OpenAI-compatible APIs that require it.
 	    // - extraParams: Extra parameters to be passed to the model. This is a JSON object.
 	    property var models: Config.options.policies.ai === 2 ? {} : {
+        "gemini-4-hydrogen": createGemini4("gemini-4-hydrogen", "Gemini 4 Hydrogen",
+            Translation.tr("Fast everyday chat. Free and paid API tiers. Set reasoning with /thinking.")),
+        "gemini-4-neon": createGemini4("gemini-4-neon", "Gemini 4 Neon",
+            Translation.tr("Deeper reasoning for complex tasks. Requires a paid Gemini API project.")),
         "gemini-3.8-flash": aiModelComponent.createObject(this, {
             "name": "Gemini 3.8 Flash (High)",
             "icon": "google-gemini-symbolic",
@@ -623,14 +695,14 @@ Singleton {
 
     function addApiKeyAdvice(model) {
         root.addMessage(
-            Translation.tr('To set an API key, pass it with the %4 command\n\nTo view the key, pass "get" with the command<br/>\n\n### For %1:\n\n**Link**: %2\n\n%3')
+            Translation.tr('To set an API key, pass it with the %4 command\n\nTo check whether a key is set, pass "get" with the command<br/>\n\n### For %1:\n\n**Link**: %2\n\n%3')
                 .arg(model.name).arg(model.key_get_link).arg(model.key_get_description ?? Translation.tr("<i>No further instruction provided</i>")).arg("/key"), 
             Ai.interfaceRole
         );
     }
 
     function getModel() {
-        return models[currentModelId] || models["gemini-3.8-flash"] || models[modelList[0]];
+        return models[currentModelId] || models["gemini-4-hydrogen"] || models[modelList[0]];
     }
 
     function setModel(modelId, feedback = true, setPersistentState = true) {
@@ -660,9 +732,16 @@ Singleton {
     }
 
     function setTool(tool) {
-        if (!root.tools[models[currentModelId]?.api_format] || !(tool in root.tools[models[currentModelId]?.api_format])) {
+        if (!root.availableTools.includes(tool)) {
             root.addMessage(Translation.tr("Invalid tool. Supported tools:\n- %1").arg(root.availableTools.join("\n- ")), root.interfaceRole);
             return false;
+        }
+        root.toolOverride = "";
+        if (gemini4 && geminiOptions.tools !== undefined) {
+            const options = Object.assign({}, geminiOptions);
+            delete options.tools;
+            delete options.toolConfig;
+            geminiOptions = options;
         }
         Config.options.ai.tool = tool;
         return true;
@@ -673,7 +752,11 @@ Singleton {
     }
 
     function setTemperature(value) {
-        if (value == NaN || value < 0 || value > 2) {
+        if (getModel()?.omit_temperature) {
+            addMessage(Translation.tr("This model uses provider sampling defaults."), interfaceRole);
+            return;
+        }
+        if (!Number.isFinite(value) || value < 0 || value > 2) {
             root.addMessage(Translation.tr("Temperature must be between 0 and 2"), Ai.interfaceRole);
             return;
         }
@@ -702,7 +785,7 @@ Singleton {
         if (model.requires_key) {
             const key = root.apiKeys[model.key_id];
             if (key) {
-                root.addMessage(Translation.tr("API key:\n\n```txt\n%1\n```").arg(key), Ai.interfaceRole);
+                root.addMessage(Translation.tr("An API key is set for %1.").arg(model.name), Ai.interfaceRole);
             } else {
                 root.addMessage(Translation.tr("No API key set for %1").arg(model.name), Ai.interfaceRole);
             }
@@ -721,6 +804,8 @@ Singleton {
         root.tokenCount.input = -1;
         root.tokenCount.output = -1;
         root.tokenCount.total = -1;
+        root.tokenCount.thoughts = -1;
+        root.tokenCount.cached = -1;
     }
 
     FileView {
@@ -738,6 +823,13 @@ Singleton {
         property ApiStrategy currentStrategy
         property bool continuationQueued: false
         property string stderrOutput: ""
+        property var geminiRequest: null
+        property AiMessageData attachmentOwner
+        property bool manualCalls: false
+        stdinEnabled: geminiRequest !== null
+        onStarted: {
+            if (geminiRequest) write(JSON.stringify(geminiRequest) + "\n");
+        }
 
         function markDone() {
             if (!requester.message || requester.message.done) return;
@@ -765,15 +857,31 @@ Singleton {
             }
             const model = models[currentModelId];
 
+            if (Config.options.policies.ai === 0 || (root.gemini4 && Config.options.policies.ai !== 1)) {
+                root.addMessage(Translation.tr("This request is disabled by your AI policy in Super+I."), root.interfaceRole);
+                return;
+            }
+            if (!model) {
+                root.addMessage(Translation.tr("Select an available model with /model."), root.interfaceRole);
+                return;
+            }
+            if (root.gemini4 && !root.currentModelHasApiKey) {
+                if (!KeyringStorage.loaded) KeyringStorage.fetchKeyringData();
+                root.addApiKeyAdvice(model);
+                return;
+            }
             // Fetch API keys if needed
             if (model?.requires_key && !KeyringStorage.loaded) KeyringStorage.fetchKeyringData();
             
             requester.currentStrategy = root.currentApiStrategy;
             requester.currentStrategy.reset(); // Reset strategy state
             requester.stderrOutput = "";
+            root.tokenCount.total = -1;
+            root.tokenCount.thoughts = -1;
+            root.tokenCount.cached = -1;
 
             /* Put API key in environment variable */
-            if (model.requires_key) requester.environment[`${root.apiKeyEnvVarName}`] = root.apiKeys ? (root.apiKeys[model.key_id] ?? "") : ""
+            requester.environment = model.requires_key && !root.gemini4 ? {API_KEY: root.apiKeys[model.key_id] ?? ""} : {};
 
             /* Build endpoint, request data */
             const endpoint = root.currentApiStrategy.buildEndpoint(model);
@@ -789,7 +897,7 @@ Singleton {
                 root.addMessage(Translation.tr("Could not continue safely because the request history ends with an assistant turn."), root.interfaceRole);
                 return;
             }
-            const data = root.currentApiStrategy.buildRequestData(model, filteredMessageArray, root.systemPrompt, root.temperature, root.tools[model.api_format][root.currentTool], root.pendingFilePath);
+            const data = root.currentApiStrategy.buildRequestData(model, filteredMessageArray, root.systemPrompt, root.temperature, root.modelTools[root.currentTool] ?? [], root.gemini4 ? "" : root.pendingFilePath);
 
             let requestHeaders = {
                 "Content-Type": "application/json",
@@ -807,6 +915,22 @@ Singleton {
             const id = idForMessage(requester.message);
             root.messageIDs = [...root.messageIDs, id];
             root.messageByID[id] = requester.message;
+
+            requester.attachmentOwner = filteredMessageArray[filteredMessageArray.length - 1];
+            if (root.pendingFilePath) requester.attachmentOwner.fileUri = "";
+            requester.manualCalls = root.gemini4;
+            if (root.gemini4) {
+                const file = root.pendingFilePath || (!requester.attachmentOwner.fileUri ? requester.attachmentOwner.localFilePath : "");
+                if (file) requester.attachmentOwner.localFilePath = file;
+                requester.geminiRequest = {
+                    key: root.apiKeys[model.key_id], model: model.model, file: file,
+                    body: Gemini4.buildBody(data, root.thinkingLevel, root.geminiOptions)
+                };
+                root.pendingFilePath = "";
+                requester.command = ["python3", "-B", Quickshell.shellPath("scripts/ai/gemini_chat.py")];
+                requester.running = true;
+                return;
+            }
 
             /* Build header string for curl */ 
             let headerString = Object.entries(requestHeaders)
@@ -832,7 +956,7 @@ Singleton {
             /* Create extra setup when there's an attached file */
             let scriptFileSetupContent = ""
             if (root.pendingFilePath && root.pendingFilePath.length > 0) {
-                requester.message.localFilePath = root.pendingFilePath;
+                requester.attachmentOwner.localFilePath = root.pendingFilePath;
                 scriptFileSetupContent = requester.currentStrategy.buildScriptFileSetup(root.pendingFilePath);
                 root.pendingFilePath = ""
             }
@@ -863,7 +987,11 @@ Singleton {
                 try {
                     const result = requester.currentStrategy.parseResponseLine(data, requester.message);
 
-                    if (result.functionCall) {
+                    if (result.uploadedFile && requester.attachmentOwner) {
+                        requester.attachmentOwner.fileUri = result.uploadedFile.uri;
+                        requester.attachmentOwner.fileMimeType = result.uploadedFile.mimeType;
+                    }
+                    if (result.functionCall && !requester.manualCalls) {
                         requester.message.functionCall = result.functionCall;
                         root.handleFunctionCall(result.functionCall.name, result.functionCall.args, requester.message);
                     }
@@ -871,8 +999,10 @@ Singleton {
                         root.tokenCount.input = result.tokenUsage.input;
                         root.tokenCount.output = result.tokenUsage.output;
                         root.tokenCount.total = result.tokenUsage.total;
+                        root.tokenCount.thoughts = result.tokenUsage.thoughts ?? -1;
+                        root.tokenCount.cached = result.tokenUsage.cached ?? -1;
                     }
-                    if (result.finished) {
+                    if (result.finished && !requester.manualCalls) {
                         requester.markDone();
                     }
                     
@@ -892,7 +1022,14 @@ Singleton {
         }
 
         onExited: (exitCode, exitStatus) => {
+            requester.geminiRequest = null;
             const result = requester.currentStrategy.onRequestFinished(requester.message);
+            if (requester.manualCalls && root.pendingGeminiCalls().length) {
+                const hint = "\n\n" + Translation.tr("Answer these function calls with /respond followed by a JSON array of results, in order.") +
+                    "\n\n```json\n" + JSON.stringify(root.pendingGeminiCalls(), null, 2) + "\n```";
+                requester.message.rawContent += hint;
+                requester.message.content += hint;
+            }
             
             if (exitCode !== 0 && (!requester.message.content || requester.message.content.trim().length === 0)) {
                 const errText = requester.stderrOutput.trim();
@@ -922,9 +1059,14 @@ Singleton {
     }
 
     function sendUserMessage(message) {
-        if (message.length === 0) return;
+        if (message.length === 0) return false;
+        if (requester.running || (gemini4 && pendingGeminiCalls().length)) {
+            root.addMessage(Translation.tr("Wait for the reply or answer its pending function calls with /respond."), interfaceRole);
+            return false;
+        }
         root.addMessage(message, "user");
         requester.makeRequest();
+        return true;
     }
 
     function attachFile(filePath: string) {
@@ -932,7 +1074,7 @@ Singleton {
     }
 
     function regenerate(messageIndex) {
-        if (messageIndex < 0 || messageIndex >= messageIDs.length) return;
+        if (requester.running || messageIndex < 0 || messageIndex >= messageIDs.length) return;
         const id = root.messageIDs[messageIndex];
         const message = root.messageByID[id];
         if (message.role !== "assistant") return;
@@ -1076,8 +1218,8 @@ Singleton {
 	            requester.queueContinuation();
 	        } else if (name === "switch_to_search_mode") {
 	            const modelId = root.currentModelId;
-	            root.currentTool = "search"
-	            root.postResponseHook = () => { root.currentTool = "functions" }
+	            root.toolOverride = "search"
+	            root.postResponseHook = () => { root.toolOverride = "" }
 	            addFunctionOutputMessage(name, JSON.stringify({ "ok": true, "message": Translation.tr("Switched to search mode. Continue with the user's request.") }), message.functionCall)
 	            requester.queueContinuation();
 	        } else if (name === "get_shell_config") {

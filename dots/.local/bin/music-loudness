@@ -23,14 +23,22 @@ HOME=Path.home()
 RUNTIME=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'))
 STORE=Path(os.environ.get('XDG_STATE_HOME',HOME/'.local/state'))/'music-loudness'
 CONFIG=Path(os.environ.get('XDG_CONFIG_HOME',HOME/'.config'))/'music-loudness/config.json'
+MUSIC_EQ_CONFIG=Path(os.environ.get('XDG_CONFIG_HOME',HOME/'.config'))/'music-eq/config.json'
 SESSION=RUNTIME/'music-loudness-session.json'
 UNIT='music-loudness.service'
 GAIN='output:limiter:0:inputGain'
-DEFAULT={'enabled':False,'step_db':1.0,'target_lufs':-16.0,'follow_presets':True,'selected_app':'exe:mpv',
+DEFAULT={'enabled':False,'step_db':1.0,'target_lufs':-16.0,'device_targets':{},'follow_presets':True,'selected_app':'exe:mpv',
          'auto_match':False,'auto_interval':30.0,'eden_default':False}
+MIN_TARGET_LUFS=-30.0
+MAX_TARGET_LUFS=-8.0
+CEILING_CREST_MARGIN=10.0
+AUTO_MAX_UP_DB=1.0
+AUTO_MAX_DOWN_DB=3.0
 GRAPH_KEY='audioconvert.filter-graph.778'
 GAIN_KEY='music_loudness_gain:Mult'
 BACKEND='app-stream-v2'
+EDEN_DEFAULT_DB=12.0
+EDEN_DEFAULT_GAIN=10**(EDEN_DEFAULT_DB/20)
 
 
 def read(path,default=None):
@@ -49,7 +57,74 @@ def write(path,data):
         if os.path.exists(name):os.unlink(name)
 
 
-def config():return DEFAULT|read(CONFIG)
+def config():
+    merged=DEFAULT|read(CONFIG)
+    raw_targets=merged.get('device_targets')
+    merged['device_targets']=dict(raw_targets) if isinstance(raw_targets,dict) else {}
+    return merged
+
+
+def normalize_sink_id(node_name):
+    return re.sub(r'\.(analog|digital|iec958|hdmi|pro-output)[^.]*$','',str(node_name or ''))
+
+
+def output_device(data,destination_serials=None):
+    sinks=[x for x in data if x.get('type','').endswith(':Node') and props(x).get('media.class')=='Audio/Sink' and props(x).get('node.name')!='easyeffects_sink']
+    if not sinks:return {'id':'','name':'','sink':''}
+    by_id={x['id']:x for x in sinks}
+    chosen=None
+    if destination_serials:
+        wanted=set(str(s) for s in destination_serials)
+        chosen=next((x for x in sinks if str(props(x).get('object.serial')) in wanted),None)
+    if chosen is None:
+        ee_out=next((x['id'] for x in data if x.get('type','').endswith(':Node') and props(x).get('node.name')=='ee_soe_output_level'),None)
+        if ee_out is not None:
+            for x in data:
+                if x.get('type','').endswith(':Link') and x.get('info',{}).get('state') in ('active','paused','init') and x['info'].get('output-node-id')==ee_out:
+                    target_node=by_id.get(x['info'].get('input-node-id'))
+                    if target_node is not None:chosen=target_node;break
+    if chosen is None:
+        default_name=''
+        for obj in data:
+            if not obj.get('type','').endswith(':Metadata') or obj.get('props',{}).get('metadata.name')!='default':continue
+            meta={m.get('key'):m.get('value') for m in obj.get('metadata',[])}
+            for key in ('default.audio.sink','default.configured.audio.sink'):
+                val=meta.get(key)
+                if isinstance(val,dict) and val.get('name') and val['name']!='easyeffects_sink':
+                    default_name=str(val['name']);break
+            if default_name:break
+        if default_name:
+            chosen=next((x for x in sinks if props(x).get('node.name')==default_name),None)
+    if chosen is None:
+        return {'id':'','name':'','sink':''}
+    p=props(chosen)
+    node_name=str(p.get('node.name') or '')
+    eq_cfg=read(MUSIC_EQ_CONFIG,{})
+    for dev in eq_cfg.get('devices',[]) if isinstance(eq_cfg,dict) else []:
+        if not isinstance(dev,dict):continue
+        prefixes=dev.get('match_prefixes') or []
+        if any(isinstance(pref,str) and pref and node_name.startswith(pref) for pref in prefixes):
+            return {'id':str(dev.get('id') or normalize_sink_id(node_name)),
+                    'name':str(dev.get('name') or p.get('node.description') or node_name),
+                    'sink':node_name}
+    return {'id':normalize_sink_id(node_name),
+            'name':str(p.get('node.description') or p.get('node.nick') or p.get('alsa.card_name') or node_name),
+            'sink':node_name}
+
+
+def target_for_device(cfg,device_id=''):
+    targets=cfg.get('device_targets') if isinstance(cfg.get('device_targets'),dict) else {}
+    if device_id and device_id in targets:
+        try:return number(targets[device_id])
+        except (TypeError,ValueError):pass
+    return number(cfg.get('target_lufs',DEFAULT['target_lufs']))
+
+
+def effective_target(target,ceiling):
+    target,ceiling=map(number,(target,ceiling))
+    cap=round(ceiling-CEILING_CREST_MARGIN,1)
+    if target>cap:return cap,True
+    return target,False
 
 
 def number(value):
@@ -259,8 +334,10 @@ def inspect(allow_paused=None,data=None,app_id=None,stream_serial=None):
     if ceiling>0:raise RuntimeError('The limiter output is above full scale · review its output gain')
     again,owner_after=exchange('get_last_loaded_preset:output')
     if again!=preset or owner_after!=owner:raise RuntimeError('The preset changed; try again')
+    device=output_device(data,graph['destinations'])
     return dict(graph,preset=preset,ee=owner,track=track,app=app['id'],app_name=app['name'],streams=app['streams'],
-                gain=number(values['inputGain']),limiter=values,ceiling=ceiling,graph=data)
+                gain=number(values['inputGain']),limiter=values,ceiling=ceiling,
+                output_device_id=device['id'],output_device_name=device['name'],graph=data)
 
 
 def stream_identity(stream):return {k:stream[k] for k in ('serial','process','channels')}
@@ -405,14 +482,18 @@ def is_eden(stream):
 
 def has_default(records,cookie,stream):
     item=records.get(stream['serial'],{})
+    gain=stream['params'].get(GAIN_KEY,-1)
     return (item.get('cookie')==cookie and item.get('stream')==stream_identity(stream)
-            and item.get('default') and close(stream['params'].get(GAIN_KEY,-1),10**0.5))
+            and item.get('default') and (close(gain,EDEN_DEFAULT_GAIN)
+            or ('db' not in item and close(gain,10**0.5))))
 
 
 def current_db(state,snapshot):
     if owned(state,snapshot):return state['db']
     records=read(eden_receipt())
-    if snapshot['streams'] and all(has_default(records,snapshot['cookie'],s) for s in snapshot['streams']):return 10
+    if snapshot['streams'] and all(has_default(records,snapshot['cookie'],s) for s in snapshot['streams']):
+        gain=snapshot['streams'][0]['params'][GAIN_KEY]
+        return round(20*math.log10(number(gain)),2)
     return 0
 
 
@@ -468,8 +549,17 @@ def update_eden_defaults():
                         records[key]=item
                         continue
                     if has_default(saved,cookie,stream):
+                        # Upgrade only the old +10 dB default this worker actually owns.
+                        if not close(stream['params'][GAIN_KEY],EDEN_DEFAULT_GAIN):
+                            try:inspect(data=data,app_id=app['id'],stream_serial=key)
+                            except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):
+                                records[key]=item
+                                retry=True
+                                continue
+                            set_stream(stream,cookie,[GAIN_KEY,EDEN_DEFAULT_GAIN])
+                            wait_gain(stream,cookie,EDEN_DEFAULT_GAIN)
                         if item.get('pending'):finish_eden_startup(stream,cookie)
-                        records[key]={k:v for k,v in item.items() if k!='pending'}
+                        records[key]={k:v for k,v in item.items() if k!='pending'}|{'db':EDEN_DEFAULT_DB}
                         continue
                 if not stream['running']:
                     retry=True
@@ -482,12 +572,12 @@ def update_eden_defaults():
                     retry=True
                     continue
                 # Persist before installation for recovery after interruption.
-                item={'cookie':cookie,'stream':stream_identity(stream),'default':True}
+                item={'cookie':cookie,'stream':stream_identity(stream),'default':True,'db':EDEN_DEFAULT_DB}
                 key=stream['serial']
                 saved[key]=dict(item,pending=True)
                 write(eden_receipt(),saved)
-                set_stream(stream,cookie,[GRAPH_KEY,gain_graph(10**0.5,stream['channels'])])
-                wait_gain(stream,cookie,10**0.5)
+                set_stream(stream,cookie,[GRAPH_KEY,gain_graph(EDEN_DEFAULT_GAIN,stream['channels'])])
+                wait_gain(stream,cookie,EDEN_DEFAULT_GAIN)
                 finish_eden_startup(stream,cookie)
                 records[key]=item
         if saved!=records:write(eden_receipt(),records)
@@ -572,26 +662,34 @@ def adjust(step):
     return result
 
 
-def recommendation(lufs,peak,target,ceiling):
-    lufs,peak,target,ceiling=map(number,(lufs,peak,target,ceiling))
+def recommendation(lufs,peak,target,ceiling,db=0.0):
+    lufs,peak,target,ceiling,db=map(number,(lufs,peak,target,ceiling,db))
     if peak < -65 or lufs < -60:raise RuntimeError('The section is too quiet to measure reliably')
-    desired=max(0.0,target-lufs)
-    headroom=max(0.0,ceiling-0.5-peak)
-    return round(min(desired,headroom),2), desired>headroom+0.1
+    goal,_=effective_target(target,ceiling)
+    desired=goal-lufs
+    if desired>=0:
+        headroom=max(0.0,ceiling-0.5-peak)
+        max_boost=max(0.0,20.0-db)
+        return round(min(desired,headroom,max_boost),2), desired>headroom+0.1
+    min_cut=min(0.0,-12.0-db)
+    return round(max(desired,min_cut),2), False
 
 
 def auto_recommendation(lufs,peak,target,ceiling,db):
     lufs,peak,target,ceiling,db=map(number,(lufs,peak,target,ceiling,db))
     # Do not lift fades/noise, chase sub-LU fluctuations, or build up unlimited gain.
     if lufs < -40 or peak < -55:raise RuntimeError('Waiting for a clear section of playback')
-    error=target-lufs
+    goal,_=effective_target(target,ceiling)
+    error=goal-lufs
+    # Sparse intros with huge peak-to-average gaps can ambush the chorus if boosted early.
+    if error>=1.0 and (peak-lufs)>20.0 and lufs<-24.0:
+        raise RuntimeError('Waiting for the main section of the song')
     if abs(error)<1:return db,False
-    delta=max(-1.0,min(1.0,error))
-    if delta>0:
-        delta=min(delta,max(0.0,ceiling-0.5-peak),max(0.0,6.0-db))
-    else:
-        delta=max(delta,min(0.0,-12.0-db))
-    return round(db+delta,2), error>delta+0.1
+    if error>0:
+        delta=min(AUTO_MAX_UP_DB,error,max(0.0,ceiling-0.5-peak),max(0.0,6.0-db))
+        return round(db+delta,2), error>delta+0.1
+    delta=max(-AUTO_MAX_DOWN_DB,error,min(0.0,-12.0-db))
+    return round(db+delta,2), False
 
 
 def meter_background(snapshot,allow_silent=False):
@@ -706,16 +804,28 @@ def match(automatic=False):
             if state.get('operation')!=token or not meter_scope_matches(snapshot,now,automatic) or (automatic and now.get('foreign_nodes',[])!=measured.get('silent_background',[])):
                 raise RuntimeError('Sound changed; the measured result was not applied')
             db=current_db(state,now)
+            cfg=config()
+            active_target=target_for_device(cfg,now.get('output_device_id',''))
+            goal,capped=effective_target(active_target,now['ceiling'])
             if automatic:
-                db,limited=auto_recommendation(measured['lufs'],measured['true_peak_dbtp'],config()['target_lufs'],snapshot['ceiling'],db)
+                new_db,limited=auto_recommendation(measured['lufs'],measured['true_peak_dbtp'],active_target,now['ceiling'],db)
+                needs_followup=(goal-measured['lufs'])<-(AUTO_MAX_DOWN_DB+1.0) and new_db<db
+                db=new_db
             else:
-                extra,limited=recommendation(measured['lufs'],measured['true_peak_dbtp'],config()['target_lufs'],snapshot['ceiling'])
-                db=number(db)+extra
+                extra,limited=recommendation(measured['lufs'],measured['true_peak_dbtp'],active_target,now['ceiling'],db)
+                needs_followup=False
+                db=round(number(db)+extra,2)
             state=apply_extra(now,state,db)
             state.pop('meter',None)
-            message=('Auto match · '+format(db,'+.1f')+' dB' if automatic else
-                     ('Matched measured section' if not limited else 'Boost uses the section’s available headroom'))
-            state.update(automatic=False,measurement=dict(measured,scope=compact(now)),message=message,auto_message=message if automatic else '')
+            if automatic:
+                suffix=' (preset cap '+format(goal,'.1f')+' LUFS)' if capped else ''
+                message='Auto match · '+format(db,'+.1f')+' dB'+suffix
+            else:
+                if limited:message='Boost uses the section’s available headroom'
+                elif db<0:message='Trimmed loud section to '+format(goal,'.1f')+' LUFS'
+                else:message='Matched measured section'
+            state.update(automatic=False,measurement=dict(measured,scope=compact(now)),message=message,
+                         auto_message=message if automatic else '',auto_followup=needs_followup)
             write(SESSION,state)
             return state
     except Exception:
@@ -775,14 +885,17 @@ def set_auto_match(value):
 
 def auto_attempt():
     """One bounded section check; shared operation receipts arbitrate manual actions."""
-    if not config()['auto_match'] or read(SESSION).get('measuring'):return
-    try:match(automatic=True)
+    if not config()['auto_match'] or read(SESSION).get('measuring'):return False
+    try:
+        result=match(automatic=True)
+        return bool(result.get('auto_followup'))
     except Exception as e:
         with lock():
             state=read(SESSION)
             if config()['auto_match'] and not state.get('measuring'):
                 state['auto_message']='Auto match waiting · '+str(e)
                 write(SESSION,state)
+        return False
 
 
 def serve():
@@ -797,6 +910,7 @@ def serve():
         # Allow the starting CLI transaction to finish writing its receipt.
         time.sleep(.4)
         next_auto=0.0
+        last_owned=False
         listener=None
         retry_eden=True
         try:
@@ -805,6 +919,10 @@ def serve():
                 automatic=cfg['enabled'] and cfg['auto_match']
                 eden=cfg['enabled'] and cfg['eden_default']
                 if not active and not automatic and not eden:break
+                # When a song/route reset drops owned gain, check the new song quickly instead of waiting the full interval.
+                if last_owned and not active and automatic:
+                    next_auto=min(next_auto,time.monotonic()+4.0)
+                last_owned=bool(active)
                 if eden:
                     if listener is None or listener.poll() is not None:
                         if listener:listener.stdout.close()
@@ -820,8 +938,9 @@ def serve():
                 elif listener is not None:
                     listener.terminate();listener.wait();listener.stdout.close();listener=None
                 if automatic and not stopping and time.monotonic()>=next_auto:
-                    next_auto=time.monotonic()+max(15.0,number(cfg['auto_interval']))
-                    auto_attempt()
+                    followup=auto_attempt()
+                    interval=max(15.0,number(cfg['auto_interval']))
+                    next_auto=time.monotonic()+(min(8.0,interval) if followup else interval)
                 # Retain the existing ownership guard while gain is applied;
                 # an idle automatic watcher only reads its config every five seconds.
                 delay=.5 if read(SESSION).get('owned') or read(SESSION).get('measuring') else (2.0 if eden else 5.0)
@@ -840,16 +959,31 @@ def serve():
 
 def status():
     cfg=config();state=read(SESSION)
-    result={'enabled':cfg['enabled'],'step_db':cfg['step_db'],'target_lufs':cfg['target_lufs'],'follow_presets':cfg['follow_presets'],
-            'eden_default':cfg['eden_default'],'auto_match':cfg['auto_match'],'auto_interval':cfg['auto_interval'],'auto_message':state.get('auto_message',''),
+    base_target=number(cfg['target_lufs'])
+    result={'enabled':cfg['enabled'],'step_db':cfg['step_db'],'target_lufs':base_target,'default_target_lufs':base_target,
+            'effective_target_lufs':base_target,'ceiling_capped':False,'ceiling':0.0,
+            'output_device_id':'','output_device_name':'','device_targets':cfg['device_targets'],
+            'follow_presets':cfg['follow_presets'],'eden_default':cfg['eden_default'],
+            'auto_match':cfg['auto_match'],'auto_interval':cfg['auto_interval'],'auto_message':state.get('auto_message',''),
             'active':False,'ready':False,'match_ready':False,'match_message':'','apps':[],'selected_app':cfg['selected_app'],
             'db':0,'title':'Pick a playback app','preset':'','message':state.get('message','Ready for music'),'measuring':state.get('measuring',False),'measurement':None}
     if not cfg['enabled']:result['message']='Off';return result
     try:
         data=pw_dump();apps=playback_apps(data)
+        device=output_device(data)
+        active_target=target_for_device(cfg,device['id'])
+        result.update(output_device_id=device['id'],output_device_name=device['name'],
+                      target_lufs=active_target,effective_target_lufs=active_target)
         result['apps']=[{'id':a['id'],'name':a['name'],'playing':any(x['running'] for x in a['streams'])} for a in apps]
         snapshot=inspect(data=data)
-        result.update(ready=snapshot['track']['status']=='Playing',title=snapshot['track']['title'],preset=snapshot['preset'],ceiling=snapshot['ceiling'],app_name=snapshot['app_name'])
+        dev_id=snapshot.get('output_device_id') or device['id']
+        dev_name=snapshot.get('output_device_name') or device['name']
+        active_target=target_for_device(cfg,dev_id)
+        eff_target,capped=effective_target(active_target,snapshot['ceiling'])
+        result.update(ready=snapshot['track']['status']=='Playing',title=snapshot['track']['title'],preset=snapshot['preset'],
+                      ceiling=snapshot['ceiling'],app_name=snapshot['app_name'],
+                      output_device_id=dev_id,output_device_name=dev_name,
+                      target_lufs=active_target,effective_target_lufs=eff_target,ceiling_capped=capped)
         result['match_ready']=result['ready'] and not snapshot['foreign']
         result['match_message']='Pause other audio to match: '+', '.join(snapshot['foreign']) if snapshot['foreign'] else 'Measure this app through the current effects'
         measurement=state.get('measurement')
@@ -926,8 +1060,19 @@ def main():
             cfg['follow_presets']=args.value=='true'
         else:
             value=number(args.value)
-            if args.action=='step' and value<=0:raise ValueError('Choose a positive gain step')
-            cfg['target_lufs' if args.action=='target' else 'step_db']=value
+            if args.action=='step':
+                if value<=0:raise ValueError('Choose a positive gain step')
+                cfg['step_db']=value
+            else:
+                if not MIN_TARGET_LUFS<=value<=MAX_TARGET_LUFS:
+                    raise ValueError('Choose a target between −30 and −8 LUFS (more negative is quieter)')
+                device={'id':''}
+                try:device=output_device(pw_dump())
+                except Exception:pass
+                if device['id']:
+                    cfg['device_targets'][device['id']]=value
+                else:
+                    cfg['target_lufs']=value
         write(CONFIG,cfg)
     print(json.dumps(status(),ensure_ascii=False))
 

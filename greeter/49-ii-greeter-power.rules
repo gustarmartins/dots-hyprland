@@ -1,0 +1,14 @@
+// Allow the greetd greeter user to sleep, reboot, or shut down from the login screen,
+// including when a lingering/SSH background user session exists.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "greeter" && (
+        action.id === "org.freedesktop.login1.power-off" ||
+        action.id === "org.freedesktop.login1.power-off-multiple-sessions" ||
+        action.id === "org.freedesktop.login1.reboot" ||
+        action.id === "org.freedesktop.login1.reboot-multiple-sessions" ||
+        action.id === "org.freedesktop.login1.suspend" ||
+        action.id === "org.freedesktop.login1.suspend-multiple-sessions"
+    )) {
+        return polkit.Result.YES;
+    }
+});

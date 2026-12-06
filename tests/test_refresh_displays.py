@@ -128,7 +128,26 @@ class DisplayRecovery(unittest.TestCase):
         runtime.mkdir()
         config = self.home / '.config/hypr'
         config.mkdir(parents=True)
-        shutil.copy2(ROOT / 'dots/.config/hypr/monitors.lua', config / 'monitors.lua')
+        (config / 'monitors.lua').write_text('''local ok, policies = pcall(dofile, os.getenv("HOME") .. "/.config/hypr/vrr-policies.lua")
+policies = ok and policies or {monitors={}}
+local function profile(output, position, vrr)
+    return {
+        output = output, mode = "1920x1080@144.0", position = position,
+        scale = 1.0, transform = 0, bitdepth = 8, cm = "srgb",
+        vrr = policies.monitors[output] and policies.monitors[output].policy or vrr,
+    }
+end
+local monitors = {
+    primary = profile("desc:Generic DisplayA 0001", "0x0", -1),
+    secondary = profile("HDMI-A-1", "1920x500", 0),
+}
+monitors.primary_recovery = {}
+for k, v in pairs(monitors.primary) do monitors.primary_recovery[k] = v end
+monitors.primary_recovery.output = "DP-1"
+hl.monitor(monitors.primary)
+hl.monitor(monitors.secondary)
+return monitors
+''')
         shutil.copy2(ROOT / 'dots/.local/bin/vrrctl', bindir / 'vrrctl')
         self.command = bindir / 'refresh-displays'
         # Redirect only the sysfs boundary; all production shell/Lua logic runs.
@@ -145,8 +164,8 @@ class DisplayRecovery(unittest.TestCase):
             monitors.append(dict(name=name, width=1920, height=1080, refreshRate=144.001,
                                  x=x, y=y, scale=1, transform=0, colorManagementPreset='srgb',
                                  currentFormat='XRGB8888', disabled=False, dpmsStatus=True, vrr=vrr,
-                                 description='AOC 27G2G4 0x00000A71' if name == 'DP-1' else 'ARZOPA serial',
-                                 model='27G2G4' if name == 'DP-1' else 'ARZOPA',
+                                 description='Generic DisplayA 0001' if name == 'DP-1' else r'Portable Panel 5=\x9d\x16%\xf9`S0001',
+                                 model='DisplayA' if name == 'DP-1' else 'PortableB',
                                  sdrBrightness=.87, sdrSaturation=1))
         self.statefile.write_text(json.dumps(dict(
             monitors=monitors, time=0, events=[], applied=[], vrr_updates=[], global_vrr=2,
@@ -326,7 +345,7 @@ class DisplayRecovery(unittest.TestCase):
     def test_wake_reconciles_vrr_only_change_and_preserves_peer_brightness_and_files(self):
         config = self.home / '.config/hypr'
         policy = config / 'vrr-policies.lua'
-        policy.write_text('return {global=2,monitors={["desc:AOC 27G2G4 0x00000A71"]={policy=1}}}')
+        policy.write_text('return {global=2,monitors={["desc:Generic DisplayA 0001"]={policy=1}}}')
         settings = config / 'vrr.json'
         settings.write_text('{"global":2,"monitors":{}}\n')
         before = {f: f.read_bytes() for f in (policy, settings)}

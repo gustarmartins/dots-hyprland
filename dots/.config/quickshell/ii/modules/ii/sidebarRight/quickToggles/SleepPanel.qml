@@ -14,6 +14,20 @@ Item {
     property bool watching: false
     readonly property bool pollingVisible: visible && (Window.window?.visible ?? false)
 
+    readonly property var lidAcChoices: [
+        { value: "ignore", label: "AC: Stay awake" },
+        { value: "suspend", label: "AC: Sleep" },
+        { value: "suspend-then-hibernate", label: "AC: Sleep→Hib" },
+        { value: "hibernate", label: "AC: Hibernate" }
+    ]
+
+    readonly property var lidBatteryChoices: [
+        { value: "ignore", label: "Bat: Stay awake" },
+        { value: "suspend", label: "Bat: Sleep" },
+        { value: "suspend-then-hibernate", label: "Bat: Sleep→Hib" },
+        { value: "hibernate", label: "Bat: Hibernate" }
+    ]
+
     function watch() {
         if (watching === pollingVisible) return;
         watching = pollingVisible;
@@ -124,14 +138,11 @@ Item {
                 objectName: "sleepLidAcPicker"
                 Layout.fillWidth: true
                 enabled: Idle.ready && !Idle.busy
-                model: [
-                    { value: "ignore", label: "AC: Stay awake" },
-                    { value: "suspend", label: "AC: Sleep" }
-                ]
+                model: root.lidAcChoices
                 textRole: "label"
                 valueRole: "value"
-                currentIndex: Idle.lidOnAc === "suspend" ? 1 : 0
-                onActivated: index => Idle.setLidOnAc(index === 1 ? "suspend" : "ignore")
+                currentIndex: Math.max(0, root.lidAcChoices.findIndex(m => m.value === Idle.lidOnAc))
+                onActivated: index => Idle.setLidOnAc(root.lidAcChoices[index].value)
                 Accessible.name: "Lid close action when plugged in"
             }
             StyledComboBox {
@@ -139,14 +150,11 @@ Item {
                 objectName: "sleepLidBatteryPicker"
                 Layout.fillWidth: true
                 enabled: Idle.ready && !Idle.busy
-                model: [
-                    { value: "ignore", label: "Bat: Stay awake" },
-                    { value: "suspend", label: "Bat: Sleep" }
-                ]
+                model: root.lidBatteryChoices
                 textRole: "label"
                 valueRole: "value"
-                currentIndex: Idle.lidOnBattery === "suspend" ? 1 : 0
-                onActivated: index => Idle.setLidOnBattery(index === 1 ? "suspend" : "ignore")
+                currentIndex: Math.max(0, root.lidBatteryChoices.findIndex(m => m.value === Idle.lidOnBattery))
+                onActivated: index => Idle.setLidOnBattery(root.lidBatteryChoices[index].value)
                 Accessible.name: "Lid close action on battery"
             }
         }
@@ -161,15 +169,16 @@ Item {
                 : Idle.inhibit
                     ? "Keep awake active · blocking idle, sleep" + (Idle.hasBattery ? " & lid switch" : "")
                     : (Idle.onAc ? "Plugged in" : "On battery")
-                        + " · Auto-sleep: " + Idle.formatMinutes(Idle.effectiveSleepMinutes)
-                        + (Idle.hasBattery ? " · Lid: " + (Idle.effectiveLidAction === "ignore" ? "Stay awake" : "Sleep") : ""))
+                        + " · " + Idle.formatMinutes(Idle.effectiveSleepMinutes)
+                        + (Idle.effectiveSleepMinutes > 0 ? " (" + Idle.actionLabel(Idle.effectiveSleepAction) + ")" : "")
+                        + (Idle.hasBattery ? " · Lid: " + Idle.actionLabel(Idle.effectiveLidAction) : ""))
         }
 
         StyledText {
             Layout.fillWidth: true
             font.pixelSize: 10
             color: Appearance.m3colors.m3onSurfaceVariant
-            text: "Changes save immediately and sync logind + hypridle."
+            text: "Open Super+I → Lock & power for Sleep Doctor, repairs & wakeups."
         }
 
         Item { Layout.fillHeight: true }

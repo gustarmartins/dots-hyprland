@@ -1,4 +1,5 @@
 import QtQuick
+import "Gemini4.js" as Gemini4
 import qs.modules.common.functions as CF
 
 ApiStrategy {
@@ -11,9 +12,7 @@ ApiStrategy {
     property bool isReasoning: false
     
     function buildEndpoint(model: AiModel): string {
-        const separator = model.endpoint.includes("?") ? "&" : "?";
-        const result = model.endpoint + `${separator}key=\$\{${root.apiKeyEnvVarName}\}`;
-        return result;
+        return model.endpoint;
     }
 
     function buildRequestData(model: AiModel, messages, systemPrompt: string, temperature: real, tools: list<var>, filePath: string) {
@@ -23,6 +22,11 @@ ApiStrategy {
             const message = messages[i];
             const geminiApiRoleName = (message.role === "assistant") ? "model" : message.role;
 
+            // Reuse signed model parts and manually supplied function results verbatim.
+            if (message.providerParts?.length && (message.role === "assistant" || message.role === "user")) {
+                contents.push({role: geminiApiRoleName, parts: message.providerParts});
+                continue;
+            }
             // 1. Tool result message (user role responding to a previous functionCall)
             if (message.role === "user" && message.functionName && message.functionName.length > 0) {
                 let responseContent = (message.functionResponse !== undefined && message.functionResponse !== null && message.functionResponse.length > 0)
@@ -171,8 +175,7 @@ ApiStrategy {
     }
 
     function buildAuthorizationHeader(apiKeyEnvVarName: string): string {
-        // Gemini doesn't use Authorization header, key is in URL
-        return "";
+        return `-H "x-goog-api-key: \$${apiKeyEnvVarName}"`;
     }
 
     function parseResponseLine(line, message) {
@@ -216,9 +219,7 @@ ApiStrategy {
 
             // Uploaded file
             if (dataJson.uploadedFile) {
-                message.fileUri = dataJson.uploadedFile.uri;
-                message.fileMimeType = dataJson.uploadedFile.mimeType;
-                return {};
+                return {uploadedFile: dataJson.uploadedFile};
             }
 
             // Error response handling
@@ -234,19 +235,27 @@ ApiStrategy {
                 return { finished: true };
             }
 
-            // No candidates?
-            if (!dataJson.candidates || dataJson.candidates.length === 0) return {};
-            
-            const candidate = dataJson.candidates[0];
-            if (candidate?.finishReason) {
-                finished = true;
+            const usage = dataJson.usageMetadata;
+            const tokenUsage = usage ? {
+                input: usage.promptTokenCount ?? 0, output: usage.candidatesTokenCount ?? 0,
+                thoughts: usage.thoughtsTokenCount ?? 0, cached: usage.cachedContentTokenCount ?? 0,
+                total: usage.totalTokenCount ?? -1
+            } : undefined;
+            const candidate = dataJson.candidates?.[0];
+            const reason = dataJson.promptFeedback?.blockReason || candidate?.finishReason;
+            finished = !!reason;
+            if (reason && reason !== "STOP") {
+                const detail = "\n\nGemini · " + reason + (candidate?.finishMessage ? " · " + candidate.finishMessage : "");
+                message.content += detail;
+                message.rawContent += detail;
             }
-            
-            const parts = candidate?.content?.parts ?? [];
+            if (!candidate) return {tokenUsage, finished};
+            const parts = candidate.content?.parts ?? [];
+            if (parts.length) message.providerParts = (message.providerParts || []).concat(parts);
 
             // Function call handling
             const functionCallPart = parts.find(part => part.functionCall);
-            if (functionCallPart) {
+            if (functionCallPart && !Gemini4.supports(message.model)) {
                 const fc = functionCallPart.functionCall;
                 const sig = functionCallPart.thoughtSignature || functionCallPart.thought_signature || candidate?.thoughtSignature || candidate?.thought_signature || "";
                 const call = {
@@ -263,13 +272,15 @@ ApiStrategy {
                     message.rawContent += "\n\n</think>\n\n";
                     message.content += "\n\n</think>\n\n";
                 }
-                return { functionCall: call, finished: finished };
+                return { functionCall: call, tokenUsage, finished };
             }
 
             // Normal text & reasoning response
             let newResponseText = "";
             let newThoughtText = "";
             parts.forEach(part => {
+                if (part.executableCode) newResponseText += "\n\n```" + (part.executableCode.language || "").toLowerCase() + "\n" + (part.executableCode.code || "") + "\n```\n";
+                if (part.codeExecutionResult) newResponseText += "\n\n```text\n" + (part.codeExecutionResult.output || part.codeExecutionResult.outcome || "") + "\n```\n";
                 if (part.text === undefined || part.text === null) return;
                 if (part.thought) {
                     newThoughtText += part.text;
@@ -305,8 +316,8 @@ ApiStrategy {
             // Grounding annotations and metadata
             const annotationSources = candidate?.groundingMetadata?.groundingChunks?.map(chunk => ({
                 "type": "url_citation",
-                "text": chunk?.web?.title,
-                "url": chunk?.web?.uri,
+                "text": (chunk.web || chunk.maps || chunk.retrievedContext)?.title,
+                "url": (chunk.web || chunk.maps || chunk.retrievedContext)?.uri,
             })) ?? [];
 
             const annotations = candidate?.groundingMetadata?.groundingSupports?.map(citation => ({
@@ -324,18 +335,7 @@ ApiStrategy {
                 message.searchQueries = candidate.groundingMetadata.webSearchQueries;
             }
 
-            // Usage metadata
-            if (dataJson.usageMetadata) {
-                return {
-                    tokenUsage: {
-                        input: dataJson.usageMetadata.promptTokenCount ?? -1,
-                        output: dataJson.usageMetadata.candidatesTokenCount ?? -1,
-                        total: dataJson.usageMetadata.totalTokenCount ?? -1
-                    },
-                    finished: finished
-                };
-            }
-            
+            return {tokenUsage, finished};
         } catch (e) {
             console.log("[AI] Gemini: Could not parse buffer: ", e);
             message.rawContent += buffer;

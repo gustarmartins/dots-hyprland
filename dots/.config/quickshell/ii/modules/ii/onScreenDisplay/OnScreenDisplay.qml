@@ -110,18 +110,15 @@ Scope {
             id: osdRoot
             color: "transparent"
 
-            Connections {
-                target: root
-                function onFocusedScreenChanged() {
-                    osdRoot.screen = root.focusedScreen;
-                }
-            }
+            screen: root.focusedScreen ?? null
+            readonly property string edge: BarPlacement.anchorFor(screen)
+            readonly property bool onBottom: edge === "bottom" || edge === "right"
 
             WlrLayershell.namespace: "quickshell:onScreenDisplay"
             WlrLayershell.layer: WlrLayer.Overlay
             anchors {
-                top: !Config.options.bar.bottom
-                bottom: Config.options.bar.bottom
+                top: !osdRoot.onBottom
+                bottom: osdRoot.onBottom
             }
             mask: Region {
                 id: osdRegion

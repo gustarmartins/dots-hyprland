@@ -15,9 +15,9 @@ vrr = importlib.util.module_from_spec(spec)
 loader.exec_module(vrr)
 
 
-def monitor(name='DP-1', model='27G2G4'):
-    return dict(name=name, description='AOC 27G2G4 serial' if name == 'DP-1' else 'ARZOPA serial',
-                model=model, make='AOC', width=1920, height=1080, refreshRate=60.0,
+def monitor(name='DP-1', model='DisplayA'):
+    return dict(name=name, description='Generic DisplayA 0001' if name == 'DP-1' else r'Portable Panel 5=\x9d\x16%\xf9`S0001',
+                model=model, make='Generic', width=1920, height=1080, refreshRate=60.0,
                 x=0 if name == 'DP-1' else 1920, y=0, scale=1, transform=0,
                 currentFormat='XRGB8888', colorManagementPreset='srgb', sdrBrightness=1,
                 sdrSaturation=1, vrr=False, hardwareDetails={'vrrCapable': True})
@@ -29,7 +29,7 @@ class Policies(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.patches = [patch.object(vrr, 'STATE', self.root / 'vrr.json'),
                         patch.object(vrr, 'GENERATED', self.root / 'vrr-policies.lua'),
-                        patch.object(vrr, 'current', return_value=[monitor(), monitor('HDMI-A-1', 'ARZOPA')]),
+                        patch.object(vrr, 'current', return_value=[monitor(), monitor('HDMI-A-1', 'PortableB')]),
                         patch.object(vrr, 'status', return_value={'monitors': []})]
         for p in self.patches:
             p.start()
@@ -49,7 +49,7 @@ class Policies(unittest.TestCase):
             vrr.set_policy('global', -1)
         self.assertFalse(vrr.STATE.exists())
 
-    def test_arzopa_policy_matches_its_canonical_restore_profile(self):
+    def test_noisy_edid_policy_uses_connector_selector(self):
         with patch.object(vrr, 'apply'):
             vrr.set_policy('HDMI-A-1', 0)
         self.assertIn('HDMI-A-1', json.loads(vrr.STATE.read_text())['monitors'])
@@ -58,13 +58,15 @@ class Policies(unittest.TestCase):
         with patch.object(vrr, 'apply') as apply:
             vrr.set_policy('DP-1', 2)
         data = json.loads(vrr.STATE.read_text())
-        entry = data['monitors']['desc:AOC 27G2G4 serial']
+        entry = data['monitors']['desc:Generic DisplayA 0001']
         self.assertEqual(entry['policy'], 2)
         self.assertEqual(entry['profile']['mode'], '1920x1080@60.000000')
         self.assertEqual(len(apply.call_args.args[1]), 1)
         self.assertEqual(apply.call_args.args[1][0]['name'], 'DP-1')
 
     def test_global_changes_only_inheriting_outputs(self):
+        with patch.object(vrr, 'apply'):
+            vrr.set_policy('HDMI-A-1', 0)
         with patch.object(vrr, 'apply') as apply:
             vrr.set_policy('global', 0)
         self.assertEqual([m['name'] for m in apply.call_args.args[1]], ['DP-1'])
@@ -102,14 +104,12 @@ class Policies(unittest.TestCase):
         self.assertEqual(len(commands), 2)
         self.assertIn('["sdrbrightness"]=1', commands[1])
 
-    def test_arzopa_8bit_srgb_snapshot_disables_auto_hdr_and_wcg(self):
-        arzopa = monitor('HDMI-A-1', 'ARZOPA')
-        snap = vrr.snapshot(arzopa)
-        self.assertEqual(snap['supports_hdr'], -1)
-        self.assertEqual(snap['supports_wide_color'], -1)
-        self.assertNotIn('supports_hdr', vrr.snapshot(monitor('DP-1', '27G2G4')))
-        arzopa_10b = dict(arzopa, currentFormat='XRGB2101010')
-        self.assertNotIn('supports_hdr', vrr.snapshot(arzopa_10b))
+    def test_clean_and_noisy_edid_snapshots(self):
+        clean_mon = monitor('DP-1', 'DisplayA')
+        noisy_mon = monitor('HDMI-A-1', 'PortableB')
+        self.assertEqual(vrr.snapshot(clean_mon)['output'], 'desc:Generic DisplayA 0001')
+        self.assertEqual(vrr.snapshot(noisy_mon)['output'], 'HDMI-A-1')
+        self.assertEqual(vrr.snapshot(dict(noisy_mon, currentFormat='XRGB2101010'))['bitdepth'], 10)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,6 @@
 import qs.modules.common.models.quickToggles
 
-AndroidQuickToggleButton {
+AndroidMemoryActionButton {
+    actionIds: ["drop-caches"]
     toggleModel: MemoryDropCachesToggle {}
 }

@@ -64,7 +64,7 @@ class KittyFontMonitorTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         res = self.run_helper(
             'set', '--enabled', 'true', '--default', '9.5',
-            '--monitor', 'desc:AOC 27G2G4 0x00000A71=9.5',
+            '--monitor', 'desc:Generic DisplayA 0001=9.5',
             '--monitor', 'HDMI-A-1=11.5',
             '--json',
         )
@@ -83,23 +83,70 @@ class KittyFontMonitorTests(unittest.TestCase):
 
     def test_monitor_selectors_and_metrics(self):
         mod = load_module()
-        aoc = {'name': 'DP-1', 'make': 'AOC', 'model': '27G2G4',
-               'description': 'AOC 27G2G4 0x00000A71',
-               'width': 1920, 'height': 1080, 'physicalWidth': 600, 'physicalHeight': 340}
-        arzopa = {'name': 'HDMI-A-1', 'make': 'GWD', 'model': 'ARZOPA',
-                  'description': r'GWD ARZOPA 5=\x9d\x16%\xf9`S0001',
-                  'width': 1920, 'height': 1080, 'physicalWidth': 360, 'physicalHeight': 200}
-        self.assertEqual(mod.monitor_selector(aoc), 'desc:AOC 27G2G4 0x00000A71')
-        self.assertEqual(mod.monitor_selector(arzopa), 'HDMI-A-1')
-        self.assertEqual(mod.monitor_metrics(aoc), (27.2, 81))
-        self.assertEqual(mod.monitor_metrics(arzopa), (16.2, 136))
+        primary = {'name': 'DP-1', 'make': 'Generic', 'model': 'DisplayA',
+                   'description': 'Generic DisplayA 0001',
+                   'width': 1920, 'height': 1080, 'physicalWidth': 600, 'physicalHeight': 340}
+        portable = {'name': 'HDMI-A-1', 'make': 'Generic', 'model': 'PortableB',
+                    'description': r'Generic PortableB 5=\x9d\x16%\xf9`S0001',
+                    'width': 1920, 'height': 1080, 'physicalWidth': 360, 'physicalHeight': 200}
+        self.assertEqual(mod.monitor_selector(primary), 'desc:Generic DisplayA 0001')
+        self.assertEqual(mod.monitor_selector(portable), 'HDMI-A-1')
+        self.assertEqual(mod.monitor_metrics(primary), (27.2, 81))
+        self.assertEqual(mod.monitor_metrics(portable), (16.2, 136))
 
         cfg = mod.normalize_config({
             'enabled': True, 'default_size': 9.5,
-            'monitors': {'desc:AOC 27G2G4 0x00000A71': 9.5, 'HDMI-A-1': 11.5},
+            'monitors': {'desc:Generic DisplayA 0001': 9.5, 'HDMI-A-1': 11.5},
         })
-        self.assertEqual(mod.effective_size_for_monitor(cfg, aoc, 11.0), 9.5)
-        self.assertEqual(mod.effective_size_for_monitor(cfg, arzopa, 11.0), 11.5)
+        self.assertEqual(mod.effective_size_for_monitor(cfg, primary, 11.0), 9.5)
+        self.assertEqual(mod.effective_size_for_monitor(cfg, portable, 11.0), 11.5)
+
+    def test_apply_live_matches_custom_class_kitty_by_verified_pid(self):
+        mod = load_module()
+        primary = {'id': 0, 'name': 'DP-1', 'make': 'Generic', 'model': 'DisplayA',
+                   'description': 'Generic DisplayA 0001'}
+        portable = {'id': 1, 'name': 'HDMI-A-1', 'make': 'Generic', 'model': 'PortableB',
+                    'description': r'Generic PortableB 5=\x9d\x16%\xf9`S0001'}
+        cfg = mod.normalize_config({
+            'enabled': True, 'default_size': 11.5,
+            'monitors': {'desc:Generic DisplayA 0001': 9.5, 'HDMI-A-1': 12.5},
+        })
+        fake_socks = {
+            1001: 'unix:@kitty-1001.sock',
+            1002: 'unix:@kitty-1002.sock',
+            1003: 'unix:@kitty-1003.sock',
+        }
+        fake_clients = [
+            {'pid': 1001, 'class': 'kitty', 'monitor': 0, 'focused': False},
+            {'pid': 1002, 'class': 'codex-clean-3159be720b7e004e4f1b', 'monitor': 0, 'focused': False},
+            {'pid': 1003, 'class': 'codex-clean-963212ab5fa84b043170', 'monitor': 1, 'focused': False},
+            {'pid': 9999, 'class': 'firefox', 'monitor': 0, 'focused': True},
+        ]
+        sent = {}
+
+        def fake_hyprctl(subcmd):
+            return [primary, portable] if subcmd == 'monitors' else fake_clients
+
+        def fake_send(address, size_pt, reload_config=False):
+            sent[address] = size_pt
+            return subprocess.CompletedProcess(['kitten'], 0, '', '')
+
+        orig_socks, orig_hypr, orig_send = mod.kitty_sockets, mod.hyprctl_json, mod.send_kitty_size
+        try:
+            mod.kitty_sockets = lambda: fake_socks
+            mod.hyprctl_json = fake_hyprctl
+            mod.send_kitty_size = fake_send
+            res = mod.apply_live(cfg)
+        finally:
+            mod.kitty_sockets, mod.hyprctl_json, mod.send_kitty_size = orig_socks, orig_hypr, orig_send
+
+        self.assertEqual(res['applied'], 3)
+        self.assertEqual(res['errors'], [])
+        self.assertEqual(sent, {
+            'unix:@kitty-1001.sock': 9.5,
+            'unix:@kitty-1002.sock': 9.5,
+            'unix:@kitty-1003.sock': 12.5,
+        })
 
     def test_fontctl_preview_respects_enabled_override_and_explicit_flag(self):
         # Disabled: preset uses its built-in Kitty size (atelier = 11pt).
@@ -163,9 +210,17 @@ assert(#cmds == 1 and cmds[1]:find("--pid 1001", 1, true), "cross-monitor move m
 local w2 = {{address = "0x2", pid = 2002, class = "kitty", monitor = {{id = 1}}, workspace = {{id = 6, monitor = {{id = 1}}}}}}
 handlers["window.open"](w2)
 assert(#cmds == 2 and cmds[2]:find("--pid 2002 --on-event --wait-socket", 1, true), "window.open missed")
+-- Opening a custom-class Kitty window (codex-clean-*) also spawns helper with --wait-socket.
+local w3 = {{address = "0x4", pid = 2004, class = "codex-clean-3159be720b7e004e4f1b", monitor = {{id = 0}}, workspace = {{id = 2, monitor = {{id = 0}}}}}}
+handlers["window.open"](w3)
+assert(#cmds == 3 and cmds[3]:find("--pid 2004 --on-event --wait-socket", 1, true), "codex-clean window.open missed")
+-- Moving a custom-class Kitty window across monitors triggers per-monitor resize.
+w3.monitor = {{id = 1}}
+handlers["window.move_to_workspace"](w3, {{id = 8, monitor = {{id = 1}}}})
+assert(#cmds == 4 and cmds[4]:find("--pid 2004 --on-event", 1, true), "codex-clean cross-monitor move missed")
 -- Non-kitty windows are ignored.
 handlers["window.open"]({{address = "0x3", pid = 3003, class = "firefox", monitor = {{id = 0}}}})
-assert(#cmds == 2, "non-kitty should not exec")
+assert(#cmds == 4, "non-kitty should not exec")
 print("LUA_OK")
 '''
         res = subprocess.run([lua, '-e', harness], capture_output=True, text=True, check=False)

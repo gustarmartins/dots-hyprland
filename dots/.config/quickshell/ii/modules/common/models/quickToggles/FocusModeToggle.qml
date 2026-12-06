@@ -12,7 +12,8 @@ QuickToggleModel {
     readonly property bool active: FocusMode.enabled
 
     icon: "speed"
-    available: !FocusMode.busy
+    hasMenu: true
+    available: true
     toggled: root.active
     statusText: FocusMode.statusText
 
@@ -20,5 +21,5 @@ QuickToggleModel {
         FocusMode.setEnabled(!FocusMode.enabled)
     }
 
-    tooltipText: FocusMode.error || Translation.tr("CryoD CPU priority and your optional hardware boost. Configure in Settings → CryoD. Turning off restores both.")
+    tooltipText: FocusMode.error || Translation.tr("Performance controls for windows, app classification and hardware")
 }

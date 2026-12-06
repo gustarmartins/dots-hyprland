@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+set -eo pipefail
+
 if [[ -z "$1" ]]; then
     echo "Usage: $0 <image_path> [model] [prompt]"
     echo "Tip: set GEMINI_WALLPAPER_MODEL and/or GEMINI_WALLPAPER_PROMPT to provide defaults."
@@ -8,58 +10,36 @@ fi
 
 # Variables
 SOURCE_IMG_PATH="$1"
-MODEL="${2:-${GEMINI_WALLPAPER_MODEL:-gemini-2.5-flash}}" # We use the flash variant so it's fast
+MODEL="${2:-${GEMINI_WALLPAPER_MODEL:-gemini-4-hydrogen}}"
 WALLPAPER_NAME="$(basename "$SOURCE_IMG_PATH")"
 PROMPT="${3:-${GEMINI_WALLPAPER_PROMPT:-Categorize the wallpaper. Its file name is $WALLPAPER_NAME}}"
-RESIZED_IMG_PATH="/tmp/quickshell/ai/wallpaper.jpg"
+policy_file="${XDG_CONFIG_HOME:-$HOME/.config}/illogical-impulse/config.json"
+if [[ -e "$policy_file" ]] && ! jq -e '(.policies.ai // 1) == 1' "$policy_file" >/dev/null; then
+    echo "Online AI is disabled in Super+I." >&2
+    exit 1
+fi
+
+work_dir=$(mktemp -d)
+trap 'rm -rf -- "$work_dir"' EXIT
+RESIZED_IMG_PATH="$work_dir/wallpaper.jpg"
 
 # Resize image for speed
 mkdir -p "$(dirname "$RESIZED_IMG_PATH")"
 magick "$SOURCE_IMG_PATH" -resize 200x -quality 50 "$RESIZED_IMG_PATH"
 
 # Get API key
-API_KEY=$(secret-tool lookup 'application' 'illogical-impulse' | jq -r '.apiKeys.gemini')
+API_KEY=$(secret-tool lookup 'application' 'illogical-impulse' | jq -er '.apiKeys.gemini | strings | select(length > 0)')
 
-# Encode image to base64
-if [[ "$(base64 --version 2>&1)" = *"FreeBSD"* ]]; then
-    B64FLAGS="--input"
-else
-    B64FLAGS="-w0"
-fi
-B64DATA="$(base64 $B64FLAGS $RESIZED_IMG_PATH)"
-# echo $B64DATA
-
-# Prepare request data
-payload='{
-    "contents": [{
-        "parts":[
-            {
-                "inline_data": {
-                "mime_type":"image/jpeg",
-                "data": "'"$B64DATA"'"
-                }
-            },
-            {"text": "'"$PROMPT"'"}
-        ]
-    }],
-    "generationConfig": {
-        "responseMimeType": "text/x.enum",
-        "responseSchema": {
-            "type": "string",
-            "enum": [ "abstract", "anime", "city", "minimalist", "landscape", "plants", "person", "space" ]
-        },
-        "temperature": 0
+# Stream the encoded image so its size is independent of the OS argument limit.
+base64 < "$RESIZED_IMG_PATH" | tr -d '\n' | jq -Rs --arg prompt "$PROMPT" '{
+    contents: [{parts: [{inlineData: {mimeType: "image/jpeg", data: .}}, {text: $prompt}]}],
+    generationConfig: {
+        responseMimeType: "text/x.enum",
+        responseSchema: {type: "STRING", enum: ["abstract","anime","city","minimalist","landscape","plants","person","space"]}
     }
-}'
-# echo "$payload" | jq
-
-# Make the request
-response=$(curl "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent" \
--H "x-goog-api-key: $API_KEY" \
--H 'Content-Type: application/json' \
--X POST \
--d "$payload" 2> /dev/null)
-# echo "$response" | jq
-
-# Write the result
-echo "$response" | jq -r '.candidates[0].content.parts[0].text'
+}' > "$work_dir/request.json"
+printf 'x-goog-api-key: %s\n' "$API_KEY" | curl -fsS --max-time 900 \
+    -H @- -H 'Content-Type: application/json' --data-binary "@$work_dir/request.json" \
+    "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent" |
+    jq -er '[.candidates[0].content.parts[] | select(.thought != true) | .text // empty] | join("") |
+        select(IN("abstract","anime","city","minimalist","landscape","plants","person","space"))'

@@ -47,10 +47,10 @@ Singleton {
     function flushPendingWrites() {
         if (!fileWriteTimer.running) return;
         fileWriteTimer.stop();
-        const wasBlocking = root.blockWrites;
-        root.blockWrites = true;
+        // Finish the queued save before returning. Switching an active async
+        // writer into blocking mode can clear the replacement JSON mid-write.
         root.writeConfig();
-        root.blockWrites = wasBlocking;
+        configFileView.waitForJob();
     }
 
     function setNestedValue(nestedKey, value) {
@@ -168,6 +168,15 @@ Singleton {
                     property bool automatic: true
                     property real backgroundTransparency: 0.11
                     property real contentTransparency: 0.57
+                }
+                property JsonObject liquidGlass: JsonObject {
+                    property bool enable: true
+                    property string style: "balanced" // "clear", "balanced", "frosted"
+                    property real tintOpacity: 0.28
+                    property real intensity: 0.75
+                    property real dispersion: 0.55
+                    property bool pointerGlint: true
+                    property bool adaptiveContrast: true
                 }
                 property JsonObject wallpaperTheming: JsonObject {
                     property bool enableAppsAndShell: true
@@ -313,8 +322,11 @@ Singleton {
                     property int swapWarningThreshold: 85
                     property int cpuWarningThreshold: 90
                 }
+                property bool perMonitor: false
+                property list<var> monitorOverrides: [] // {output, edge?, visibility?}
                 property list<string> screenList: [] // List of names, like "eDP-1", find out with 'hyprctl monitors' command
                 property JsonObject utilButtons: JsonObject {
+                    property bool showCalculator: true
                     property bool showScreenSnip: true
                     property bool showColorPicker: false
                     property bool showMicToggle: false
@@ -325,6 +337,7 @@ Singleton {
                 }
                 property JsonObject workspaces: JsonObject {
                     property bool monochromeIcons: true
+                    property bool monitorOnly: false
                     property int shown: 10
                     property bool showAppIcons: true
                     property bool alwaysShowNumbers: false
@@ -393,7 +406,14 @@ Singleton {
                 property real height: 60
                 property real hoverRegionHeight: 2
                 property bool pinnedOnStartup: false
-                property bool hoverToReveal: true // When false, only reveals on empty workspace
+                property bool hoverToReveal: true
+                property string edge: "auto"
+                property string alignment: "center"
+                property string fullscreenPolicy: "hide"
+                property string windowScope: "all"
+                property bool showHandle: true
+                property bool usageSuggestions: false
+                property list<var> monitorOverrides: []
                 property list<string> pinnedApps: [ // IDs of pinned entries
                     "org.kde.dolphin", "kitty",]
                 property list<string> ignoredAppRegexes: []
@@ -590,6 +610,7 @@ Singleton {
                 }
 
                 property JsonObject quickToggles: JsonObject {
+                    property bool memoryToolsEnabled: true
                     property string style: "android" // Options: classic, android
                     property JsonObject android: JsonObject {
                         property int columns: 8
@@ -622,7 +643,9 @@ Singleton {
                             { "column": 0, "row": 6, "size": 2, "height": 1, "type": "memoryCompact" },
                             { "column": 2, "row": 6, "size": 2, "height": 1, "type": "dropCaches" },
                             { "column": 4, "row": 6, "size": 2, "height": 1, "type": "buildCache" },
-                            { "column": 6, "row": 6, "size": 2, "height": 1, "type": "tripleBuffer" }
+                            { "column": 6, "row": 6, "size": 2, "height": 1, "type": "tripleBuffer" },
+                            { "column": 0, "row": 7, "size": 2, "height": 1, "type": "buildQuota" },
+                            { "column": 2, "row": 7, "size": 2, "height": 1, "type": "memoryTools" }
                         ]
                     }
                 }
@@ -636,7 +659,7 @@ Singleton {
 
                 property JsonObject displayStatus: JsonObject {
                     property bool enable: true
-                    property string monitor: "" // Empty auto-selects AOC, then focused output
+                    property string monitor: "" // Empty auto-selects focused output
                     property bool showProcessDetails: true
                     property bool expandedByDefault: false
                 }

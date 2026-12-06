@@ -51,10 +51,10 @@ else:
 def test_helper():
     base_mon = [
         {
-            'id': 0, 'name': 'DP-1', 'description': 'AOC 27G2G4 0x00000A71',
-            'make': 'AOC', 'model': '27G2G4', 'width': 1920, 'height': 1080,
+            'id': 0, 'name': 'DP-1', 'description': 'Generic DisplayA 0001',
+            'make': 'Generic', 'model': 'DisplayA', 'width': 1920, 'height': 1080,
             'refreshRate': 144.001, 'activeWorkspace': {'id': 4, 'name': '4'},
-            'specialWorkspace': {'name': ''}, 'focused': False, 'vrr': True,
+            'specialWorkspace': {'name': ''}, 'focused': True, 'vrr': True,
             'solitary': '5555daa28870', 'solitaryBlockedBy': None,
             'activelyTearing': False, 'tearingBlockedBy': ['NOT_TORN', 'USER', 'WINDOW'],
             'directScanoutTo': '5555daa28870', 'directScanoutBlockedBy': None,
@@ -62,10 +62,10 @@ def test_helper():
             'hardwareCursorsInUse': True, 'hardwareDetails': {'vrrCapable': True},
         },
         {
-            'id': 1, 'name': 'HDMI-A-1', 'description': 'GWD ARZOPA',
-            'make': 'GWD', 'model': 'ARZOPA', 'width': 1920, 'height': 1080,
+            'id': 1, 'name': 'HDMI-A-1', 'description': 'Generic PortableB',
+            'make': 'Generic', 'model': 'PortableB', 'width': 1920, 'height': 1080,
             'refreshRate': 144.0, 'activeWorkspace': {'id': 6, 'name': '6'},
-            'specialWorkspace': {'name': ''}, 'focused': True, 'vrr': False,
+            'specialWorkspace': {'name': ''}, 'focused': False, 'vrr': False,
             'solitary': '0', 'solitaryBlockedBy': ['WINDOWED', 'CANDIDATE'],
             'activelyTearing': False, 'tearingBlockedBy': ['NOT_TORN', 'USER', 'CANDIDATE'],
             'directScanoutTo': '0', 'directScanoutBlockedBy': ['CANDIDATE'],
@@ -156,7 +156,7 @@ def test_widget_qml():
         sample = {
             'available': True, 'error': '', 'overall': 'good',
             'monitor': {
-                'name': 'DP-1', 'shortName': 'AOC 27G2G4', 'make': 'AOC', 'model': '27G2G4',
+                'name': 'DP-1', 'shortName': 'Generic DisplayA', 'make': 'Generic', 'model': 'DisplayA',
                 'width': 1920, 'height': 1080, 'hz': 144, 'workspace': '4',
                 'format': 'XRGB8888', 'hwCursor': True, 'sidebarOnMonitor': False,
             },
@@ -239,7 +239,7 @@ Rectangle {
         }
 
         function test_compact_summary_and_pills() {
-            compare(findChild(card, "displayAppStatusMonitor").text, "AOC · 144Hz");
+            compare(findChild(card, "displayAppStatusMonitor").text, "Generic · 144Hz");
             compare(findChild(card, "displayAppStatusApp").text, "osu!");
             compare(findChild(card, "displayPillFullscreen").label, "Native FS");
             compare(findChild(card, "displayPillScanout").label, "Scanout");

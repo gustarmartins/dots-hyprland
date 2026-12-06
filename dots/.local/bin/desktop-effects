@@ -10,16 +10,19 @@ CUSTOM=HOME/'.config/desktop-effects/custom.json' # the user's working "Custom" 
 ANIM_DIR=HOME/'.config/hypr/custom/animations'
 ACTIVE=ANIM_DIR/'active/active.lua'
 ANIM_STATE=ANIM_DIR/'state'
-DEFAULT=dict(preset='cinematic',blur=True,passes=4,blur_size=8,live_blur=True,motion=True,samples=12,glow=True,glow_strength=20,shadow=True,rotate=True,border=2,rounding=18,gaps=6,tempo=100,travel=40,workspace_style='slidefade',window_style='popin',bounce=22,palette='aurora',aurora=False,stars=False,ambient_strength=35,ambient_speed=100,parallax=True,popup_opacity=82,panel_opacity=94)
+ACRYLIC = dict(acrylic_bulb=72, acrylic_refraction=42, acrylic_clarity=84,
+               acrylic_aberration=2, acrylic_tint_alpha=2)
+DEFAULT=dict(preset='cinematic',blur=True,blur_variant='kawase',passes=4,blur_size=8,live_blur=True,**ACRYLIC,motion=True,samples=12,wobble=False,wobble_strength=8,glow=True,glow_strength=20,shadow=True,rotate=True,border=2,rounding=18,gaps=6,tempo=100,travel=40,workspace_style='slidefade',window_style='popin',bounce=22,palette='aurora',aurora=False,stars=False,ambient_strength=35,ambient_speed=100,parallax=True,popup_opacity=82,panel_opacity=94)
 DEFAULT.update(motion_source='custom',animation_profile='',profile_tempo=100,profile_travel=-1,profile_bounce=0,profile_workspace_style='preset',profile_window_style='preset')
 PRESETS={
- 'light':dict(blur=False,motion=False,glow=False,shadow=False,rotate=False,aurora=False,stars=False,parallax=False,popup_opacity=100,panel_opacity=100,tempo=75,travel=15,gaps=6),
- 'balanced':dict(passes=2,live_blur=False,motion=False,rotate=False,glow_strength=10,aurora=False,stars=False,tempo=85,travel=25,gaps=8),
- 'cinematic':{},
- 'aurora':dict(aurora=True,stars=True,ambient_strength=48,passes=4,samples=12,glow_strength=28,travel=65,gaps=6,border=3,tempo=110,workspace_style='slidefadevert',bounce=20),
+ 'light':dict(blur=False,blur_variant='kawase',motion=False,wobble=False,glow=False,shadow=False,rotate=False,aurora=False,stars=False,parallax=False,popup_opacity=100,panel_opacity=100,tempo=75,travel=15,gaps=6),
+ 'balanced':dict(blur_variant='kawase',passes=2,live_blur=False,motion=False,wobble=False,rotate=False,glow_strength=10,aurora=False,stars=False,tempo=85,travel=25,gaps=8),
+ 'cinematic':dict(blur_variant='kawase',wobble=False),
+ 'liquid_glass':dict(blur=True,blur_variant='acrylic',passes=2,blur_size=5,live_blur=True,motion=False,samples=12,wobble=False,wobble_strength=8,glow=True,glow_strength=16,shadow=True,rotate=False,border=2,rounding=18,gaps=6,aurora=False,stars=False,popup_opacity=32,panel_opacity=42),
+ 'aurora':dict(blur_variant='kawase',wobble=False,aurora=True,stars=True,ambient_strength=48,passes=4,samples=12,glow_strength=28,travel=65,gaps=6,border=3,tempo=110,workspace_style='slidefadevert',bounce=20),
 }
-RANGES={'passes':(1,5),'blur_size':(2,16),'samples':(3,24),'glow_strength':(0,60),'border':(1,5),'rounding':(0,20),'gaps':(0,30),'tempo':(50,160),'travel':(0,100),'bounce':(16,32),'ambient_strength':(0,80),'ambient_speed':(40,200),'popup_opacity':(65,100),'panel_opacity':(80,100)}
-CHOICES={'workspace_style':['slidefade','slidefadevert','slide','fade'],'window_style':['popin','slide','gnomed'],'palette':['aurora','sunset','ocean','emerald']}
+RANGES={'passes':(1,5),'blur_size':(2,16),'acrylic_bulb':(4,128),'acrylic_refraction':(0,48),'acrylic_clarity':(0,100),'acrylic_aberration':(0,25),'acrylic_tint_alpha':(0,45),'samples':(3,24),'wobble_strength':(2,35),'glow_strength':(0,60),'border':(1,5),'rounding':(0,20),'gaps':(0,30),'tempo':(50,160),'travel':(0,100),'bounce':(16,32),'ambient_strength':(0,80),'ambient_speed':(40,200),'popup_opacity':(4,100),'panel_opacity':(4,100)}
+CHOICES={'blur_variant':['kawase','acrylic','haze','prism','frost','water'],'workspace_style':['slidefade','slidefadevert','slide','fade'],'window_style':['popin','slide','gnomed'],'palette':['aurora','sunset','ocean','emerald']}
 RANGES.update(profile_tempo=(50,160),profile_travel=(-1,100),profile_bounce=(0,32))
 CHOICES.update(motion_source=['profile','custom'],profile_workspace_style=['preset','slidefade','slidefadevert','slide','fade'],profile_window_style=['preset','popin','slide','gnomed'])
 PALETTES={'aurora':['b8a1ff','7bdfff','f4b8dc'],'sunset':['ffb86c','ff6b9d','c792ea'],'ocean':['59d8ff','6b8bff','a5f3fc'],'emerald':['65e6b4','c5f57c','60c9d9']}
@@ -81,8 +84,9 @@ def delete_preset(value):
  if match is None:raise ValueError('Saved preset no longer exists')
  atomic(SAVED,json.dumps([e for e in entries if e['id']!=value],indent=2,ensure_ascii=False)+'\n')
  return {'deleted':value,'name':match['name']}
+PROFILE_LABELS={'ios_liquid_glass':'iOS Liquid Glass','horizontal_ios':'Horizontal iOS','vertical_ios':'Vertical iOS','horizontal_oneui':'Horizontal One UI','vertical_oneui':'Vertical One UI'}
 def animation_profiles():
- return [{'value':p.name,'icon':'animation','displayName':p.stem.replace('_',' ').replace('-',' ').title()} for p in sorted(ANIM_DIR.glob('*.lua'))]
+ return [{'value':p.name,'icon':'animation','displayName':PROFILE_LABELS.get(p.stem,p.stem.replace('_',' ').replace('-',' ').title())} for p in sorted(ANIM_DIR.glob('*.lua'))]
 def preset_settings(value):
  if value in PRESETS:
   current=state()
@@ -120,7 +124,21 @@ def profile_motion(s):
   end,
   curve = function(name, c)
    c = copy(c)
-   if c.type == "spring" and options.bounce > 0 then c.dampening = options.bounce end
+   if c.type == "spring" then
+    local baseDamp = c.damping or c.dampening
+    if options.bounce > 0 then baseDamp = options.bounce end
+    -- Hyprland 0.57 steps springs in real wall-clock seconds (ignoring animation speed),
+    -- so tempo scales natural frequency while preserving the spring damping ratio.
+    if options.tempo ~= 100 and c.stiffness and baseDamp then
+     local scale = 100 / math.max(25, options.tempo)
+     c.stiffness = math.max(0.6, c.stiffness * scale * scale)
+     baseDamp = math.max(0.6, baseDamp * scale)
+    end
+    if baseDamp then
+     c.damping = baseDamp
+     c.dampening = nil
+    end
+   end
    api.curve(name, c)
   end,
   -- Gestures were already loaded by the active profile in custom/general.lua.
@@ -171,13 +189,17 @@ end'''.replace('OPTIONS',lua(options)).replace('PROFILE',profile_path(s['animati
 
 def render(s):
  colors=PALETTES[s['palette']]; accent=colors[0]
- cfg={'general':{'border_size':s['border'],'gaps_in':s['gaps']//2,'gaps_out':s['gaps'],'col':{'active_border':{'colors':['rgba('+c+'e6)' for c in colors],'angle':45},'inactive_border':'rgba('+accent+'44)'}},'decoration':{'rounding':s['rounding'],'blur':{'enabled':s['blur'],'size':s['blur_size'],'passes':s['passes'],'xray':not s['live_blur'],'new_optimizations':True,'noise':0.018,'contrast':0.95,'brightness':1,'vibrancy':0.35,'popups':s['blur'],'popups_ignorealpha':0.2},'motion_blur':{'enabled':s['motion'],'samples':s['samples']},'glow':{'enabled':s['glow'],'range':22,'render_power':3,'color':'rgba('+accent+f'{round(s["glow_strength"]*2.55):02x}'+')','color_inactive':'rgba('+accent+'08)'},'shadow':{'enabled':s['shadow'],'range':60,'render_power':3,'offset':[0,8],'color':'rgba(09061166)','color_inactive':'rgba(09061133)'}}}
+ is_acrylic=s['blur_variant']=='acrylic'
+ tint_alpha=round(s['acrylic_tint_alpha']*2.55)
+ blur_cfg={'enabled':s['blur'],'variant':s['blur_variant'],'size':s['blur_size'],'passes':s['passes'],'xray':not (s['live_blur'] or is_acrylic),'new_optimizations':True,'noise':0.002 if is_acrylic else 0.018,'contrast':1 if is_acrylic else 0.95,'brightness':1,'vibrancy':0 if is_acrylic else 0.35,'popups':s['blur'],'popups_ignorealpha':0.01 if is_acrylic else 0.2,'acrylic':{'bulb':s['acrylic_bulb'],'refraction':s['acrylic_refraction'],'clarity':round(s['acrylic_clarity']/100,3),'aberration':round(s['acrylic_aberration']/100,3),'tint':f'rgba(eef5ff{tint_alpha:02x})'}}
+ wobble_cfg={'enabled':s['wobble'],'mesh':14,'stiffness':420.0,'damping':34.0,'mass':1.0,'intensity':round(s['wobble_strength']/100,3),'value_epsilon':0.25,'velocity_epsilon':2.0}
+ cfg={'general':{'border_size':s['border'],'gaps_in':s['gaps']//2,'gaps_out':s['gaps'],'col':{'active_border':{'colors':['rgba('+c+'e6)' for c in colors],'angle':45},'inactive_border':'rgba('+accent+'44)'}},'decoration':{'rounding':s['rounding'],'blur':blur_cfg,'motion_blur':{'enabled':s['motion'],'samples':s['samples']},'wobble':wobble_cfg,'glow':{'enabled':s['glow'],'range':22,'render_power':3,'color':'rgba('+accent+f'{round(s["glow_strength"]*2.55):02x}'+')','color_inactive':'rgba('+accent+'08)'},'shadow':{'enabled':s['shadow'],'range':60,'render_power':3,'offset':[0,8],'color':'rgba(09061166)','color_inactive':'rgba(09061133)'}}}
  lines=['-- Generated by desktop-effects. Use Super+I > Desktop effects.','hl.config('+lua(cfg)+')']
  if s['motion_source']=='profile':
   lines.append(profile_motion(s))
  else:
   lines.append('hl.config({animations={enabled=true}})')
-  for name,data in {'riceLinear':{'type':'bezier','points':[[0,0],[1,1]]},'riceExit':{'type':'bezier','points':[[0.4,0],[0.82,0.2]]},'riceSoft':{'type':'bezier','points':[[0.2,0.8],[0.2,1]]},'riceOpen':{'type':'spring','mass':1,'stiffness':190,'dampening':s['bounce']},'riceMove':{'type':'spring','mass':1,'stiffness':250,'dampening':28},'riceSpace':{'type':'spring','mass':1,'stiffness':175,'dampening':s['bounce']+2}}.items(): lines.append('hl.curve('+lua(name)+','+lua(data)+')')
+  for name,data in {'riceLinear':{'type':'bezier','points':[[0,0],[1,1]]},'riceExit':{'type':'bezier','points':[[0.4,0],[0.82,0.2]]},'riceSoft':{'type':'bezier','points':[[0.2,0.8],[0.2,1]]},'riceOpen':{'type':'spring','mass':1,'stiffness':190,'damping':s['bounce']},'riceMove':{'type':'spring','mass':1,'stiffness':250,'damping':28},'riceSpace':{'type':'spring','mass':1,'stiffness':175,'damping':s['bounce']+2}}.items(): lines.append('hl.curve('+lua(name)+','+lua(data)+')')
   def anim(leaf,speed,curve,style=None,spring=False):
    a=dict(leaf=leaf,enabled=True,speed=round(speed*s['tempo']/100,2));a['spring' if spring else 'bezier']=curve
    if style is not None:a['style']=style
@@ -195,7 +217,10 @@ def render(s):
   for leaf in ['fadeOut','fadeLayersOut','fadePopupsOut']:anim(leaf,1.8,'riceExit')
  lines.append('hl.curve("riceLinear",{type="bezier",points={{0,0},{1,1}}})')
  lines.append('hl.animation('+lua(dict(leaf='borderangle',enabled=s['rotate'],speed=80,bezier='riceLinear',style='loop'))+')')
- lines.append('hl.layer_rule('+lua(dict(name='desktop_notification_glass',match={'namespace':'quickshell:notificationPopup'},blur=s['blur'],ignore_alpha=0.01,**({'animation':'slide right'} if s['motion_source']=='custom' else {})))+')')
+ # The clearest shell tints are 4% alpha. Only discard pixels outside the glass.
+ layer_cutoff=0.01 if is_acrylic else 0.06
+ lines.append('hl.layer_rule('+lua(dict(name='desktop_notification_glass',match={'namespace':'quickshell:notificationPopup'},blur=s['blur'],ignore_alpha=layer_cutoff,**({'animation':'slide right'} if s['motion_source']=='custom' else {})))+')')
+ lines.append('hl.layer_rule('+lua(dict(name='desktop_shell_glass',match={'namespace':'^quickshell:(bar|verticalBar|popup|sidebarLeft|sidebarRight|onScreenDisplay|dock|mediaControls|overview|wallpaperSelector)$'},blur=s['blur'],ignore_alpha=layer_cutoff))+')')
  if s['motion_source']=='custom':
   lines.append('hl.layer_rule('+lua(dict(name='desktop_sidebar_motion',match={'namespace':'quickshell:sidebarRight'},animation='slide right'))+')')
   lines.append('hl.layer_rule('+lua(dict(name='desktop_sidebar_left_motion',match={'namespace':'quickshell:sidebarLeft'},animation='slide left'))+')')

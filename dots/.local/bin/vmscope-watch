@@ -33,7 +33,8 @@ mem_avail_mb() { awk '/^MemAvailable:/{printf "%.0f", $2/1024}' /proc/meminfo 2>
 swap_free_mb() { awk '/^SwapFree:/{printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null; }
 psi_full10() { awk '/^full/{for(i=1;i<=NF;i++)if($i~/avg10/){split($i,a,"=");print a[2]}}' /proc/pressure/memory 2>/dev/null; }
 psi_full60() { awk '/^full/{for(i=1;i<=NF;i++)if($i~/avg60/){split($i,a,"=");print a[2]}}' /proc/pressure/memory 2>/dev/null; }
-profile()  { swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/nvme0n1p1 && return 1
+root_dev() { local d; d=$(findmnt -n -o SOURCE / 2>/dev/null || echo /dev/nvme0n1p1); printf %s "${d%%\[*}"; }
+profile()  { swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$(root_dev)" && return 1
              zram_backing_uses_nvme && return 1
              local sw; sw=$(sysctl -n vm.swappiness 2>/dev/null); [[ $sw == 200 ]] && echo ultra || echo blazing; }
 zram_backing_uses_nvme() {
@@ -41,7 +42,7 @@ zram_backing_uses_nvme() {
   backing=$(cat "$ZRAM/backing_dev" 2>/dev/null || echo none)
   [[ -n $backing && $backing != none ]] || return 1
   resolved=$(readlink -f "$backing" 2>/dev/null || echo "$backing")
-  [[ $resolved == /dev/nvme0n1p1 ]]
+  [[ $resolved == "$(root_dev)" ]]
 }
 cooled()   { local now last; now=$(date +%s); last=$(cat "$COOLDOWN_FILE" 2>/dev/null || echo 0); (( now-last >= COOLDOWN )); }
 mark()     { date +%s >"$COOLDOWN_FILE"; }

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Bluetooth
@@ -15,6 +16,7 @@ import qs.modules.ii.bar as Bar
 Item { // Bar content region
     id: root
 
+    readonly property bool onRight: BarPlacement.anchorFor(root.screen) === "right"
     property var screen: root.QsWindow.window?.screen
     property var brightnessMonitor: Brightness.getMonitorForScreen(screen)
 
@@ -38,32 +40,53 @@ Item { // Bar content region
         color: Appearance.colors.colOutlineVariant
     }
 
+    readonly property bool framelessGlassPills: !Config.options.bar.showBackground
+        && Config.options.bar.borderless
+        && Appearance.liquidGlass.enabled
+    readonly property bool islandVisible: !Config.options.bar.showBackground
+        && (!Config.options.bar.borderless || Appearance.liquidGlass.enabled)
+    readonly property bool legibilityShadow: GraphicsInfo.api !== GraphicsInfo.Software
+        && Appearance.liquidGlass.enabled
+        && Appearance.liquidGlass.adaptiveContrast
+    readonly property Item barSurface: Config.options.bar.showBackground ? barBackground : null
+    readonly property Item topIslandSurface: topIslandBg.visible ? topIslandBg : null
+    readonly property Item topCenterSurface: topCenterGroup.glassSurface
+    readonly property Item middleCenterSurface: middleCenterGroup.glassSurface
+    readonly property Item bottomCenterSurface: bottomCenterGroup.glassSurface
+    readonly property Item bottomIslandSurface: bottomIslandBg.visible ? bottomIslandBg : null
+
     // Background shadow
     Loader {
-        active: Config.options.bar.showBackground && Config.options.bar.cornerStyle === 1
+        active: Config.options.bar.showBackground && Config.options.bar.cornerStyle === 1 && Config.options.bar.floatStyleShadow
         anchors.fill: barBackground
         sourceComponent: StyledRectangularShadow {
             anchors.fill: undefined // The loader's anchors act on this, and this should not have any anchor
             target: barBackground
+            radius: barBackground.radius
         }
     }
-    // Background
-    Rectangle {
+    // Background (completely hidden when showBackground is off — no orphaned outer floating border)
+    GlassSurface {
         id: barBackground
+        visible: Config.options.bar.showBackground
         anchors {
             fill: parent
-            margins: Config.options.bar.cornerStyle === 1 ? (Appearance.sizes.hyprlandGapsOut) : 0 // idk why but +1 is needed
+            margins: Config.options.bar.cornerStyle === 1 ? (Appearance.sizes.hyprlandGapsOut) : 0
         }
-        color: Config.options.bar.showBackground ? Appearance.colors.colLayer0 : "transparent"
-        radius: Config.options.bar.cornerStyle === 1 ? Appearance.rounding.windowRounding : 0
-        border.width: Config.options.bar.cornerStyle === 1 ? 1 : 0
-        border.color: Appearance.colors.colLayer0Border
+        standalone: true
+        baseColor: Appearance.liquidGlass.barGlassBaseColor
+        surfaceOpacity: Appearance.liquidGlass.barBaseOpacity
+        radius: Config.options.bar.cornerStyle === 1
+            ? (Appearance.liquidGlass.enabled ? Math.round(width / 2) : Appearance.rounding.windowRounding)
+            : 0
+        bevelWidth: 12
+        border.width: (!useLiquidShader && Config.options.bar.cornerStyle === 1) ? 1 : 0
     }
 
     FocusedScrollMouseArea { // Top section | scroll to change brightness
         id: barTopSectionMouseArea
         anchors.top: parent.top
-        implicitHeight: topSectionColumnLayout.implicitHeight
+        implicitHeight: topSectionColumnLayout.implicitHeight + (topIslandBg.visible ? 12 : 0)
         implicitWidth: Appearance.sizes.baseVerticalBarWidth
         width: Appearance.sizes.verticalBarWidth
 
@@ -75,10 +98,43 @@ Item { // Bar content region
                 GlobalStates.sidebarLeftOpen = !GlobalStates.sidebarLeftOpen;
         }
 
+        GlassSurface {
+            id: topIslandBg
+            visible: root.islandVisible
+            anchors {
+                fill: parent
+                leftMargin: 4
+                rightMargin: 4
+                topMargin: Appearance.sizes.hyprlandGapsOut
+                bottomMargin: 2
+            }
+            standalone: true
+            liquid: Appearance.liquidGlass.enabled
+            intensityScale: root.framelessGlassPills ? 0.92 : 1.0
+            baseColor: Appearance.liquidGlass.barGlassBaseColor
+            surfaceOpacity: root.framelessGlassPills
+                ? Appearance.liquidGlass.barFramelessOpacity
+                : Appearance.liquidGlass.barBaseOpacity
+            radius: Appearance.liquidGlass.enabled
+                ? Math.max(Appearance.rounding.small, Math.round(width / 2))
+                : Appearance.rounding.small
+            bevelWidth: 10
+        }
+
         ColumnLayout { // Content
             id: topSectionColumnLayout
             anchors.fill: parent
             spacing: 4
+            layer.enabled: root.legibilityShadow
+            layer.effect: MultiEffect {
+                autoPaddingEnabled: true
+                shadowEnabled: true
+                shadowBlur: 0.42
+                shadowVerticalOffset: 1
+                shadowHorizontalOffset: 0
+                shadowOpacity: Appearance.liquidGlass.adaptiveShadowOpacity
+                shadowColor: Appearance.liquidGlass.adaptiveShadowColor
+            }
 
             Bar.LeftSidebarButton { // Left sidebar button
                 Layout.alignment: Qt.AlignHCenter
@@ -121,8 +177,8 @@ Item { // Bar content region
                 PopupToolTip {
                     text: `${root.activeWindowApp}\n${root.activeWindowTitle}`
                     extraVisibleCondition: activeWindowIndicator.hovered
-                    anchorEdges: Edges.Right
-                    anchorGravity: Edges.Right
+                    anchorEdges: root.onRight ? Edges.Left : Edges.Right
+                    anchorGravity: anchorEdges
                 }
             }
         }
@@ -145,6 +201,7 @@ Item { // Bar content region
         spacing: 4
 
         Bar.BarGroup {
+            id: topCenterGroup
             vertical: true
             padding: 8
             Resources {
@@ -161,7 +218,7 @@ Item { // Bar content region
         }
 
         HorizontalBarSeparator {
-            visible: Config.options?.bar.borderless
+            visible: Config.options?.bar.borderless && !root.framelessGlassPills
         }
 
         Bar.BarGroup {
@@ -187,10 +244,11 @@ Item { // Bar content region
         }
 
         HorizontalBarSeparator {
-            visible: Config.options?.bar.borderless
+            visible: Config.options?.bar.borderless && !root.framelessGlassPills
         }
 
         Bar.BarGroup {
+            id: bottomCenterGroup
             vertical: true
             padding: 8
             
@@ -222,7 +280,7 @@ Item { // Bar content region
             bottom: parent.bottom
         }
         implicitWidth: Appearance.sizes.baseVerticalBarWidth
-        implicitHeight: bottomSectionColumnLayout.implicitHeight
+        implicitHeight: bottomSectionColumnLayout.implicitHeight + (bottomIslandBg.visible ? 10 : 0)
         
         onScrollDown: Audio.decrementVolume();
         onScrollUp: Audio.incrementVolume();
@@ -233,10 +291,43 @@ Item { // Bar content region
             }
         }
 
+        GlassSurface {
+            id: bottomIslandBg
+            visible: root.islandVisible
+            anchors {
+                fill: parent
+                leftMargin: 4
+                rightMargin: 4
+                topMargin: 2
+                bottomMargin: Appearance.sizes.hyprlandGapsOut
+            }
+            standalone: true
+            liquid: Appearance.liquidGlass.enabled
+            intensityScale: root.framelessGlassPills ? 0.92 : 1.0
+            baseColor: Appearance.liquidGlass.barGlassBaseColor
+            surfaceOpacity: root.framelessGlassPills
+                ? Appearance.liquidGlass.barFramelessOpacity
+                : Appearance.liquidGlass.barBaseOpacity
+            radius: Appearance.liquidGlass.enabled
+                ? Math.max(Appearance.rounding.small, Math.round(width / 2))
+                : Appearance.rounding.small
+            bevelWidth: 10
+        }
+
         ColumnLayout {
             id: bottomSectionColumnLayout
             anchors.fill: parent
             spacing: 4
+            layer.enabled: root.legibilityShadow
+            layer.effect: MultiEffect {
+                autoPaddingEnabled: true
+                shadowEnabled: true
+                shadowBlur: 0.42
+                shadowVerticalOffset: 1
+                shadowHorizontalOffset: 0
+                shadowOpacity: Appearance.liquidGlass.adaptiveShadowOpacity
+                shadowColor: Appearance.liquidGlass.adaptiveShadowColor
+            }
 
             Item { 
                 Layout.fillWidth: true
@@ -247,7 +338,7 @@ Item { // Bar content region
                 vertical: true
                 Layout.fillWidth: true
                 Layout.fillHeight: false
-                invertSide: Config?.options.bar.bottom
+                invertSide: root.onRight
             }
 
             RippleButton { // Right sidebar button

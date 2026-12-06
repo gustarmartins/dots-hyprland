@@ -1,30 +1,53 @@
 #!/usr/bin/env python3
-"""Probe selected Android devices or run a bounded manual operation; no subnet scans."""
+"""Unified concise ADB wrapper delegating to adb-connect-all.
+
+Usage:
+  adbc                       Connect all known/discovered devices
+  adbc list | status         List current transports & known devices (no network)
+  adbc fe [ultra ...]        Connect specific device(s)
+  adbc fe -- shell id        Connect device and run command (sets ANDROID_SERIAL)
+  adbc --endpoint HOST:PORT  Connect explicit endpoint
+"""
 import os
 from pathlib import Path
 import sys
 
+tool = os.environ.get("ADB_CONNECT_ALL_TOOL", str(Path(__file__).resolve().with_name("adb-connect-all")))
 args = sys.argv[1:]
+
+if args in (["help"], ["--help"], ["-h"]):
+    print(
+        "adbc [DEVICE[,DEVICE]...] [-- COMMAND ARGS...]\n"
+        "adbc all | adbc list | adbc --scan | adbc --endpoint HOST:PORT\n"
+        "Unified wrapper for adb-connect-all (Tailscale + LAN + mDNS + cache)."
+    )
+    raise SystemExit(0)
+
 body = []
 if "--" in args:
     split = args.index("--")
     args, body = args[:split], args[split + 1:]
-tool = str(Path(__file__).resolve().with_name("android-adb-on-demand"))
-if not args or args in (["list"], ["-l"], ["status"]):
-    os.execv(tool, [tool, "list"])
-if args in (["help"], ["--help"], ["-h"]):
-    print("adbc DEVICE[,DEVICE] [-- COMMAND ARGS...] | adbc all | adbc --endpoint HOST:PORT\n"
-          "No arguments lists saved endpoints without network traffic.\n"
-          "Without a command this is a connectivity probe; its private connection is retired.\n"
-          "For duration controls use android-adb-on-demand run --max-seconds N.")
-    raise SystemExit(0)
-forward = [tool, "run" if body else "connect", "--now"]
-if args[0] == "--endpoint":
-    forward += args
+
+forward = [tool]
+if args in (["list"], ["-l"], ["ls"], ["status"]):
+    forward.append("--list")
 else:
-    for value in args:
-        for name in value.split(","):
-            forward += ["--all"] if name == "all" else ["--device", name]
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok.startswith("-"):
+            forward.append(tok)
+            if tok in ("--endpoint", "-e", "--device", "-d", "--timeout", "-t", "--prefer", "--resolve", "--print-endpoint") and i + 1 < len(args):
+                forward.append(args[i + 1])
+                i += 2
+                continue
+        else:
+            for part in tok.split(","):
+                if part:
+                    forward.append(part)
+        i += 1
+
 if body:
     forward += ["--", *body]
+
 os.execv(tool, forward)

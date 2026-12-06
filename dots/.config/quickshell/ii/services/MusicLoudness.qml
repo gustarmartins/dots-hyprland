@@ -24,6 +24,11 @@ Singleton {
     property real db: 0
     property real stepDb: 1
     property real targetLufs: -16
+    property real effectiveTargetLufs: -16
+    property bool ceilingCapped: false
+    property real ceiling: 0
+    property string outputDeviceId: ""
+    property string outputDeviceName: ""
     property string title: "Music loudness"
     property string preset: ""
     property string message: "Checking music…"
@@ -69,6 +74,11 @@ Singleton {
                 root.measuring = s.measuring; root.db = s.db; root.title = s.title;
                 root.preset = s.preset; root.message = s.message; root.stepDb = s.step_db;
                 root.targetLufs = s.target_lufs; root.followPresets = s.follow_presets;
+                root.effectiveTargetLufs = s.effective_target_lufs !== undefined ? s.effective_target_lufs : s.target_lufs;
+                root.ceilingCapped = s.ceiling_capped === true;
+                root.ceiling = s.ceiling !== undefined ? s.ceiling : 0;
+                root.outputDeviceId = s.output_device_id || "";
+                root.outputDeviceName = s.output_device_name || "";
                 root.edenDefault = s.eden_default === true;
                 root.autoMatch = s.auto_match === true; root.autoInterval = s.auto_interval || 30;
                 root.autoMessage = s.auto_message || "";

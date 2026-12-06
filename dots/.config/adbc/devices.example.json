@@ -1,0 +1,12 @@
+{
+  "phone": {
+    "name": "Android Phone",
+    "ports": [5555],
+    "models": ["EXAMPLE-MODEL-A"],
+    "devices": ["device-a"],
+    "serials": ["EXAMPLE_USB_SERIAL_01"],
+    "aliases": ["phone", "primary"],
+    "keywords": ["android-phone", "example-model-a"],
+    "lan_hints": ["192.0.2.10"]
+  }
+}

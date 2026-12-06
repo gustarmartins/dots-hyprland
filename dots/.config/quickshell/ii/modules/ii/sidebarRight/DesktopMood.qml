@@ -32,6 +32,7 @@ ColumnLayout {
             {label: "Light", value: "light"},
             {label: "Balanced", value: "balanced"},
             {label: "Cinema", value: "cinematic"},
+            {label: "Liquid Glass", value: "liquid_glass"},
             {label: "Aurora", value: "aurora"},
             {label: "Custom", value: "custom"}
         ].concat(DesktopEffects.savedPresets.map(entry => ({label: entry.name, value: "saved:" + entry.id})))

@@ -1,0 +1,13 @@
+#!/bin/sh
+# /usr/local/libexec/ii-greeter-session — runs inside the isolated greetd Hyprland compositor.
+set -u
+
+RT="${XDG_RUNTIME_DIR:-/tmp}"
+LOG="$RT/ii-greeter-qs.log"
+
+/usr/bin/quickshell --no-duplicate -p /usr/share/ii-greeter/shell.qml >"$LOG" 2>&1 || true
+
+# Ensure the greeter compositor exits cleanly once Quickshell quits (unlock or error).
+/usr/bin/hyprctl dispatch exit >/dev/null 2>&1 || true
+sleep 0.2
+exit 0

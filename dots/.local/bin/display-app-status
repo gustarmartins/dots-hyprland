@@ -101,15 +101,7 @@ def pick_monitor(monitors, preferred):
             desc = f"{m.get('make', '')} {m.get('model', '')} {m.get('description', '')}".lower()
             if pref in desc:
                 return m
-    # Default: prefer AOC display, then DP-1, then focused display, then first active.
-    for m in active:
-        make = (m.get("make") or "").lower()
-        desc = (m.get("description") or "").lower()
-        if make == "aoc" or "aoc" in desc:
-            return m
-    for m in active:
-        if m.get("name") == "DP-1":
-            return m
+    # Default: prefer focused display, then first active display.
     for m in active:
         if m.get("focused"):
             return m
@@ -120,8 +112,6 @@ def short_monitor_name(monitor):
     make = (monitor.get("make") or "").strip()
     model = (monitor.get("model") or "").strip()
     name = (monitor.get("name") or "").strip()
-    if make.upper() == "AOC" and model:
-        return f"AOC {model}"
     if make and model:
         return f"{make} {model}"
     return model or make or name or "Display"
@@ -645,7 +635,7 @@ def collect(preferred_monitor="", include_proc=True):
 
 def main():
     parser = argparse.ArgumentParser(description="Read-only Hyprland display presentation status")
-    parser.add_argument("--monitor", default="", help="Output name or make/model filter (default: auto AOC)")
+    parser.add_argument("--monitor", default="", help="Output name or make/model filter (default: focused output)")
     parser.add_argument("--no-proc", action="store_true", help="Skip /proc/<pid> Vulkan/WSI inspection")
     args = parser.parse_args()
     try:

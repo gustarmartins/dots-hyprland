@@ -58,6 +58,31 @@ Item {
             }
         },
         {
+            name: "gemini",
+            description: Translation.tr("Gemini 4 models, attachments, tools, request options and usage"),
+            execute: () => Ai.addMessage(Translation.tr(
+                "Choose `/model gemini-4-hydrogen` for free or paid chat, or `/model gemini-4-neon` for paid reasoning. Both accept text, images, audio, video and PDF and return text.\n\n" +
+                "Use `/attach PATH`, then send your question. Change reasoning with `/thinking low`, `medium`, `high` or `xhigh`. The token indicator includes thinking and cached input.\n\n" +
+                "Choose `/tool search`, `urls`, `maps`, `code` or `none`. Code runs at Google. For structured output, try `/options {\"generationConfig\":{\"responseMimeType\":\"application/json\"}}`. Use `/options {}` to reset.\n\n" +
+                "Advanced options use Gemini GenerateContent JSON. You can supply tool declarations or file-search store names. Return custom function results with `/respond [{\"result\":\"…\"}]`. This sidebar streams interactive requests up to 65,536 output tokens."
+            ), Ai.interfaceRole)
+        },
+        {
+            name: "thinking",
+            description: Translation.tr("Gemini 4 reasoning effort · low, medium, high, xhigh"),
+            execute: args => Ai.configureGemini("thinking", args.join(" ").trim().toLowerCase())
+        },
+        {
+            name: "options",
+            description: Translation.tr("Gemini 4 request JSON · generationConfig, tools, toolConfig, safetySettings. Use {} to reset."),
+            execute: args => Ai.configureGemini("options", args.join(" ").trim())
+        },
+        {
+            name: "respond",
+            description: Translation.tr("Return JSON results for Gemini 4 function calls in their original order"),
+            execute: args => Ai.respondGemini(args.join(" ").trim())
+        },
+        {
             name: "tool",
             description: Translation.tr("Set the tool to use for the model."),
             execute: args => {
@@ -257,11 +282,12 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                 Ai.addMessage(Translation.tr("Unknown command: ") + command, Ai.interfaceRole);
             }
         } else {
-            Ai.sendUserMessage(inputText);
+            if (!Ai.sendUserMessage(inputText)) return false;
         }
 
         // Wait for large pasted messages to finish affecting delegate height.
         messageListView.scrollToEndAfterLayout();
+        return true;
     }
 
     Process {
@@ -378,9 +404,10 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                     }
                     StatusSeparator {}
                     StatusItem {
-                        icon: "device_thermostat"
-                        statusText: Ai.temperature.toFixed(1)
-                        description: Translation.tr("Temperature\nChange with /temp VALUE")
+                        visible: Ai.gemini4 || !Ai.getModel()?.omit_temperature
+                        icon: Ai.gemini4 ? "psychology" : "device_thermostat"
+                        statusText: Ai.gemini4 ? Ai.thinkingLevel : Ai.temperature.toFixed(1)
+                        description: Ai.gemini4 ? Translation.tr("Reasoning effort · /thinking") : Translation.tr("Temperature\nChange with /temp VALUE")
                     }
                     StatusSeparator {
                         visible: Ai.tokenCount.total > 0
@@ -390,6 +417,7 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                         icon: "token"
                         statusText: Ai.tokenCount.total
                         description: Translation.tr("Total token count\nInput: %1\nOutput: %2").arg(Ai.tokenCount.input).arg(Ai.tokenCount.output)
+                            + (Ai.tokenCount.thoughts >= 0 ? Translation.tr("\nThinking: %1 · Cached input: %2").arg(Ai.tokenCount.thoughts).arg(Ai.tokenCount.cached) : "")
                     }
                 }
             }
@@ -724,8 +752,7 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                         }
 
                         function accept() {
-                            root.handleInput(text);
-                            text = "";
+                            if (root.handleInput(text)) text = "";
                         }
 
                         Keys.onPressed: event => {
@@ -746,8 +773,7 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                                 } else {
                                     // Accept text
                                     const inputText = messageInputField.text;
-                                    messageInputField.clear();
-                                    root.handleInput(inputText);
+                                    if (root.handleInput(inputText)) messageInputField.clear();
                                     event.accepted = true;
                                 }
                             } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
@@ -804,8 +830,7 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                         cursorShape: sendButton.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onClicked: {
                             const inputText = messageInputField.text;
-                            root.handleInput(inputText);
-                            messageInputField.clear();
+                            if (root.handleInput(inputText)) messageInputField.clear();
                         }
                     }
 
@@ -859,8 +884,8 @@ Inline w/ backslash and round brackets \\(e^{i\\pi} + 1 = 0\\)
                 ApiInputBoxIndicator {
                     // Tool indicator
                     icon: "service_toolbox"
-                    text: Ai.currentTool.charAt(0).toUpperCase() + Ai.currentTool.slice(1)
-                    tooltipText: Translation.tr("Current tool: %1\nSet it with %2tool TOOL").arg(Ai.currentTool).arg(root?.commandPrefix ?? "/")
+                    text: Ai.gemini4 && Ai.geminiOptions.tools !== undefined ? Translation.tr("Custom") : Ai.currentTool.charAt(0).toUpperCase() + Ai.currentTool.slice(1)
+                    tooltipText: Translation.tr("Current tool: %1\nSet it with %2tool TOOL").arg(Ai.gemini4 && Ai.geminiOptions.tools !== undefined ? "/options" : Ai.currentTool).arg(root?.commandPrefix ?? "/")
                 }
 
                 ApiInputBoxIndicator {

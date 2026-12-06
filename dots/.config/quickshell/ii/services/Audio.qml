@@ -228,6 +228,13 @@ Singleton {
     }
 
     // Controls
+    function setStartupVolume() {
+        if (sink.audio.volume === 1.0) return;
+        // Use the requested startup level as the baseline for subsequent changes.
+        volumeMonitor.lastReady = false;
+        sink.audio.volume = 1.0;
+    }
+
     function toggleMute() {
         if (!root.ready) return;
         Audio.sink.audio.muted = !Audio.sink.audio.muted

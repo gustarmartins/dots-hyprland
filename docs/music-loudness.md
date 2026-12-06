@@ -24,21 +24,30 @@ Manual − / + remains available while other apps play. **Match loudness** measu
 eight seconds at the final limiter's stereo output with FFmpeg EBU R128/true peak.
 Because that output is shared, matching is unavailable while another source feeds
 it; the card names the apps to pause. It also cancels if other audio appears
-during measurement. Its default target is −16 LUFS. It adds the lesser of missing
-loudness and measured peak headroom, leaving 0.5 dB below the existing ceiling.
-It never automatically makes a loud track quieter. This is a section measurement,
-not a whole-song guarantee or a continuous automatic volume rider. A section
-already reaching the ceiling may receive no automatic boost; manual buttons
-remain available. Since the gain precedes the effects, nonlinear processors can
-change the result; matching does not guarantee an exact output LUFS.
+during measurement. Its default target is −16 LUFS (remembered per audio output
+device, with quick presets for Quiet −20, Relaxed −18, Balanced −16, and Loud
+−14, and valid custom targets from −30 to −8 LUFS). If the active preset's
+limiter ceiling is low (for example −5 dB on a quiet headphone preset), the
+effective target is automatically capped at `ceiling − 10 dB` to avoid squashing
+dynamics into the limiter. One-shot matching trims loud tracks down (to −12 dB
+floor) and boosts quiet ones by the lesser of missing loudness and measured peak
+headroom, leaving 0.5 dB below the existing ceiling. This is a section
+measurement, not a whole-song guarantee or a continuous automatic volume rider.
+A section already reaching the ceiling may receive no automatic boost; manual
+buttons remain available. Since the gain precedes the effects, nonlinear
+processors can change the result; matching does not guarantee an exact output
+LUFS.
 
 **Auto match loudness** is an optional checkbox on the card and in Super+I →
-Audio. It starts the existing worker and checks an eight-second section every
-30 seconds by default (15, 30 or 60 seconds in settings). Each check raises or
-lowers only the selected app by at most 1 dB, toward the existing matching target.
-It leaves differences below 1 LU alone, limits automatic gain to −12…+6 dB,
-and caps increases by measured true-peak headroom. Very quiet sections below
-−40 LUFS or −55 dBTP are skipped rather than amplified. Paused/missing playback,
+Audio. It starts the existing worker and checks an eight-second section shortly
+after a new song resets gain, then every 30 seconds by default (15, 30 or 60
+seconds in settings). Each check turns loud tracks down faster (up to −3 dB per
+check, with a shorter follow-up if still noticeably too loud) and nudges quiet
+tracks up gently (at most +1 dB per check), toward the active device's effective
+target. It leaves differences below 1 LU alone, limits automatic gain to −12…+6
+dB, and caps increases by measured true-peak headroom. Very quiet sections below
+−40 LUFS or −55 dBTP, as well as sparse intros with >20 dB peak-to-average gap
+below −24 LUFS, are skipped rather than amplified. Paused/missing playback,
 another app audibly feeding the shared effects, bypass or a missing limiter suspends
 matching. A background game can keep a running stream open while outputting only
 silence. Auto mode monitors up to four other stereo playback streams alongside
@@ -98,7 +107,7 @@ No microphone is auto-connected and no cloud API is used.
 music-loudness status
 music-loudness enable
 music-loudness select-app exe:firefox  # use an id listed by status
-music-loudness eden-default true  # start Eden streams at +10 dB
+music-loudness eden-default true  # start Eden and Eglantine streams at +12 dB
 music-loudness adjust 1
 music-loudness match
 music-loudness auto-match true
@@ -133,4 +142,4 @@ a private PipeWire server and a disposable browser profile: +6 dB produced
 Live mpv verification also preserved 261 readable EasyEffects controls. These
 checks verify routing/gain behavior, not subjective listening preference.
 
-In Super+I → Audio → Music loudness, enable **Start Eden and Eglantine unmuted at +10 dB** to apply gain to Eden and Eglantine streams through the current effects. On startup, a restored mute or completely zero volume is cleared on that stream. Later mute and volume edits stay in effect. Super+N shows the applied value. Reset clears it for the current streams. Turning off the default removes its automatic gain and stops applying it to new streams.
+In Super+I → Audio → Music loudness, enable **Start Eden and Eglantine unmuted at +12 dB** to apply gain to Eden and Eglantine streams through the current effects. On startup, a restored mute or completely zero volume is cleared on that stream. Later mute and volume edits stay in effect. Super+N shows the applied value. Reset clears it for the current streams. Turning off the default removes its automatic gain and stops applying it to new streams.

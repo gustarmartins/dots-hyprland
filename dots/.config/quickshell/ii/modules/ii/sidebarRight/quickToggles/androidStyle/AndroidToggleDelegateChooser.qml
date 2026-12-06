@@ -18,6 +18,9 @@ DelegateChooser {
     signal openAudioInputDialog()
     signal openBluetoothDialog()
     signal openNightLightDialog()
+    signal openVrrDialog()
+    signal openSleepDialog()
+    signal openPolicyDialog(string page)
     signal openWifiDialog()
 
     property int columns: 7
@@ -26,6 +29,7 @@ DelegateChooser {
     role: "type"
 
     DelegateChoice { roleValue: "gpuMemory"; AndroidGpuMemoryToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -45,6 +49,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "memoryCompact"; AndroidMemoryCompactToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -64,6 +69,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "dropCaches"; AndroidMemoryDropCachesToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -83,6 +89,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "zramWriteback"; AndroidZramWritebackToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -102,6 +109,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "zramRecompress"; AndroidZramRecompressToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -140,6 +148,47 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "focusMode"; AndroidFocusModeToggle {
+        onOpenMenu: root.openPolicyDialog("performance")
+        required property int index
+        required property var modelData
+        buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
+        buttonData: modelData
+        editMode: root.editMode
+        expandedSize: modelData.size > 1
+        baseCellWidth: root.baseCellWidth
+        baseCellHeight: root.baseCellHeight
+        cellSpacing: root.spacing
+        cellSize: modelData.size
+        cellRows: modelData.height ?? 1
+        gridColumns: root.columns
+        x: (modelData.gridColumn ?? 0) * (root.baseCellWidth + root.spacing)
+        y: (modelData.gridRow ?? 0) * (root.baseCellHeight + root.spacing)
+        onTileResized: (index, width, height) => root.tileResized(index, width, height)
+        onTileMoved: (index, x, y) => root.tileMoved(index, x, y)
+    } }
+
+    DelegateChoice { roleValue: "buildQuota"; AndroidBuildQuotaToggle {
+        onOpenMenu: root.openPolicyDialog("buildQuota")
+        required property int index
+        required property var modelData
+        buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
+        buttonData: modelData
+        editMode: root.editMode
+        expandedSize: modelData.size > 1
+        baseCellWidth: root.baseCellWidth
+        baseCellHeight: root.baseCellHeight
+        cellSpacing: root.spacing
+        cellSize: modelData.size
+        cellRows: modelData.height ?? 1
+        gridColumns: root.columns
+        x: (modelData.gridColumn ?? 0) * (root.baseCellWidth + root.spacing)
+        y: (modelData.gridRow ?? 0) * (root.baseCellHeight + root.spacing)
+        onTileResized: (index, width, height) => root.tileResized(index, width, height)
+        onTileMoved: (index, x, y) => root.tileMoved(index, x, y)
+    } }
+
+    DelegateChoice { roleValue: "memoryTools"; AndroidMemoryToolsToggle {
+        onOpenMenu: root.openPolicyDialog("memoryTools")
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -377,6 +426,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "vrr"; AndroidVrrToggle {
+        onOpenMenu: root.openVrrDialog()
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)
@@ -434,6 +484,7 @@ DelegateChooser {
     } }
 
     DelegateChoice { roleValue: "idleInhibitor"; AndroidIdleInhibitorToggle {
+        onOpenMenu: root.openSleepDialog()
         required property int index
         required property var modelData
         buttonIndex: modelData.sourceIndex ?? (root.startingIndex + index)

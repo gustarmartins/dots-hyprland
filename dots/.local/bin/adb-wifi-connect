@@ -1,2 +1,10 @@
 #!/usr/bin/env bash
-exec "${ANDROID_ADB_DEMAND_TOOL:-${HOME}/.local/bin/android-adb-on-demand}" "$@"
+# Unified compatibility wrapper -> adb-connect-all
+set -euo pipefail
+TOOL="${ADB_CONNECT_ALL_TOOL:-${HOME}/.local/bin/adb-connect-all}"
+case "${1:-}" in
+  ls|list|status) shift; exec "$TOOL" --list "$@" ;;
+  scan) shift; exec "$TOOL" --scan "$@" ;;
+  c|connect) shift; exec "$TOOL" "$@" ;;
+  *) exec "$TOOL" "$@" ;;
+esac

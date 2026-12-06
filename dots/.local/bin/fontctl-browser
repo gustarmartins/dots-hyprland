@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Profile-scoped browser fonts. Never rewrite a running browser's Preferences.
+"""Font preferences stored in browser profiles, MarkText and the Obsidian vault.
 
 Firefox reads user.js at startup; prefs.js is deliberately never written here.
 Chromium has no user.js equivalent, so a busy profile is reported as deferred.
-No extension, content CSS injection, policy lock, watcher or browser restart.
 """
 import argparse
 import configparser
@@ -26,6 +25,8 @@ CONTRAST = 'gfx.font_rendering.freetype.enhanced_contrast'
 DOCUMENT = 'browser.display.use_document_fonts'
 # Firefox omits user values equal to built-in defaults when saving prefs.js.
 DEFAULT_PREFS = {FORCE: False, ENABLE: True, GAMMA: -1, CONTRAST: 0, DOCUMENT: 1}
+OBSIDIAN_FONT_KEYS = ('interfaceFontFamily', 'textFontFamily', 'monospaceFontFamily')
+MARKTEXT_FONT_KEYS = ('editorFontFamily', 'codeFontFamily')
 
 
 def read_prefs(path):
@@ -253,14 +254,113 @@ def status(home):
             print(f'{path}: {error}', file=sys.stderr)
 
 
+def obsidian_fonts(home, ui=None, mono=None):
+    path = home / 'Documents/Obsidian Vault/.obsidian/appearance.json'
+    try:
+        try:
+            original = path.read_bytes()
+        except FileNotFoundError:
+            if ui is not None:
+                print('Opensidian: vault appearance settings not found; skipped')
+            return 0
+        settings = json.loads(original)
+        if not isinstance(settings, dict):
+            raise ValueError('expected a JSON object')
+        if ui is None:
+            interface, text, code = (settings.get(key) or '(app default)' for key in OBSIDIAN_FONT_KEYS)
+            print(f'Opensidian {path.parent.parent}\n  Saved: UI={interface}, text={text}, mono={code}; loaded when the vault opens')
+            return 0
+
+        fonts = dict(zip(OBSIDIAN_FONT_KEYS, (ui, ui, mono)))
+        if all(settings.get(key) == value for key, value in fonts.items()):
+            print('Opensidian: fonts already current on disk')
+            return 0
+        settings.update(fonts)
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        backup = home / '.config/fontctl/backups' / (timestamp + '-opensidian')
+        write_backed_up(path, json.dumps(settings, ensure_ascii=False, indent=2) + '\n',
+                        backup, lambda: path.read_bytes() != original)
+        print(f'Opensidian: fonts saved for the next vault open\nOpensidian backup: {backup}')
+        return 0
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f'{path}: {error}', file=sys.stderr)
+    return 1
+
+
+def marktext_configs(home):
+    config = Path(os.environ.get('XDG_CONFIG_HOME', home / '.config'))
+    candidates = [
+        config / 'marktext/preferences.json',
+        home / '.var/app/com.github.marktext.marktext/config/marktext/preferences.json',
+    ]
+    return sorted({path.resolve() for path in candidates if path.is_file()})
+
+
+def marktext_fonts(home, ui=None, mono=None):
+    paths = marktext_configs(home)
+    if not paths:
+        if ui is not None:
+            print('MarkText: preferences not found; skipped')
+        return 0
+    backup = home / '.config/fontctl/backups' / (datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '-marktext')
+    failures = 0
+    for path in paths:
+        try:
+            original = path.read_bytes()
+            settings = json.loads(original)
+            if not isinstance(settings, dict):
+                raise ValueError('expected a JSON object')
+            busy = chromium_busy(path.parent)
+            if ui is None:
+                editor, code = (settings.get(key) or '(app default)' for key in MARKTEXT_FONT_KEYS)
+                state = 'RUNNING: disk preferences may differ' if busy else 'closed'
+                print(f'MarkText {path.parent}\n  Saved: editor={editor}, code={code}; {state}')
+                continue
+
+            fonts = dict(zip(MARKTEXT_FONT_KEYS, (ui.strip(), mono.strip())))
+            if all(settings.get(key) == value for key, value in fonts.items()):
+                print(f'MarkText {path.parent}: fonts already current on disk')
+                continue
+            if busy:
+                print(f'DEFERRED {path.parent}: MarkText is running; close it and run fontctl sync-marktext',
+                      file=sys.stderr)
+                failures += 1
+                continue
+            settings.update(fonts)
+            write_backed_up(path, json.dumps(settings, ensure_ascii=False, indent=2) + '\n',
+                            backup, lambda p=path, orig=original: chromium_busy(p.parent) or p.read_bytes() != orig)
+            print(f'MarkText {path.parent}: fonts saved for the next launch')
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f'{path}: {error}', file=sys.stderr)
+            failures += 1
+    if backup.exists():
+        print(f'MarkText backup: {backup}')
+    return 1 if failures else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['apply', 'status'])
+    parser.add_argument('command', choices=[
+        'apply', 'status', 'apply-obsidian', 'status-obsidian',
+        'apply-marktext', 'status-marktext',
+    ])
     for name in ('ui', 'mono', 'serif'):
         parser.add_argument('--' + name)
     parser.add_argument('--subpixel', choices=['rgb', 'bgr', 'none', 'vrgb', 'vbgr'], default='rgb')
     parser.add_argument('--rendering-only', action='store_true')
     args = parser.parse_args()
+    if args.command == 'status-obsidian':
+        return obsidian_fonts(Path.home())
+    if args.command == 'apply-obsidian':
+        if not all((args.ui, args.mono)):
+            parser.error('apply-obsidian requires --ui and --mono')
+        return obsidian_fonts(Path.home(), args.ui, args.mono)
+    if args.command == 'status-marktext':
+        return marktext_fonts(Path.home())
+    if args.command == 'apply-marktext':
+        if not all((args.ui, args.mono)):
+            parser.error('apply-marktext requires --ui and --mono')
+        return marktext_fonts(Path.home(), args.ui, args.mono)
     if args.command == 'status':
         status(Path.home())
         return 0

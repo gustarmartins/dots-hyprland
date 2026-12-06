@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -24,6 +25,13 @@ shutil.copytree(REPO / 'dots/.config/quickshell/ii', OUT / 'config/quickshell/ii
 config = OUT / 'config/illogical-impulse/config.json'
 config.parent.mkdir(parents=True)
 initial = json.loads((REPO / 'profile/illogical-impulse/config.json').read_text())
+dock_test = '--dock' in sys.argv
+if dock_test:
+    initial['dock'] = dict(enable=False, pinnedApps=['foot'], height=40)
+    launchers = OUT/'data/applications'
+    launchers.mkdir(parents=True)
+    (launchers/'com.mekki.Inkpad.desktop').write_text(
+        '[Desktop Entry]\nType=Application\nName=Inkpad Studio\nExec=/usr/bin/true\nIcon=accessories-text-editor\nStartupWMClass=InkpadWindow\n')
 initial['settingsTestSentinel'] = {'preserve': ['unrelated', 42]}
 config.write_text(json.dumps(initial, indent=2))
 initial_bytes = config.read_bytes()
@@ -45,6 +53,21 @@ helper.chmod(0o755)
 kitty_monitor_helper = OUT / '.local/bin/kitty-font-monitor'
 shutil.copy2(REPO / 'dots/.local/bin/kitty-font-monitor', kitty_monitor_helper)
 kitty_monitor_helper.chmod(0o755)
+sleep_ps = OUT / 'sleep-power-supply'
+(sleep_ps / 'ACAD').mkdir(parents=True)
+(sleep_ps / 'ACAD/type').write_text('Mains\n')
+(sleep_ps / 'ACAD/online').write_text('1\n')
+(sleep_ps / 'BAT1').mkdir(parents=True)
+(sleep_ps / 'BAT1/type').write_text('Battery\n')
+(sleep_ps / 'BAT1/status').write_text('Full\n')
+sleep_helper = OUT / '.local/bin/sleepctl'
+sleep_helper.write_text(
+    '#!/bin/sh\n'
+    f'export SLEEPCTL_NO_SYSTEM=1 SLEEPCTL_CONFIG_DIR="{OUT}/config/hypr" '
+    f'SLEEPCTL_RUNTIME_DIR="{RUNTIME}" SLEEPCTL_POWER_SUPPLY_DIR="{sleep_ps}"\n'
+    f'exec python3 "{REPO / "dots/.local/bin/sleepctl"}" "$@"\n'
+)
+sleep_helper.chmod(0o755)
 (OUT / 'config/kitty').mkdir(parents=True, exist_ok=True)
 (OUT / 'config/kitty/kitty.conf').write_text('font_family JetBrainsMono Nerd Font Mono\nfont_size 11\n')
 for name, output in [('desktop-effects', '[]'), ('easyeffects-qs', '{}')]:
@@ -148,6 +171,17 @@ focus_qml.write_text(focus_qml.read_text().replace('"/run/cryod"', json.dumps(st
                      .replace('"/run/focus-mode"', json.dumps(str(focus_run)))
                      .replace('"/var/lib/cryod-desktop"', json.dumps(str(focus_state))))
 env = os.environ.copy()
+if dock_test:
+    picker_ctl = OUT/'.local/bin/hyprctl'
+    picker_ctl.write_text('''#!/usr/bin/python3
+import json,sys
+from pathlib import Path
+if sys.argv[1:] != ['-j','clients']: sys.exit(1)
+with (Path.home()/'fetches').open('a') as log: print('fetch',file=log)
+print(json.dumps([{'class':'InkpadWindow'}, {'class':'com.mekki.Inkpad'}, {'class':'NoLauncherFixture'}]))
+''')
+    picker_ctl.chmod(0o755)
+    env['PATH'] = str(picker_ctl.parent) + ':/usr/bin'
 for key in ['WAYLAND_DISPLAY', 'HYPRLAND_INSTANCE_SIGNATURE']:
     env.pop(key, None)
 env.update(HOME=str(OUT), XDG_CONFIG_HOME=str(OUT / 'config'),
@@ -183,7 +217,7 @@ probe = r'''
         function locate(name: string): string {
             const node = root.testFind(name); if (!node) return "null";
             const at = node.mapToItem(null, node.width / 2, node.height / 2);
-            return JSON.stringify({x:at.x,y:at.y,width:node.width,height:node.height,visible:node.visible,enabled:node.enabled,checked:node.checked ?? null,text:node.text ?? "",accessibleName:node.Accessible.name ?? "",error:node.error ?? ""});
+            return JSON.stringify({x:at.x,y:at.y,width:node.width,height:node.height,visible:node.visible,enabled:node.enabled,checked:node.checked ?? null,text:node.text ?? "",accessibleName:node.Accessible.name ?? "",accessibleDescription:node.Accessible.description ?? "",error:node.error ?? ""});
         }
         function text(name: string, value: string): void { const node=root.testFind(name); if (node) node.text=value; }
         function reveal(name: string): void {
@@ -206,6 +240,27 @@ probe = r'''
                 paths:[...group.entries, ...(group.timings || [])].filter(e => root.testFind("setting:" + e.path)).map(e => e.path)
             })));
         }
+        function barRows(): string {
+            function findCaption(item, text) {
+                if (item.visible && item.text === text) return item;
+                for (const child of item.children || []) {
+                    const label=findCaption(child,text);
+                    if (label) return label;
+                }
+                return null;
+            }
+            const rows=Catalog.entries.filter(e => e.page === "bar");
+            return JSON.stringify(rows.map(e => {
+                const row=root.testFind("setting:" + e.path);
+                const label=row && findCaption(row,e.description);
+                if (!label) return {path:e.path,fits:false};
+                const at=label.mapToItem(row,0,0);
+                return {path:e.path,fits:label.width>0 && label.height>0
+                    && label.paintedWidth<=label.width+1 && label.paintedHeight<=label.height+1
+                    && at.y>=0 && at.y+label.height<=row.height+1};
+            }));
+        }
+        function screenName(): string {return Quickshell.screens[0].name}
         function resize(width: int, height: int): void { root.width=width;root.height=height; }
         function value(path: string): string { let o=Config.options; for (const key of path.split(".")) o=o[key];return JSON.stringify(o); }
     }
@@ -276,6 +331,45 @@ def screenshot(name):
 try:
     until(lambda: json.loads(call('settings', 'status'))['ready'], timeout=60)
     time.sleep(.3)
+    if dock_test:
+        call('settings', 'search', 'most used')
+        click('toggle:dock.enable')
+        until(lambda: read('dock.enable'))
+        call('settings', 'open', 'workspaces')
+        type_text('dock-app-search', 'Inkpad')
+        until(lambda: json.loads(call('test', 'locate', 'dock-pin-com.mekki.Inkpad')))
+        assert not (OUT/'fetches').exists(), 'Searching installed apps fetched the live desktop'
+        click('dock-fetch-open')
+        until(lambda: (OUT/'fetches').exists())
+        click('dock-pin-com.mekki.Inkpad')
+        until(lambda: read('dock.pinnedApps') == ['foot', 'com.mekki.Inkpad'])
+        click('dock-pin-NoLauncherFixture')
+        until(lambda: 'NoLauncherFixture' in read('dock.pinnedApps'))
+        click('dock-remove-NoLauncherFixture')
+        until(lambda: 'NoLauncherFixture' not in read('dock.pinnedApps'))
+        click('dock-earlier-com.mekki.Inkpad')
+        until(lambda: read('dock.pinnedApps') == ['com.mekki.Inkpad', 'foot'])
+        screenshot('dock-app-picker')
+        click('dock-remove-foot')
+        until(lambda: read('dock.pinnedApps') == ['com.mekki.Inkpad'])
+        select('dock.monitorOverrides')
+        call('settings','open','workspaces')
+        until(lambda: json.loads(call('test', 'locate', 'dock-layout-preview')))
+        call('test', 'reveal', 'dock-layout-preview')
+        time.sleep(.18)
+        box = json.loads(call('test','locate','dock-layout-preview'))
+        window = subprocess.check_output(['xdotool','search','--name','^illogical-impulse Settings$'],env=env,text=True).splitlines()[-1]
+        subprocess.run(['xdotool','mousemove','--window',window,str(round(box['x']+box['width']/2-3)),
+                        str(round(box['y']+box['height']/4)), 'click','1'],env=env,check=True)
+        until(lambda: any(r.get('edge') == 'right' and r.get('alignment') == 'end' for r in read('dock.monitorOverrides')))
+        screenshot('dock-display-editor')
+        call('test','resize','700','650')
+        time.sleep(.2)
+        screenshot('dock-display-compact')
+        assert (OUT/'fetches').read_text().splitlines() == ['fetch']
+        assert read('settingsTestSentinel') == initial['settingsTestSentinel']
+        print('PASS Super+I actual clicks, installed search, manual-only snapshot, launcher aliases, order and removal, compact display editor', flush=True)
+        sys.exit(0)
     assert json.loads(call('settings','status'))['page']=='design'
     assert json.loads(call('settings','status'))['pages'][0]=='design'
     emergency_state = OUT / 'config/hypr/emergency-terminal.state'
@@ -360,6 +454,10 @@ try:
         groups = until(all_timings)
         ids = [g['page'] for g in groups]
         assert ids == [page for page in pages if page in ids] and all(g['rendered'] for g in groups), (query, groups)
+    call('settings', 'search', 'verbose')
+    details = until(lambda: json.loads(call('test', 'locate', 'toggle:bar.verbose')))
+    assert details['accessibleName'] == 'Show more detail on the horizontal bar'
+    assert all(word in details['accessibleDescription'] for word in ('date', 'track title', 'utility buttons'))
     call('settings', 'search', 'weather poll')
     assert {p for g in json.loads(call('test', 'searchGroups')) for p in g['paths']} == {'bar.weather.enable', 'background.widgets.weather.enable', 'bar.weather.fetchInterval'}
     call('settings', 'search', 'quux-nonexistent-fbf309')
@@ -383,6 +481,20 @@ try:
     call('settings', 'open', 'wallpaper')
     assert json.loads(call('test','locate','wallpaperHistoryGrid')) is None
     assert json.loads(call('test','locate','setting:background.discovery.rotate'))
+    call('settings', 'open', 'session')
+    until(lambda: (n := json.loads(call('test', 'locate', 'sleepSettingsKeepAwake'))) and n['enabled'])
+    until(lambda: json.loads(call('test', 'locate', 'sleepDoctorVerdictBadge')))
+    assert json.loads(call('test', 'locate', 'sleepTestFreezer')) is None
+    click('sleepExpandTests')
+    until(lambda: json.loads(call('test', 'locate', 'sleepTestFreezer')))
+    click('sleepExpandWakeups')
+    screenshot('session')
+    click('sleepSettingsKeepAwake')
+    sleep_policy = OUT / 'config/hypr/sleep-policy.json'
+    until(lambda: sleep_policy.exists() and json.loads(sleep_policy.read_text())['keepAwake'] is True)
+    click('sleepSettingsKeepAwake')
+    until(lambda: json.loads(sleep_policy.read_text())['keepAwake'] is False)
+    assert config.read_bytes() == initial_bytes, 'Session sleep toolkit wrote config.json'
     call('settings', 'open', 'mail')
     until(lambda: json.loads(call('test', 'locate', 'mailMaster:switch'))['enabled'])
     click('mailMaster:switch')
@@ -467,6 +579,27 @@ try:
     until(lambda: json.loads(call('test','design'))['dirty'])
     click('designApply')
     until(lambda: not json.loads(call('test','design'))['dirty'])
+    call('test','resize','1180','800')
+    select('bar.perMonitor')
+    if not json.loads(call('test','locate','toggle:bar.perMonitor'))['checked']:
+        click('toggle:bar.perMonitor')
+    until(lambda: read('bar.perMonitor'))
+    output=call('test','screenName')
+    select('bar.monitorOverrides')
+    for field, keys, value in [('edge',['Home','Down','Return'],'top'),('visibility',['End','Return'],'always')]:
+        click('bar-monitor-'+field+':'+output)
+        subprocess.run(['xdotool','key','--clearmodifiers',*keys],env=env,check=True)
+        until(lambda: any(r.get('output')==output and r.get(field)==value for r in read('bar.monitorOverrides')))
+    call('settings','open','bar')
+    bar_config=config.read_bytes()
+    for width in (1180,700):
+        call('test','resize',str(width),'650')
+        def all_fit():
+            rows=json.loads(call('test','barRows'))
+            return rows if rows and all(r['fits'] for r in rows) else None
+        rows=until(all_fit)
+    assert config.read_bytes()==bar_config, 'Viewing or resizing Bar wrote settings'
+    print(f'PASS: {len(rows)} Bar descriptions fit at 1180 and 700 px; per-output position and visibility persisted through the real settings controls',flush=True)
     print('PASS: 18 timing controls across tabs, shared search words, ordered tab groups, live numeric editing and staged design Apply', flush=True)
 finally:
     process.terminate()

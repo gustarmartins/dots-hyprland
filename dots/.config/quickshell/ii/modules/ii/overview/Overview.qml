@@ -20,6 +20,7 @@ Scope {
         property string searchingText: ""
         readonly property HyprlandMonitor monitor: Hyprland.monitorFor(panelWindow.screen)
         property bool monitorIsFocused: (Hyprland.focusedMonitor?.id == monitor?.id)
+        screen: GlobalStates.overviewScreen
         visible: GlobalStates.overviewOpen
 
         WlrLayershell.namespace: "quickshell:overview"
@@ -30,6 +31,15 @@ Scope {
         mask: Region {
             item: GlobalStates.overviewOpen ? columnLayout : null
         }
+        SurfaceRegion {
+            id: overviewBlurRegion
+            surface: GlobalStates.overviewOpen && panelWindow.searchingText === ""
+                ? (overviewLoader.item?.glassSurface ?? null)
+                : null
+        }
+        BackgroundEffect.blurRegion: GlobalStates.overviewOpen && Config.options.appearance.transparency.enable
+            && DesktopEffects.settings.blur !== false
+            && panelWindow.searchingText === "" && overviewLoader.item?.glassSurface ? overviewBlurRegion : null
 
         anchors {
             top: true
@@ -44,7 +54,7 @@ Scope {
                 if (!GlobalStates.overviewOpen) {
                     searchWidget.disableExpandAnimation();
                     overviewScope.dontAutoCancelSearch = false;
-                    GlobalFocusGrab.dismiss();
+                    GlobalFocusGrab.removeDismissable(panelWindow);
                 } else {
                     if (!overviewScope.dontAutoCancelSearch) {
                         searchWidget.cancelSearch();
@@ -92,14 +102,58 @@ Scope {
                 }
             }
 
-            OverviewContentLoader {
-                id: overviewLoader
+            Item {
+                id: overviewMorphContainer
                 anchors.horizontalCenter: parent.horizontalCenter
-                shown: GlobalStates.overviewOpen
-                featureEnabled: Config?.options.overview.enable ?? true
-                sourceComponent: OverviewWidget {
-                    screen: panelWindow.screen
-                    visible: (panelWindow.searchingText == "")
+
+                readonly property bool gridShown: GlobalStates.overviewOpen && panelWindow.searchingText === ""
+                property real morph: gridShown ? 1.0 : 0.0
+
+                Behavior on morph {
+                    enabled: WorkspaceMotion.duration > 0 && GlobalStates.overviewOpen
+                    NumberAnimation {
+                        duration: overviewMorphContainer.gridShown
+                            ? WorkspaceMotion.duration
+                            : Math.round(WorkspaceMotion.duration * 0.78)
+                        easing.type: overviewMorphContainer.gridShown
+                            ? WorkspaceMotion.enterCurve
+                            : WorkspaceMotion.exitCurve
+                        easing.overshoot: WorkspaceMotion.springOvershoot
+                    }
+                }
+
+                // Target width ratio so Liquid Glass funnels cleanly into the search pill width.
+                readonly property real funnelXRatio: Math.max(0.32, Math.min(0.68,
+                    (searchWidget.implicitWidth || 480) / Math.max(1, overviewLoader.implicitWidth || 1200)))
+                readonly property real minScaleX: WorkspaceMotion.isLiquidGlass ? funnelXRatio : (WorkspaceMotion.isFastStyle ? 0.94 : 0.88)
+                readonly property real minScaleY: WorkspaceMotion.isLiquidGlass ? 0.16 : (WorkspaceMotion.isFastStyle ? 0.82 : 0.65)
+                readonly property real tuckOffsetY: WorkspaceMotion.isLiquidGlass ? -28 : (WorkspaceMotion.isFastStyle ? -10 : -18)
+
+                visible: morph > 0.01
+                implicitWidth: overviewLoader.implicitWidth
+                implicitHeight: Math.max(0, overviewLoader.implicitHeight * Math.min(1.0, Math.max(0.0, morph)))
+                opacity: Math.max(0.0, Math.min(1.0, WorkspaceMotion.isLiquidGlass ? Math.pow(Math.max(0.0, morph), 1.35) : morph))
+
+                transform: [
+                    Scale {
+                        origin.x: overviewMorphContainer.width / 2
+                        origin.y: 0
+                        xScale: overviewMorphContainer.minScaleX + (1.0 - overviewMorphContainer.minScaleX) * Math.min(1.05, Math.max(0.0, overviewMorphContainer.morph))
+                        yScale: overviewMorphContainer.minScaleY + (1.0 - overviewMorphContainer.minScaleY) * Math.min(1.05, Math.max(0.0, overviewMorphContainer.morph))
+                    },
+                    Translate {
+                        y: (1.0 - Math.min(1.0, Math.max(0.0, overviewMorphContainer.morph))) * overviewMorphContainer.tuckOffsetY
+                    }
+                ]
+
+                OverviewContentLoader {
+                    id: overviewLoader
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    shown: GlobalStates.overviewOpen
+                    featureEnabled: Config?.options.overview.enable ?? true
+                    sourceComponent: OverviewWidget {
+                        screen: panelWindow.screen
+                    }
                 }
             }
         }

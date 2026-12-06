@@ -8,7 +8,7 @@ _prefix='illogical-impulse'
 _pkgname=quickshell
 pkgname="$_prefix-$_pkgname-git"
 pkgver=0.3.2.r11.g9b0f339
-pkgrel=1
+pkgrel=2
 pkgdesc="$_pkgname-git pinned commit and extra deps for $_prefix"
 arch=(x86_64 aarch64)
 url='https://git.outfoxxed.me/quickshell/quickshell'
@@ -71,8 +71,8 @@ sha256sums=('SKIP'
   'd02da428ae72ca6bec2bf1be224674b39aaf7ddbff03d8c09a2f1eb81bd1cbdb'
   'f725b6dae8d22bc199d389af8f1d65c563e52ba52a10ac0fa2711619d6a92b2d'
   '3653831ef194d92b72c7646e40a3868aa386b4556946a70aa1086505b645074e'
-  '3621ba5b1fa29d62b39eef39a5f8a4c4511dd079226fe8b1ce4ba893e3c8b494'
-  'f6170647749c1a7167979c18f180cb81d6d348596017814efbf16f4c4c1c60cd'
+  '2d9a0ce4009159b4e980e4f35068c85a0fda12863733b67e104ea909e9667c1d'
+  '3360bbde6f338d751399c0c73dfd812da384ab5b163f4ef8d8241be23a88148e'
 )
 
 prepare() {

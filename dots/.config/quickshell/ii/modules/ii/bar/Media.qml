@@ -5,6 +5,7 @@ import qs
 import qs.modules.common.functions
 
 import QtQuick
+import Quickshell
 import QtQuick.Layouts
 import Quickshell.Services.Mpris
 import Quickshell.Hyprland
@@ -37,7 +38,7 @@ Item {
             } else if (event.button === Qt.ForwardButton || event.button === Qt.RightButton) {
                 activePlayer.next();
             } else if (event.button === Qt.LeftButton) {
-                GlobalStates.mediaControlsOpen = !GlobalStates.mediaControlsOpen
+                GlobalStates.toggleMediaFromBar(root.QsWindow.window.screen)
             }
         }
     }
@@ -54,7 +55,8 @@ Item {
             lineWidth: Appearance.rounding.unsharpen
             value: activePlayer?.position / activePlayer?.length
             implicitSize: 20
-            colPrimary: Appearance.colors.colOnSecondaryContainer
+            colPrimary: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnSecondaryContainer
+            colSecondary: Appearance.liquidGlass.enabled ? Qt.alpha(Appearance.liquidGlass.barForegroundColor, 0.22) : Appearance.colors.colSecondaryContainer
             enableAnimation: false
 
             Item {
@@ -67,7 +69,7 @@ Item {
                     fill: 1
                     text: activePlayer?.isPlaying ? "pause" : "music_note"
                     iconSize: Appearance.font.pixelSize.normal
-                    color: Appearance.m3colors.m3onSecondaryContainer
+                    color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.m3colors.m3onSecondaryContainer
                 }
             }
         }
@@ -80,7 +82,7 @@ Item {
             Layout.rightMargin: rowLayout.spacing
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight // Truncates the text on the right
-            color: Appearance.colors.colOnLayer1
+            color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer1
             text: `${cleanedTitle}${activePlayer?.trackArtist ? ' • ' + activePlayer.trackArtist : ''}`
         }
 

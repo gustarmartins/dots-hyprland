@@ -1,11 +1,11 @@
-import qs.modules.common
 import QtQuick
-import QtQuick.Layouts
+import qs.modules.common
 
 Rectangle {
-    Layout.topMargin: Appearance.sizes.elevationMargin + dockRow.padding + Appearance.rounding.normal
-    Layout.bottomMargin: Appearance.sizes.hyprlandGapsOut + dockRow.padding + Appearance.rounding.normal
-    Layout.fillHeight: true
-    implicitWidth: 1
-    color: Appearance.colors.colOutlineVariant
+    required property bool vertical
+    required property int cell
+    anchors.centerIn: parent
+    width: vertical ? Math.round(cell * 0.45) : 1
+    height: vertical ? 1 : Math.round(cell * 0.45)
+    color: Qt.alpha(Appearance.liquidGlass.barForegroundColor, 0.28)
 }

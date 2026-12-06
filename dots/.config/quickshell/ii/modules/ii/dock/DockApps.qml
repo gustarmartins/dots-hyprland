@@ -1,228 +1,102 @@
 pragma ComponentBehavior: Bound
-import Qt5Compat.GraphicalEffects
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Layouts
 import Quickshell
-import Quickshell.Widgets
 import Quickshell.Wayland
-import qs.services
 import qs.modules.common
-import qs.modules.common.widgets
-import qs.modules.common.functions
+import qs.services
 
 Item {
     id: root
-    property real maxWindowPreviewHeight: 200
-    property real maxWindowPreviewWidth: 300
-    property real windowControlsHeight: 30
-    property real buttonPadding: 5
+    objectName: "dock-app-list"
+    required property var placement
+    required property int cell
+    required property int inward
+    readonly property bool vertical: placement.vertical
+    readonly property var entries: {
+        const local = (placement.prefs.windows || Config.options.dock.windowScope) === "display";
+        const pins = placement.prefs.pinnedApps;
+        if (!local && !DockPlacement.hasPinList(pins)) return TaskbarApps.dockApps;
+        const windows = ToplevelManager.toplevels.values;
+        return TaskbarApps.forDock(TaskbarApps.grouped(pins ?? Config.options.dock.pinnedApps, local ? windows.filter(win => {
+            const client = HyprlandData.clientForToplevel(win);
+            return client ? client.monitor === placement.monitor?.id : win.screens.includes(placement.modelData);
+        }) : windows));
+    }
+    readonly property int naturalLength: entries.reduce((total, entry) => total + (entry.appId === "SEPARATOR" ? 9 : cell), 0)
+    property Item hoveredButton: null
+    property Item previewButton: null
+    readonly property bool previewOpen: !!previewButton?.app?.toplevels?.length
 
-    property Item lastHoveredButton: null
-    property bool buttonHovered: false
-    property bool requestDockShow: previewPopup.show
-
-    Layout.fillHeight: true
-    Layout.topMargin: Appearance.sizes.hyprlandGapsOut
-    implicitWidth: listView.implicitWidth
-
-    function popupCenterXForButton(button) {
-        if (!button || !root.QsWindow)
-            return 0;
-        return root.QsWindow.mapFromItem(button, button.width / 2, 0).x;
+    function hover(button, entered) {
+        if (entered) hoveredButton = button;
+        else if (hoveredButton === button) hoveredButton = null;
+        previewDelay.restart();
+    }
+    function dismiss() {
+        previewDelay.stop();
+        previewButton = null;
+    }
+    Timer {
+        id: previewDelay
+        interval: root.hoveredButton && !root.previewButton ? 260 : 140
+        onTriggered: {
+            if (root.hoveredButton?.app?.toplevels?.length) root.previewButton = root.hoveredButton;
+            else if (!previews.item?.hovered) root.previewButton = null;
+        }
     }
 
-    StyledListView {
-        id: listView
-        spacing: 2
-        orientation: ListView.Horizontal
-        anchors {
-            top: parent.top
-            bottom: parent.bottom
-        }
-        implicitWidth: contentWidth
-
-        Behavior on implicitWidth {
-            animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-        }
-
-        model: ScriptModel {
-            objectProp: "appId"
-            values: TaskbarApps.apps
-        }
-        delegate: DockAppButton {
+    ListView {
+        id: list
+        anchors.fill: parent
+        orientation: root.vertical ? ListView.Vertical : ListView.Horizontal
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: root.naturalLength > (root.vertical ? height : width)
+        onMovementStarted: root.dismiss()
+        model: ScriptModel { objectProp: "appId"; values: root.entries }
+        delegate: Item {
+            id: slot
             required property var modelData
-            appToplevel: modelData
-            appListRoot: root
-
-            topInset: Appearance.sizes.hyprlandGapsOut + root.buttonPadding
-            bottomInset: Appearance.sizes.hyprlandGapsOut + root.buttonPadding
+            readonly property bool separator: modelData.appId === "SEPARATOR"
+            width: separator && !root.vertical ? 9 : root.cell
+            height: separator && root.vertical ? 9 : root.cell
+            Loader {
+                anchors.fill: parent
+                sourceComponent: slot.separator ? divider : appButton
+            }
+            Component { id: divider; Item { DockSeparator { vertical: root.vertical; cell: root.cell } } }
+            Component {
+                id: appButton
+                DockAppButton {
+                    app: slot.modelData
+                    appList: root
+                    size: root.cell
+                    inward: root.inward
+                }
+            }
+        }
+        displaced: Transition { NumberAnimation { properties: "x,y"; duration: WorkspaceMotion.duration; easing.type: Easing.OutCubic } }
+        add: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: WorkspaceMotion.duration } }
+        WheelHandler {
+            enabled: list.interactive && !root.vertical
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => {
+                const delta = event.pixelDelta.x || event.pixelDelta.y || (event.angleDelta.x || event.angleDelta.y) * root.cell / 120;
+                list.contentX = Math.max(0, Math.min(list.contentWidth - list.width, list.contentX - delta));
+                root.dismiss();
+                event.accepted = true;
+            }
         }
     }
 
-    PopupWindow {
-        id: previewPopup
-        property var appTopLevel: root.lastHoveredButton?.appToplevel
-
-        property bool shouldShow: (popupMouseArea.containsMouse || root.buttonHovered) && appTopLevel && appTopLevel.toplevels && appTopLevel.toplevels.length > 0
-
-        property bool show: false
-        property real cachedCenterX: 0
-
-        Connections {
-            target: root
-            function onLastHoveredButtonChanged() {
-                if (root.lastHoveredButton && root.QsWindow)
-                    previewPopup.cachedCenterX = root.popupCenterXForButton(root.lastHoveredButton);
-            }
-            function onButtonHoveredChanged() {
-                if (root.buttonHovered && root.lastHoveredButton && root.QsWindow)
-                    previewPopup.cachedCenterX = root.popupCenterXForButton(root.lastHoveredButton);
-                updateTimer.restart();
-            }
-        }
-
-        onShouldShowChanged: {
-            updateTimer.restart();
-        }
-
-        Timer {
-            id: updateTimer
-            interval: 100
-            onTriggered: {
-                previewPopup.show = previewPopup.shouldShow;
-            }
-        }
-
-        anchor {
-            window: root.QsWindow.window
-            adjustment: PopupAdjustment.None
-            gravity: Edges.Top | Edges.Right
-            edges: Edges.Top | Edges.Left
-        }
-
-        visible: popupBackground.opacity > 0
-        color: "transparent"
-        implicitWidth: root.QsWindow.window?.width ?? 1
-        implicitHeight: popupMouseArea.implicitHeight + root.windowControlsHeight + Appearance.sizes.elevationMargin * 2
-
-        MouseArea {
-            id: popupMouseArea
-            anchors.bottom: parent.bottom
-            implicitWidth: popupBackground.implicitWidth + Appearance.sizes.elevationMargin * 2
-            implicitHeight: root.maxWindowPreviewHeight + root.windowControlsHeight + Appearance.sizes.elevationMargin * 2
-            hoverEnabled: true
-            x: previewPopup.cachedCenterX - width / 2
-
-            StyledRectangularShadow {
-                target: popupBackground
-                opacity: previewPopup.show ? 1 : 0
-                visible: opacity > 0
-                Behavior on opacity {
-                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                }
-            }
-
-            Rectangle {
-                id: popupBackground
-                property real padding: 5
-                opacity: previewPopup.show ? 1 : 0
-                visible: opacity > 0
-                Behavior on opacity {
-                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                }
-                clip: true
-                color: Appearance.m3colors.m3surfaceContainer
-                radius: Appearance.rounding.normal
-                anchors.bottom: parent.bottom
-                anchors.bottomMargin: Appearance.sizes.elevationMargin
-                anchors.horizontalCenter: parent.horizontalCenter
-                implicitHeight: previewRowLayout.implicitHeight + padding * 2
-                implicitWidth: previewRowLayout.implicitWidth + padding * 2
-                Behavior on implicitWidth {
-                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                }
-                Behavior on implicitHeight {
-                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                }
-
-                RowLayout {
-                    id: previewRowLayout
-                    anchors.centerIn: parent
-                    Repeater {
-                        model: ScriptModel {
-                            values: previewPopup.appTopLevel?.toplevels ?? []
-                        }
-                        RippleButton {
-                            id: windowButton
-                            Layout.fillHeight: true
-                            required property var modelData
-                            padding: 0
-                            middleClickAction: () => {
-                                windowButton.modelData?.close();
-                            }
-                            onClicked: {
-                                windowButton.modelData?.activate();
-                            }
-                            contentItem: ColumnLayout {
-                                implicitWidth: screencopyView.implicitWidth
-                                implicitHeight: screencopyView.implicitHeight
-
-                                ButtonGroup {
-                                    contentWidth: parent.width - anchors.margins * 2
-                                    StyledText {
-                                        Layout.margins: 5
-                                        Layout.fillWidth: true
-                                        font.pixelSize: Appearance.font.pixelSize.small
-                                        text: windowButton.modelData?.title
-                                        elide: Text.ElideRight
-                                        color: Appearance.m3colors.m3onSurface
-                                    }
-                                    GroupButton {
-                                        id: closeButton
-                                        colBackground: ColorUtils.transparentize(Appearance.colors.colSurfaceContainer)
-                                        baseWidth: root.windowControlsHeight
-                                        baseHeight: root.windowControlsHeight
-                                        buttonRadius: Appearance.rounding.full
-                                        contentItem: MaterialSymbol {
-                                            anchors.centerIn: parent
-                                            horizontalAlignment: Text.AlignHCenter
-                                            text: "close"
-                                            iconSize: Appearance.font.pixelSize.normal
-                                            color: Appearance.m3colors.m3onSurface
-                                        }
-                                        onClicked: {
-                                            windowButton.modelData?.close();
-                                        }
-                                    }
-                                }
-                                Item {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    implicitHeight: screencopyView.height
-                                    implicitWidth: screencopyView.width
-                                    ScreencopyView {
-                                        id: screencopyView
-                                        anchors.centerIn: parent
-                                        captureSource: windowButton.modelData
-                                        live: true
-                                        paintCursor: true
-                                        constraintSize: Qt.size(root.maxWindowPreviewWidth, root.maxWindowPreviewHeight)
-                                        layer.enabled: true
-                                        layer.effect: OpacityMask {
-                                            maskSource: Rectangle {
-                                                width: screencopyView.width
-                                                height: screencopyView.height
-                                                radius: Appearance.rounding.small
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    Loader {
+        id: previews
+        active: root.previewOpen
+        sourceComponent: DockPreview {
+            button: root.previewButton
+            inward: root.inward
+            onHoveredChanged: if (!hovered) previewDelay.restart()
+            onSelected: root.dismiss()
         }
     }
 }

@@ -17,6 +17,7 @@ var TILE_CATEGORIES = {
     antiFlashbang: "comfort",
     onScreenKeyboard: "comfort",
     focusMode: "performance",
+    buildQuota: "performance",
     directScanout: "performance",
     tearing: "performance",
     gameMode: "performance",
@@ -24,6 +25,7 @@ var TILE_CATEGORIES = {
     lsfg: "performance",
     tripleBuffer: "performance",
     memoryMode: "advanced",
+    memoryTools: "advanced",
     gpuMemory: "advanced",
     zramAlgo: "advanced",
     zramWriteback: "advanced",
@@ -78,7 +80,9 @@ function defaultToggles() {
         { column: 0, row: 6, size: 2, height: 1, type: "memoryCompact" },
         { column: 2, row: 6, size: 2, height: 1, type: "dropCaches" },
         { column: 4, row: 6, size: 2, height: 1, type: "buildCache" },
-        { column: 6, row: 6, size: 2, height: 1, type: "tripleBuffer" }
+        { column: 6, row: 6, size: 2, height: 1, type: "tripleBuffer" },
+        { column: 0, row: 7, size: 2, height: 1, type: "buildQuota" },
+        { column: 2, row: 7, size: 2, height: 1, type: "memoryTools" }
     ];
 }
 

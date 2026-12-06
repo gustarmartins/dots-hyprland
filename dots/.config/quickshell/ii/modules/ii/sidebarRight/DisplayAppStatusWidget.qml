@@ -57,7 +57,8 @@ Rectangle {
     function monitorBadge() {
         if (!hasData || !info.monitor) return "Display";
         const m = info.monitor;
-        const label = (m.make && m.make.toUpperCase() === "AOC") ? "AOC" : (m.shortName || m.name || "Display");
+        const make = (m.make || "").trim();
+        const label = (make && make.length <= 12) ? make : (m.shortName || m.name || "Display");
         return m.hz > 0 ? (label + " · " + m.hz + "Hz") : label;
     }
 
@@ -155,6 +156,7 @@ Rectangle {
             font.pixelSize: 11
             color: drow.valueColor
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             elide: Text.ElideRight
             maximumLineCount: 1
         }
@@ -201,8 +203,13 @@ Rectangle {
 
                     StyledText {
                         objectName: "displayAppStatusMonitor"
+                        Layout.minimumWidth: 0
+                        Layout.maximumWidth: Math.max(90, Math.floor((root.width - 20) * 0.45))
+                        Layout.preferredWidth: Math.min(implicitWidth, Layout.maximumWidth)
                         text: root.monitorBadge()
                         textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        maximumLineCount: 1
                         font.pixelSize: 11
                         font.weight: Font.Medium
                         color: Appearance.m3colors.m3onSurfaceVariant
@@ -218,6 +225,7 @@ Rectangle {
                     StyledText {
                         objectName: "displayAppStatusApp"
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         text: root.hasData
                             ? (root.info.app?.name || "No active app")
                             : (DisplayAppStatus.ready ? "Display status unavailable" : "Reading display…")
@@ -252,6 +260,8 @@ Rectangle {
                     id: pillFlow
                     objectName: "displayAppStatusPills"
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
                     visible: root.hasData
                     spacing: 5
 

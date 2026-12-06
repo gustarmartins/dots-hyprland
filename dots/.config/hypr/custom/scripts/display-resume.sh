@@ -5,4 +5,4 @@ sig=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/" 2>/dev/null | head -n
 [ -n "$sig" ] || exit 0
 export HYPRLAND_INSTANCE_SIGNATURE="$sig"
 
-hyprctl eval 'local monitors = require("monitors"); hl.monitor(monitors.aoc); hl.monitor(monitors.arzopa)'
+hyprctl eval 'package.loaded["monitors"] = nil; require("monitors")'

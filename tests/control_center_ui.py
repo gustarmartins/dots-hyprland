@@ -35,8 +35,8 @@ Singleton {
     readonly property bool processing: active && !bypassed
     property bool busy: false
     property string error: ""
-    property string preset: "codex-stinger-music-mekki"
-    property var presets: ["Music", "Rock", "codex-stinger-music-mekki", "Test preset"]
+    property string preset: "custom-music-preset"
+    property var presets: ["Music", "Rock", "custom-music-preset", "Test preset"]
     function selectPreset(name) { preset=name; }
     function fetchActiveState() {}
     function fetchAvailability() {}
@@ -59,7 +59,7 @@ Singleton {
  property int watchers: 0
  property string error: ""
  property var modes: [{value:0,label:"0 · Off"},{value:1,label:"1 · Always"},{value:2,label:"2 · Fullscreen only"},{value:3,label:"3 · Fullscreen games & video"}]
- property var monitors: [{name:"DP-1",label:"AOC 27G2G4 · DP-1",policy:-1,effective:2,gpu:false,focused:true,width:1920,height:1080,hz:60,mismatch:false}]
+ property var monitors: [{name:"DP-1",label:"Generic DisplayA · DP-1",policy:-1,effective:2,gpu:false,focused:true,width:1920,height:1080,hz:60,mismatch:false}]
  function setPolicy(output,policy) {}
 }
 ''')

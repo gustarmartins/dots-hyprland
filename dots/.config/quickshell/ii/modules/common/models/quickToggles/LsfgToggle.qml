@@ -18,9 +18,9 @@ QuickToggleModel {
     mainAction: () => {
         root.toggled = !root.toggled
         if (root.toggled) {
-            applyMode.command = ["bash", "-c", "hyprctl eval 'local monitors = assert(package.loaded[\"monitors\"], \"Monitor profiles are not loaded\"); local m = {}; for k,v in pairs(monitors.aoc) do m[k]=v end; m.mode = \"1920x1080@120.0\"; m.vrr = 0; hl.monitor(m)'"]
+            applyMode.command = ["bash", "-c", "hyprctl eval 'local monitors = assert(package.loaded[\"monitors\"], \"Monitor profiles are not loaded\"); local src = monitors.primary; if not src then for k, v in pairs(monitors) do if type(v) == \"table\" and v.output and v.position == \"0x0\" and not tostring(k):match(\"_recovery$\") then src = v; break end end end; if not src then for _, v in pairs(monitors) do if type(v) == \"table\" and v.output then src = v; break end end end; assert(src, \"No primary monitor profile\"); local m = {}; for k,v in pairs(src) do m[k]=v end; m.mode = \"1920x1080@120.0\"; m.vrr = 0; hl.monitor(m)'"]
         } else {
-            applyMode.command = ["bash", "-c", "hyprctl eval 'local monitors = assert(package.loaded[\"monitors\"], \"Monitor profiles are not loaded\"); hl.monitor(monitors.aoc)'"]
+            applyMode.command = ["bash", "-c", "hyprctl eval 'local monitors = assert(package.loaded[\"monitors\"], \"Monitor profiles are not loaded\"); local src = monitors.primary; if not src then for k, v in pairs(monitors) do if type(v) == \"table\" and v.output and v.position == \"0x0\" and not tostring(k):match(\"_recovery$\") then src = v; break end end end; if not src then for _, v in pairs(monitors) do if type(v) == \"table\" and v.output then src = v; break end end end; assert(src, \"No primary monitor profile\"); hl.monitor(src)'"]
         }
         applyMode.running = true
         fetchTimer.restart()
@@ -34,7 +34,7 @@ QuickToggleModel {
     Process {
         id: fetchActiveState
         running: false
-        command: ["bash", "-c", "hyprctl monitors -j | jq -e '.[] | select(.name == \"DP-1\" and .refreshRate < 130)' >/dev/null"]
+        command: ["bash", "-c", "hyprctl monitors -j | jq -e '((map(select(.focused)) | .[0]) // .[0]) | select(.refreshRate < 130)' >/dev/null"]
         onExited: (exitCode, exitStatus) => {
             root.toggled = (exitCode === 0)
         }
@@ -61,5 +61,5 @@ QuickToggleModel {
         }
     }
 
-    tooltipText: Translation.tr("Use 120 Hz with VRR off on the AOC, or restore its saved desktop profile. The global VRR policy stays unchanged.")
+    tooltipText: Translation.tr("Use 120 Hz with VRR off on the primary display, or restore its saved desktop profile. The global VRR policy stays unchanged.")
 }

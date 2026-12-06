@@ -136,6 +136,55 @@ class BrowserFonts(unittest.TestCase):
         self.assertIn('gtk-xft-hintstyle=hintfull', gtk4)
         self.assertIn('gtk-xft-dpi=98304', gtk4)
 
+    def test_marktext_updates_families_preserves_settings_and_backs_up(self):
+        path = self.write('.config/marktext/preferences.json', json.dumps({
+            'editorFontFamily': 'Open Sans',
+            'codeFontFamily': 'DejaVu Sans Mono',
+            'fontSize': 18,
+            'codeFontSize': 15,
+            'lineHeight': 1.7,
+            'theme': 'dark',
+            'customCss': 'body { opacity: 1; }',
+        }, indent=2) + '\n')
+        self.assertEqual(browser.marktext_fonts(self.home, 'Google Sans Flex', 'JetBrainsMono Nerd Font Mono'), 0)
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved['editorFontFamily'], 'Google Sans Flex')
+        self.assertEqual(saved['codeFontFamily'], 'JetBrainsMono Nerd Font Mono')
+        self.assertEqual(saved['fontSize'], 18)
+        self.assertEqual(saved['codeFontSize'], 15)
+        self.assertEqual(saved['lineHeight'], 1.7)
+        self.assertEqual(saved['theme'], 'dark')
+        self.assertEqual(saved['customCss'], 'body { opacity: 1; }')
+        backups = list((self.home / '.config/fontctl/backups').glob('*-marktext/**/preferences.json'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(json.loads(backups[0].read_text())['editorFontFamily'], 'Open Sans')
+        # Second apply is idempotent and does not write a second backup.
+        self.assertEqual(browser.marktext_fonts(self.home, 'Google Sans Flex', 'JetBrainsMono Nerd Font Mono'), 0)
+        self.assertEqual(len(list((self.home / '.config/fontctl/backups').glob('*-marktext/**/preferences.json'))), 1)
+
+    def test_running_marktext_defers_unless_already_current(self):
+        path = self.write('.config/marktext/preferences.json', json.dumps({
+            'editorFontFamily': 'Open Sans',
+            'codeFontFamily': 'DejaVu Sans Mono',
+        }))
+        (path.parent / 'SingletonLock').symlink_to(f'{socket.gethostname()}-{os.getpid()}')
+        # Different fonts -> deferred, original untouched.
+        self.assertEqual(browser.marktext_fonts(self.home, 'Fira Sans', 'Hack'), 1)
+        self.assertEqual(json.loads(path.read_text())['editorFontFamily'], 'Open Sans')
+        # Already matching -> succeeds without writing.
+        self.assertEqual(browser.marktext_fonts(self.home, 'Open Sans', 'DejaVu Sans Mono'), 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(browser.marktext_fonts(self.home), 0)
+        self.assertIn('editor=Open Sans, code=DejaVu Sans Mono; RUNNING', output.getvalue())
+
+    def test_missing_marktext_preferences_skips_cleanly(self):
+        self.assertEqual(browser.marktext_fonts(self.home, 'Fira Sans', 'Hack'), 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(browser.marktext_fonts(self.home), 0)
+        self.assertEqual(output.getvalue(), '')
+
 
 if __name__ == '__main__':
     unittest.main()

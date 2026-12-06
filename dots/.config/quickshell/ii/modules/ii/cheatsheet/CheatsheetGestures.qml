@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 
+import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
@@ -8,8 +9,8 @@ import Quickshell
 
 Item {
     id: root
-    implicitWidth: QsWindow?.window?.screen.width * 0.7 ?? 960
-    implicitHeight: QsWindow?.window?.screen.height * 0.7 ?? 640
+    implicitWidth: (QsWindow?.window?.screen?.width ?? 1920) * 0.7
+    implicitHeight: (QsWindow?.window?.screen?.height ?? 1080) * 0.7
 
     readonly property var sections: [
         {
@@ -57,75 +58,113 @@ Item {
                 { keys: ["Alt", "3F ←/→"], desc: Translation.tr("Cycle windows (touchpad Alt+Tab)") },
                 { keys: ["Alt", "3F ↑"], desc: Translation.tr("Pin / unpin floating window across workspaces") },
                 { keys: ["Alt", "3F ↓"], desc: Translation.tr("Drag-to-close window (1:1 preview — pull back to cancel)") },
-                { keys: ["Super", "4F ↑"], desc: Translation.tr("Toggle this Gestures cheatsheet") },
+                { keys: ["Alt / Super", "4F ↑"], desc: Translation.tr("Toggle this Gestures cheatsheet (Alt+4F ↑ skips Super)") },
                 { keys: ["Super", "4F ↓ / ← / →"], desc: Translation.tr("Media Play/Pause · Previous · Next track") },
             ]
         }
     ]
 
-    StyledFlickable {
-        id: flickable
+    ColumnLayout {
         anchors.fill: parent
         anchors.margins: Appearance.rounding.small
-        contentWidth: width
-        contentHeight: grid.implicitHeight + 16
-        clip: true
+        spacing: 10
 
-        GridLayout {
-            id: grid
-            width: flickable.width
-            columns: width >= 880 ? 2 : 1
-            columnSpacing: 28
-            rowSpacing: 20
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: tipRow.implicitHeight + 14
+            radius: Appearance.rounding.small
+            color: Appearance.colors.colLayer1
+            border.width: 1
+            border.color: Appearance.colors.colLayer0Border
 
-            Repeater {
-                model: root.sections
-                delegate: ColumnLayout {
-                    required property var modelData
+            RowLayout {
+                id: tipRow
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+
+                MaterialSymbol {
+                    text: "touch_app"
+                    iconSize: Appearance.font.pixelSize.large
+                    color: Appearance.colors.colPrimary
+                }
+
+                StyledText {
                     Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignTop
-                    spacing: 6
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: Appearance.font.pixelSize.smaller
+                    color: Appearance.colors.colOnLayer1
+                    text: Translation.tr("Touchpad basics: Swipes = rest 3 or 4 fingers lightly without clicking and glide · Pinch › ‹ = bring fingers together · Spread ‹ › = move apart · Tap-and-drag has drag lock enabled.")
+                }
+            }
+        }
 
-                    StyledText {
-                        text: modelData.title
-                        font.pixelSize: Appearance.font.pixelSize.title
-                        color: Appearance.colors.colOnLayer0
-                    }
+        StyledFlickable {
+            id: flickable
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: grid.implicitHeight + 12
+            clip: true
 
-                    StyledText {
-                        text: modelData.subtitle
-                        font.pixelSize: Appearance.font.pixelSize.smaller
-                        color: Appearance.colors.colSubtext
-                        Layout.bottomMargin: 4
-                    }
+            GridLayout {
+                id: grid
+                width: flickable.width
+                columns: width >= 880 ? 2 : 1
+                columnSpacing: 28
+                rowSpacing: 18
 
-                    Repeater {
-                        model: modelData.items
-                        delegate: RowLayout {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            spacing: 12
+                Repeater {
+                    model: root.sections
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
+                        spacing: 6
 
-                            Row {
-                                Layout.preferredWidth: 215
-                                spacing: 4
-                                Repeater {
-                                    model: modelData.keys
-                                    delegate: KeyboardKey {
-                                        required property string modelData
-                                        key: modelData
-                                        pixelSize: Config.options.cheatsheet.fontSize.key
-                                        color: Appearance.colors.colOnLayer0
+                        StyledText {
+                            text: modelData.title
+                            font.pixelSize: Appearance.font.pixelSize.title
+                            color: Appearance.colors.colOnLayer0
+                        }
+
+                        StyledText {
+                            text: modelData.subtitle
+                            font.pixelSize: Appearance.font.pixelSize.smaller
+                            color: Appearance.colors.colSubtext
+                            Layout.bottomMargin: 4
+                        }
+
+                        Repeater {
+                            model: modelData.items
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                Row {
+                                    Layout.preferredWidth: 220
+                                    Layout.alignment: Qt.AlignVCenter
+                                    spacing: 4
+                                    Repeater {
+                                        model: modelData.keys
+                                        delegate: KeyboardKey {
+                                            required property string modelData
+                                            key: modelData
+                                            pixelSize: Config.options.cheatsheet.fontSize.key
+                                            color: Appearance.colors.colOnLayer0
+                                        }
                                     }
                                 }
-                            }
 
-                            StyledText {
-                                Layout.fillWidth: true
-                                wrapMode: Text.WordWrap
-                                text: modelData.desc
-                                font.pixelSize: Config.options.cheatsheet.fontSize.comment || Appearance.font.pixelSize.smaller
-                                color: Appearance.colors.colOnLayer0
+                                StyledText {
+                                    Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignVCenter
+                                    wrapMode: Text.WordWrap
+                                    text: modelData.desc
+                                    font.pixelSize: Config.options.cheatsheet.fontSize.comment || Appearance.font.pixelSize.smaller
+                                    color: Appearance.colors.colOnLayer0
+                                }
                             }
                         }
                     }

@@ -300,6 +300,10 @@ hl.gesture({
             hl.dispatch(hl.dsp.global("quickshell:mediaControlsClose"))
             return
         end
+        if has_layer("quickshell:calculator") then
+            hl.dispatch(hl.dsp.global("quickshell:calculatorClose"))
+            return
+        end
         if has_layer("quickshell:sidebarLeft") or has_layer("quickshell:sidebarRight") then
             if has_layer("quickshell:sidebarLeft") then
                 hl.dispatch(hl.dsp.global("quickshell:sidebarLeftClose"))
@@ -573,7 +577,16 @@ hl.gesture({
     action = "close",
 })
 
--- SUPER + 4F Up: Toggle Gestures Cheatsheet (opens straight to the Gestures tab!)
+-- ALT + 4F Up & SUPER + 4F Up: Toggle Gestures Cheatsheet (opens straight to the Gestures tab!)
+hl.gesture({
+    fingers = 4,
+    mods = "ALT",
+    direction = "up",
+    action = function()
+        hl.dispatch(hl.dsp.global("quickshell:cheatsheetGesturesToggle"))
+    end,
+})
+
 hl.gesture({
     fingers = 4,
     mods = "SUPER",

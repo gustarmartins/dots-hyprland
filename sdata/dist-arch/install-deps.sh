@@ -90,7 +90,11 @@ install-local-pkgbuild() (
 
   source ./PKGBUILD
   if (( ${#depends[@]} )); then
-    x yay -S --sudoloop $installflags --asdeps "${depends[@]}"
+    local extra_mflags=()
+    if [[ "$(uname -m)" != "x86_64" ]]; then
+      extra_mflags=(--mflags "-A")
+    fi
+    x yay -S --sudoloop $installflags "${extra_mflags[@]}" --asdeps "${depends[@]}"
   fi
   # man makepkg:
   # -A, --ignorearch: Ignore a missing or incomplete arch field in the build script.

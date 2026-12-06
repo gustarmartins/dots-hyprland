@@ -20,7 +20,7 @@ ButtonMouseArea {
         monitor: root.monitor
     }
 
-    property bool vertical: Config.options.bar.vertical
+    property bool vertical: false
     property bool superPressAndHeld: false // Relevant modifications at bottom of file
 
     property int widgetPadding: 4
@@ -31,7 +31,7 @@ ButtonMouseArea {
     property real workspaceIconSizeShrinked: workspaceButtonWidth * 0.55
     property real workspaceIconOpacityShrinked: 1
     property real workspaceIconMarginShrinked: -4
-    property int workspaceIndexInGroup: (wsModel.activeWorkspace - 1) % wsModel.shownCount
+    property int workspaceIndexInGroup: wsModel.activeIndex
     property real specialTextSize: workspaceButtonWidth * 0.5
 
     Layout.alignment: vertical ? Qt.AlignHCenter : Qt.AlignVCenter
@@ -54,12 +54,52 @@ ButtonMouseArea {
         return Math.max(0, Math.min(wsModel.shownCount - 1, Math.floor(position / root.workspaceButtonWidth)));
     }
 
+    function focusLocal(id) {
+        if (!root.monitor || !wsModel.localIds.includes(id)) return;
+        const allowEmpty = !WorkspaceRules.refreshing && wsModel.assignedIds.includes(id);
+        // Recheck ownership in the compositor: an already visible bar can receive
+        // input while a workspace move is still in flight on the QS event socket.
+        Hyprland.dispatch(`function()
+            local m = hl.get_monitor(${JSON.stringify(root.monitor.name)})
+            if not m or m.id ~= ${root.monitor.id} or not m.active_workspace or m.active_workspace.id == ${id} then return end
+            local w = hl.get_workspace(${id})
+            if not w and not ${allowEmpty} and not
+                (${wsModel.singleUnassignedOutput} and #hl.get_monitors() == 1) then return end
+            if w and (not w.monitor or w.monitor.id ~= m.id) then return end
+            m:set_workspace(${id})
+        end`.replace(/\s+/g, " "));
+    }
+
     function switchWorkspaceToHovered() {
-        Hyprland.dispatch(`hl.dsp.focus({workspace = ${wsModel.getWorkspaceIdAt(hoverIndex)}})`);
+        const id = wsModel.getWorkspaceIdAt(hoverIndex);
+        if (wsModel.monitorOnly) focusLocal(id);
+        else Hyprland.dispatch(`hl.dsp.focus({workspace = ${id}})`);
+    }
+
+    function scrollWorkspace(step) {
+        if (!wsModel.monitorOnly) {
+            Hyprland.dispatch(`hl.dsp.focus({workspace = "r${step > 0 ? "+1" : "-1"}"})`);
+            return;
+        }
+        const ids = wsModel.localIds;
+        const index = ids.indexOf(wsModel.activeWorkspace);
+        if (index >= 0 && ids.length > 1)
+            focusLocal(ids[(index + step + ids.length) % ids.length]);
     }
 
     function toggleSpecial() {
-        Hyprland.dispatch(`hl.dsp.workspace.toggle_special("special")`);
+        if (!wsModel.monitorOnly) {
+            Hyprland.dispatch(`hl.dsp.workspace.toggle_special("special")`);
+            return;
+        }
+        if (!root.monitor) return;
+        Hyprland.dispatch(`function()
+            local m = hl.get_active_monitor()
+            if not m or m.id ~= ${root.monitor.id} then return end
+            local w = hl.get_workspace("special:special")
+            if w and w.monitor and w.monitor.id ~= m.id then return end
+            hl.dispatch(hl.dsp.workspace.toggle_special("special"))
+        end`.replace(/\s+/g, " "));
     }
 
     onPressed: mouse => {
@@ -72,9 +112,9 @@ ButtonMouseArea {
     }
     onWheel: event => {
         if (event.angleDelta.y < 0)
-            Hyprland.dispatch(`hl.dsp.focus({workspace = "r+1"})`);
+            scrollWorkspace(1);
         else if (event.angleDelta.y > 0)
-            Hyprland.dispatch(`hl.dsp.focus({workspace = "r-1"})`);
+            scrollWorkspace(-1);
     }
 
     // Indications
@@ -114,9 +154,9 @@ ButtonMouseArea {
                     id: wsBg
                     required property int index
                     readonly property int wsId: wsModel.getWorkspaceIdAt(index)
-                    property bool currentOccupied: wsModel.occupied[index] && wsId != wsModel.fakeWorkspace
-                    property bool previousOccupied: index > 0 && wsModel.occupied[index - 1] && (wsId - 1) != wsModel.fakeWorkspace
-                    property bool nextOccupied: index < wsModel.shownCount - 1 && wsModel.occupied[index + 1] && (wsId + 1) != wsModel.fakeWorkspace
+                    property bool currentOccupied: wsModel.occupied[index] === true && wsId != wsModel.fakeWorkspace
+                    property bool previousOccupied: index > 0 && wsModel.occupied[index - 1] === true && wsModel.getWorkspaceIdAt(index - 1) != wsModel.fakeWorkspace
+                    property bool nextOccupied: index < wsModel.shownCount - 1 && wsModel.occupied[index + 1] === true && wsModel.getWorkspaceIdAt(index + 1) != wsModel.fakeWorkspace
                     implicitWidth: root.workspaceButtonWidth
                     implicitHeight: root.workspaceButtonWidth
 
@@ -160,6 +200,7 @@ ButtonMouseArea {
         /////////////////// Active indicator ///////////////////
         TrailingIndicator {
             id: activeIndicator
+            visible: root.workspaceIndexInGroup >= 0
             anchors.fill: parent
             z: 2
 
@@ -363,7 +404,8 @@ ButtonMouseArea {
         // suppress labels outside the occupied indicator on some Qt renderers.
         property color contentColor: wsId === wsModel.activeWorkspace ? Appearance.colors.colOnPrimary
             : (wsModel.occupied[wsNum.index] && wsId !== wsModel.fakeWorkspace)
-                ? Appearance.colors.colOnSecondaryContainer : Appearance.colors.colOnLayer1Inactive
+                ? Appearance.colors.colOnSecondaryContainer
+                : (Appearance.liquidGlass.enabled ? Qt.alpha(Appearance.liquidGlass.barForegroundColor, 0.58) : Appearance.colors.colOnLayer1Inactive)
         property bool showingNumbers: {
             if (root.superPressAndHeld)
                 return true;

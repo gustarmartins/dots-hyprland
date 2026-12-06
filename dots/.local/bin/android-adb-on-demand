@@ -9,11 +9,28 @@ from pathlib import Path
 import re
 import sys
 
-DEVICES = {
-    "fe": ("SM-S711B", {"fe", "s23fe", "r11s"}),
-    "ultra": ("SM-S918B", {"ultra", "s23", "s23u", "s23ultra", "dm3q"}),
-    "munch": ("22021211RG", {"munch", "poco", "pocof4", "f4"}),
-}
+def load_devices():
+    """Load device aliases/models from ~/.config/adbc/devices.json (or ADBC_DEVICES_FILE)."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    catalog_path = Path(os.environ.get("ADBC_DEVICES_FILE", config / "adbc/devices.json"))
+    devices = {}
+    if catalog_path.is_file():
+        try:
+            raw = json.loads(catalog_path.read_text())
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            for key, entry in raw.items():
+                if not isinstance(entry, dict):
+                    continue
+                models = {str(m) for m in entry.get("models", []) if isinstance(m, str) and m}
+                alias_set = {str(key).lower()}
+                for field in ("aliases", "devices"):
+                    for val in entry.get(field, []) or []:
+                        if isinstance(val, str) and val:
+                            alias_set.add(val.lower())
+                devices[str(key).lower()] = (models, alias_set)
+    return devices
 
 
 def valid_endpoint(value):
@@ -32,7 +49,8 @@ def valid_endpoint(value):
     return 1 <= int(match[2]) <= 65535
 
 
-def saved_endpoints():
+def saved_endpoints(devices=None):
+    devices = load_devices() if devices is None else devices
     config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     known = Path(os.environ.get("ADB_KNOWN_ENDPOINTS_FILE", config / "adb-wifi-connect/endpoints"))
     records = []
@@ -42,13 +60,14 @@ def saved_endpoints():
                 continue
             values = line.split("|")
             if len(values) >= 2 and valid_endpoint(values[0]):
-                key = next((key for key, (model, _) in DEVICES.items() if model == values[1]), values[1])
+                key = next((k for k, (models, _) in devices.items() if values[1] in models), values[1])
                 records.append({"endpoint": values[0], "device": key, "model": values[1]})
     return records
 
 
-def aliases():
-    return {alias: key for key, (_, values) in DEVICES.items() for alias in values}
+def aliases(devices=None):
+    devices = load_devices() if devices is None else devices
+    return {alias: key for key, (_, values) in devices.items() for alias in values}
 
 
 def route_order(endpoint):
@@ -62,13 +81,14 @@ def route_order(endpoint):
     return 0 if lan else 1
 
 
-def select_routes(records, endpoints, wanted, all_devices):
+def select_routes(records, endpoints, wanted, all_devices, devices=None):
+    devices = load_devices() if devices is None else devices
     groups = [[endpoint] for endpoint in dict.fromkeys(endpoints)]
     keys = list(dict.fromkeys(row["device"] for row in records
                             if all_devices or row["device"] in wanted))
     for key in keys:
         routes = list(dict.fromkeys(row["endpoint"] for row in records if row["device"] == key))
-        if key in DEVICES:
+        if key in devices:
             groups.append(sorted(routes, key=route_order))
         else:
             groups.extend([endpoint] for endpoint in routes)
@@ -105,19 +125,20 @@ def main(argv=None):
         parser.error("run requires -- COMMAND [ARGS...]")
     if args.command != "run" and (body or args.no_connect):
         parser.error("A command or --no-connect requires run")
-    records = saved_endpoints()
+    devices = load_devices()
+    records = saved_endpoints(devices)
     if args.command in ("status", "list"):
         print(json.dumps({"policy": "on-demand", "network_requests": 0, "saved_endpoints": records}, indent=2))
         return 0
     if not args.now:
         parser.error("connect requires --now; no connection or device query has been made")
-    names = aliases()
+    names = aliases(devices)
     wanted = set()
     for value in args.device:
         if value.lower() not in names:
-            parser.error(f"Unknown device alias: {value}; use --endpoint for a specific address")
+            parser.error(f"Unknown device alias: {value}; configure ~/.config/adbc/devices.json or use --endpoint")
         wanted.add(names[value.lower()])
-    selected, route_groups = select_routes(records, args.endpoint, wanted, args.all)
+    selected, route_groups = select_routes(records, args.endpoint, wanted, args.all, devices)
     if not selected:
         parser.error("Select a saved --device, --endpoint, or --all; automatic network scans are disabled")
     library = Path(__file__).resolve().parent.parent / "lib/android-on-demand"

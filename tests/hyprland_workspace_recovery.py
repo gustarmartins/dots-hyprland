@@ -107,9 +107,9 @@ try:
     assert after["activewindow"]["workspace"]["id"] == 3
     assert client("recover-workspace-2")["workspace"]["id"] == 2
     assert client("recover-workspace-2")["pid"] == moved["pid"]
-    arzopa = next(m for m in after["monitors"] if m["name"] == "HDMI-A-1")
-    assert arzopa["activeWorkspace"]["id"] in range(6, 11), arzopa["activeWorkspace"]
-    print("PASS: config load restores workspace 2 to AOC, ARZOPA uses its own group, foreground remains on workspace 3", flush=True)
+    secondary = next(m for m in after["monitors"] if m["name"] == "HDMI-A-1")
+    assert secondary["activeWorkspace"]["id"] in range(6, 11), secondary["activeWorkspace"]
+    print("PASS: config load restores workspace 2 to primary, secondary uses its own group, foreground remains on workspace 3", flush=True)
 
     for _ in range(3):
         ctl("reload")
@@ -131,7 +131,7 @@ try:
     until(lambda: placement(2) == "DP-1" and placement(3) == "DP-1")
     assert client("recover-workspace-2")["pid"] == moved["pid"]
     assert not ctl("configerrors")
-    print("PASS: missing AOC is tolerated; reconnect restores its workspaces. Artifacts:", OUT, flush=True)
+    print("PASS: missing primary is tolerated; reconnect restores its workspaces. Artifacts:", OUT, flush=True)
 finally:
     for process in reversed(processes):
         try:

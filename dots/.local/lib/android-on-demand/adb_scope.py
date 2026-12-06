@@ -36,7 +36,7 @@ def host_request(path, command):
 
 
 SHIM = '''#!/usr/bin/env python3
-import json,os,sys
+import json,os,socket,sys
 from pathlib import Path
 config=json.loads((Path(__file__).resolve().parent/'route.json').read_text())
 args=sys.argv[1:]
@@ -60,6 +60,23 @@ while index<len(args):
     if value.startswith('-') and value not in ('--help','--version'):
         raise SystemExit('Unknown global ADB option in private operation: '+value)
     command=value;tail=args[index+1:]
+    if command=='start-server' and not tail:
+        sock_spec=config['socket']
+        if sock_spec.startswith('localfilesystem:'):
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as c:
+                    c.settimeout(0.5)
+                    c.connect(sock_spec[len('localfilesystem:'):])
+                    c.sendall(b'000chost:version')
+                    reply=b''
+                    while len(reply)<4:
+                        part=c.recv(4-len(reply))
+                        if not part:break
+                        reply+=part
+                    if reply==b'OKAY':raise SystemExit(0)
+            except OSError:
+                pass
+        raise SystemExit('ADB server lifecycle, discovery and pairing are outside this operation')
     if command in ('kill-server','start-server','server','nodaemon','fork-server','attach','detach','pair','mdns'):
         raise SystemExit('ADB server lifecycle, discovery and pairing are outside this operation')
     if command in ('connect','disconnect') and (not tail or len(tail)!=1 or tail[0] not in allowed):

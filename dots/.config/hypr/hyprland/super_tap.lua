@@ -2,7 +2,21 @@
 -- after shortcuts, and a catchall bind does not observe already-bound keys.
 local module = {}
 
+local MAX_TAP_SECONDS = 0.30
+local REVERT_WINDOW_SECONDS = 0.60
+
 local active_cancel = nil
+
+local function now_seconds()
+    local f = io.open("/proc/uptime", "r")
+    if not f then
+        return nil
+    end
+    local line = f:read("*l")
+    f:close()
+    local up = line and line:match("^(%S+)")
+    return up and tonumber(up) or nil
+end
 
 function module.cancel()
     if active_cancel then
@@ -47,13 +61,26 @@ function module.bind(on_tap)
     local down = {}
     local last_key = nil
     local candidate = nil
+    local armed_at = nil
     local armed_snapshot = nil
+    local last_tap_at = nil
 
-    local function cancel()
+    local function clear_pending()
         candidate = nil
+        armed_at = nil
         armed_snapshot = nil
     end
-    active_cancel = cancel
+
+    -- External callers (e.g. SUPER+gesture callbacks) also revert an accidental
+    -- tap if the user lifted Super milliseconds before lifting their fingers.
+    active_cancel = function()
+        clear_pending()
+        local now = now_seconds()
+        if last_tap_at and now and (now - last_tap_at) <= REVERT_WINDOW_SECONDS then
+            last_tap_at = nil
+            on_tap()
+        end
+    end
 
     -- Hyprland reports XKB keycodes before evaluating binds. Track the actual
     -- keys rather than assuming the physical location of either Super key.
@@ -61,7 +88,8 @@ function module.bind(on_tap)
         last_key = keycode
         if state == 1 then
             if not down[keycode] then
-                cancel()
+                clear_pending()
+                last_tap_at = nil
             end
             down[keycode] = true
         else
@@ -69,34 +97,45 @@ function module.bind(on_tap)
         end
     end)
 
-    -- Cancel pending Super tap if a compositor action or trackpad gesture
-    -- mutates workspace/window state while Super is held.
+    -- Cancel pending Super tap if any compositor or layer action runs while held.
     for _, ev in ipairs({
+        "window.open",
+        "window.active",
         "window.move_to_workspace",
         "window.fullscreen",
         "window.close",
         "window.pin",
         "workspace.active",
         "workspace.special_active",
+        "layer.opened",
+        "layer.closed",
     }) do
-        hl.on(ev, cancel)
+        hl.on(ev, clear_pending)
     end
 
     local function arm()
         local first = next(down)
         if first and first == last_key and next(down, first) == nil then
             candidate = first
+            armed_at = now_seconds()
             armed_snapshot = snapshot_state()
         end
     end
 
     local function release()
         local snap = armed_snapshot
+        local t0 = armed_at
         local tapped = candidate ~= nil and candidate == last_key and next(down) == nil
-        cancel()
-        if tapped and not state_changed(snap, snapshot_state()) then
-            on_tap()
+        clear_pending()
+        if not tapped or state_changed(snap, snapshot_state()) then
+            return
         end
+        local now = now_seconds()
+        if t0 and now and (now - t0) > MAX_TAP_SECONDS then
+            return
+        end
+        last_tap_at = now
+        on_tap()
     end
 
     for _, key in ipairs({ "SUPER_L", "SUPER_R" }) do
@@ -109,7 +148,10 @@ function module.bind(on_tap)
     for _, key in ipairs({ "mouse:272", "mouse:273", "mouse:274", "mouse:275",
         "mouse:276", "mouse:277", "mouse:278", "mouse:279",
         "mouse_up", "mouse_down", "mouse_left", "mouse_right" }) do
-        hl.bind(key, cancel, { ignore_mods = true, transparent = true,
+        hl.bind(key, function()
+            clear_pending()
+            last_tap_at = nil
+        end, { ignore_mods = true, transparent = true,
             non_consuming = true, submap_universal = true })
     end
 end

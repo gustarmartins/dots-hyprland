@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tempfile
 
+from private_quickshell import private_shell
+
 repo = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='cryod-focus-qml-') as directory:
     root = Path(directory)
@@ -81,13 +83,8 @@ ShellRoot {
 }
 '''.replace('RUNTIME', json.dumps(str(root / 'run'))).replace('HELPER', json.dumps(str(helper)))
    .replace('PERFORMANCE', json.dumps(str(root / 'performance'))).replace('PREFERENCES', json.dumps(str(root / 'preferences'))))
-    env = dict(os.environ, HOME=str(root / 'home'), XDG_CONFIG_HOME=str(root / 'home/config'),
-               XDG_CACHE_HOME=str(root / 'cache'), XDG_RUNTIME_DIR=str(root / 'runtime'),
-               QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', WAYLAND_DISPLAY='')
-    for key in ('QS_CONFIG_PATH', 'QS_CONFIG_NAME'):
-        env.pop(key, None)
-    result = subprocess.run(['dbus-run-session', '--', 'qs', '-p', str(root / 'shell')],
-                            env=env, capture_output=True, text=True, timeout=15)
+    launch, env = private_shell(root, root/'home', root/'shell')
+    result = subprocess.run(launch, env=env, capture_output=True, text=True, timeout=20)
     output = result.stdout + result.stderr
     assert result.returncode == 0 and 'FOCUS_QML_PASS' in output and 'FAIL ' not in output, output
     assert (root / 'calls').read_text().splitlines() == ['on', 'hardware-on', 'off', 'on', 'hardware-off', 'off', 'on']

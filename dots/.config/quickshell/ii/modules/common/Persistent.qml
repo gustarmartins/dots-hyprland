@@ -59,7 +59,8 @@ Singleton {
             property string hyprlandInstanceSignature: ""
 
             property JsonObject ai: JsonObject {
-                property string model: "gemini-3.8-flash"
+                property string model: "gemini-4-hydrogen"
+                property string thinkingLevel: "high"
                 property real temperature: 0.5
                 property bool bypassPermissions: false
             }

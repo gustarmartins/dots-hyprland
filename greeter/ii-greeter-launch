@@ -1,0 +1,50 @@
+#!/bin/sh
+# /usr/local/libexec/ii-greeter-launch — greetd default_session entrypoint.
+# Starts isolated native Wayland Hyprland + Quickshell (ii-greeter).
+# Automatically falls back to tuigreet if the graphical greeter ever exits before launching a session.
+set -u
+
+RT="${XDG_RUNTIME_DIR:-/tmp/ii-greeter-rt-$$}"
+mkdir -p "$RT" 2>/dev/null || true
+chmod 700 "$RT" 2>/dev/null || true
+MARKER="$RT/ii-greeter-launched"
+SOCK_FILE="$RT/ii-greeter-sock"
+rm -f "$MARKER" "$SOCK_FILE"
+if [ -n "${GREETD_SOCK:-}" ]; then
+    (umask 077; printf '%s\n' "$GREETD_SOCK" > "$SOCK_FILE") 2>/dev/null || true
+fi
+
+export XDG_RUNTIME_DIR="$RT"
+export XDG_SESSION_TYPE=wayland
+export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+export XCURSOR_THEME=Bibata-Modern-Classic
+export XCURSOR_SIZE=24
+export QML_XHR_ALLOW_FILE_READ=1
+export HOME="${HOME:-/var/lib/greeter}"
+
+if [ -x /usr/bin/Hyprland ] && [ -x /usr/bin/quickshell ] && [ -f /usr/share/ii-greeter/shell.qml ]; then
+    /usr/bin/Hyprland -c /etc/greetd/hyprland-greeter.lua >"$RT/ii-greeter-hyprland.log" 2>&1 || true
+    # Preserve last greeter logs before logind cleans up /run/user/<greeter> on handoff
+    cp -f "$RT/ii-greeter-hyprland.log" /var/cache/ii-greeter/state/last-hyprland.log 2>/dev/null || true
+    cp -f "$RT/ii-greeter-qs.log" /var/cache/ii-greeter/state/last-qs.log 2>/dev/null || true
+    chmod 0644 /var/cache/ii-greeter/state/last-hyprland.log /var/cache/ii-greeter/state/last-qs.log 2>/dev/null || true
+    if [ -f "$MARKER" ]; then
+        rm -f "$MARKER"
+        exit 0
+    fi
+fi
+
+# Emergency TUI fallback so the user is NEVER locked out of their machine.
+if [ -x /usr/bin/tuigreet ]; then
+    exec /usr/bin/tuigreet \
+        --time \
+        --remember \
+        --remember-session \
+        --asterisks \
+        --greeting "ii-greeter fallback — choose session and sign in" \
+        --sessions /usr/share/wayland-sessions:/usr/share/xsessions \
+        --cmd /usr/bin/start-hyprland
+fi
+
+exec /usr/bin/agreety --cmd /usr/bin/start-hyprland

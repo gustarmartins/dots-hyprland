@@ -48,6 +48,14 @@ Busy Chromium profiles are **not written**: close that browser and run
 `fontctl sync-browsers`. An incomplete apply returns a failure instead of claiming
 success. New profiles are discovered on the next apply; there is no watcher.
 
+MarkText (`~/.config/marktext/preferences.json` and the Flatpak equivalent)
+receives `editorFontFamily` (from the UI/sans family) and `codeFontFamily` (from
+the monospace family). Existing font sizes, line height, theme, `customCss` and
+other preferences are preserved, with private backups under
+`~/.config/fontctl/backups/*-marktext/`. A running MarkText instance is detected
+via `SingletonLock` and deferred until closed; reapply with
+`fontctl sync-marktext`.
+
 Browser changes have private, timestamped backups under
 `~/.config/fontctl/backups/*-browsers/`, with absolute source paths mirrored inside
 each backup. A `.created` marker records a newly created file. Restore only the
@@ -78,8 +86,8 @@ hinting and RGB. Browser CSS sizes remain independent of desktop point sizes.
 
 `kitty-font-monitor` (configured in **Super+I → Design → Typography** or on the
 command line) manages per-monitor Kitty point sizes without changing Hyprland
-display scale—for example, a compact size on a 27" 1080p AOC monitor and a
-larger size on a 16" high-PPI Arzopa monitor.
+display scale—for example, a compact size on a 27" 1080p desktop monitor and a
+larger size on a 16" high-PPI portable monitor.
 
 - **Dependencies:** `kitty` with `allow_remote_control socket-only` and
   `listen_on unix:@kitty-{kitty_pid}.sock`, `hyprctl`, and the event-driven

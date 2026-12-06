@@ -22,6 +22,24 @@ ShellRoot {
     // Flush while the root is still alive, including during hot reload.
     Component.onDestruction: Notifications.flushSave(true)
 
+    PersistentProperties {
+        id: startupAudio
+        reloadableId: "mainOutputStartupVolume"
+        property bool applied: false
+        onLoaded: root.startupAudioLoaded = true
+    }
+
+    property bool startupAudioLoaded: false
+    Timer {
+        interval: 0
+        running: root.startupAudioLoaded && !startupAudio.applied && Audio.ready
+        onTriggered: {
+            if (!Audio.ready || startupAudio.applied) return;
+            startupAudio.applied = true;
+            Audio.setStartupVolume();
+        }
+    }
+
     // Stuff for every panel family
     ReloadPopup {}
     SessionBusRecovery {
@@ -42,6 +60,7 @@ ShellRoot {
         Wallpapers.load()
         WallpaperDiscovery.rotationOwner = true
         Updates.load()
+        Idle.load()
         CryoDSession.start()
         CryoDConsent.start()
     }

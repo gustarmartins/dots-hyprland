@@ -27,6 +27,8 @@ Item {
     property bool showAudioInputDialog: false
     property bool showBluetoothDialog: false
     property bool showNightLightDialog: false
+    property string displayControlDialog: ""
+    property string policyDialog: ""
     property bool showWifiDialog: false
     property bool editMode: false
     property bool showingNotifications: false
@@ -36,6 +38,8 @@ Item {
         target: GlobalStates
         function onSidebarRightOpenChanged() {
             if (!GlobalStates.sidebarRightOpen) {
+                root.policyDialog = "";
+                root.displayControlDialog = "";
                 root.showWifiDialog = false;
                 root.showBluetoothDialog = false;
                 root.showAudioOutputDialog = false;
@@ -187,6 +191,9 @@ Item {
                 styleName: "android"
                 sourceComponent: AndroidQuickPanel {
                     editMode: root.editMode
+                    onOpenPolicyDialog: page => root.policyDialog = page
+                    onOpenVrrDialog: root.displayControlDialog = "vrr"
+                    onOpenSleepDialog: root.displayControlDialog = "sleep"
                 }
             }
 
@@ -206,6 +213,40 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: implicitHeight
             }
+        }
+    }
+
+    Loader {
+        anchors.fill: parent
+        active: root.displayControlDialog !== ""
+        onLoaded: {
+            item.show = true;
+            item.forceActiveFocus();
+        }
+        sourceComponent: WindowDialog {
+            backgroundWidth: Math.min(root.width - 16, 480)
+            backgroundHeight: Math.min(root.height - 16,
+                root.displayControlDialog === "sleep" ? 350 : 250)
+            onDismiss: root.displayControlDialog = ""
+
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                sourceComponent: root.displayControlDialog === "sleep" ? sleepContent : vrrContent
+            }
+
+            Component { id: sleepContent; SleepPanel {} }
+            Component { id: vrrContent; VrrPanel {} }
+        }
+    }
+
+    Loader {
+        anchors.fill: parent
+        active: root.policyDialog !== ""
+        onLoaded: { item.show = true; item.forceActiveFocus(); }
+        sourceComponent: PolicyDialog {
+            page: root.policyDialog
+            onDismiss: root.policyDialog = ""
         }
     }
 

@@ -42,11 +42,27 @@ class AppGainTests(unittest.TestCase):
   m.write(m.CONFIG,{'enabled':True,'eden_default':True})
   with patch.object(m,'pw_dump',return_value=core),patch.object(m,'playback_apps',return_value=apps):
    m.update_eden_defaults();m.update_eden_defaults()
-   self.assertEqual(len(self.writes),1);self.assertEqual(m.current_db({},self.snapshot),10)
-   m.adjust(-2);self.assertEqual(m.current_db(m.read(m.SESSION),self.snapshot),8)
+   self.assertEqual(len(self.writes),1);self.assertEqual(m.current_db({},self.snapshot),12)
+   m.adjust(-2);self.assertEqual(m.current_db(m.read(m.SESSION),self.snapshot),10)
    m.cleanup();m.update_eden_defaults();self.assertNotIn(m.GAIN_KEY,self.stream['params'])
-   self.stream['serial']='fresh';m.update_eden_defaults();self.assertEqual(m.current_db({},self.snapshot),10)
+   self.stream['serial']='fresh';m.update_eden_defaults();self.assertEqual(m.current_db({},self.snapshot),12)
    m.clear_eden_defaults();self.assertNotIn(m.GAIN_KEY,self.stream['params'])
+ def test_existing_automatic_ten_db_migrates_once_and_manual_gain_stays_owned_by_user(self):
+  self.stream['app_name']='Eden'
+  apps=[{'id':'exe:eglantine','streams':[self.stream]}]
+  core=[{'type':'PipeWire:Interface:Core','info':{'cookie':42}}]
+  m.write(m.CONFIG,{'enabled':True,'eden_default':True})
+  self.stream['params'][m.GAIN_KEY]=10**0.5
+  with patch.object(m,'pw_dump',return_value=core),patch.object(m,'playback_apps',return_value=apps):
+   m.update_eden_defaults()
+   self.assertFalse(self.writes)
+   m.write(m.eden_receipt(),{'108':{'cookie':42,'stream':m.stream_identity(self.stream),'default':True}})
+   m.update_eden_defaults();m.update_eden_defaults()
+   self.assertEqual(self.writes,[('108',[m.GAIN_KEY,m.EDEN_DEFAULT_GAIN])])
+   self.assertAlmostEqual(m.current_db({},self.snapshot),12)
+   self.stream['params'][m.GAIN_KEY]=10**0.5
+   m.update_eden_defaults()
+   self.assertEqual(len(self.writes),1)
  def test_eglantine_display_name_and_muted_startup(self):
   self.stream.update(app_name='Eglantine',levels={'mute':True,'softMute':True,'volume':0,'channelVolumes':[0,0],'softVolumes':[0,0]})
   self.assertTrue(m.is_eden(self.stream))
@@ -163,15 +179,39 @@ class AppGainTests(unittest.TestCase):
    m.match(automatic=True);self.assertEqual(m.read(m.SESSION)['db'],1)
    m.match(automatic=True);self.assertEqual(m.read(m.SESSION)['db'],2)
   with patch.object(m,'measure',return_value={'lufs':-10,'true_peak_dbtp':-3}):
-   m.match(automatic=True);self.assertEqual(m.read(m.SESSION)['db'],1)
+   m.match(automatic=True);self.assertEqual(m.read(m.SESSION)['db'],-1)
   self.assertEqual(self.other['params'],{'eden_boost_gain:Mult':4});self.assertEqual(self.snapshot['gain'],2.82)
  def test_automatic_gain_stops_at_caps_and_preserves_headroom(self):
   self.assertEqual(m.auto_recommendation(-28,-12,-16,-1.85,6)[0],6)
   self.assertEqual(m.auto_recommendation(-4,-1,-16,-1.85,-12)[0],-12)
   self.assertEqual(m.auto_recommendation(-24,-2.7,-16,-1.85,0)[0],.35)
   self.assertEqual(m.auto_recommendation(-16.5,-8,-16,-1.85,2)[0],2)
-  # Turning auto on after a large manual trim still changes at most one dB.
-  self.assertEqual(m.auto_recommendation(-10,-3,-16,-1.85,20)[0],19)
+  # Turning auto on after a large manual trim turns down at most 3 dB per check.
+  self.assertEqual(m.auto_recommendation(-10,-3,-16,-1.85,20)[0],17)
+ def test_one_shot_match_also_trims_loud_tracks_and_respects_ceiling_cap(self):
+  self.assertEqual(m.recommendation(-10,-2,-16,-1.85),(-6.0,False))
+  self.assertEqual(m.recommendation(-4,-1,-16,-1.85,-8),(-4.0,False))
+  self.assertEqual(m.effective_target(-12,-5.0),(-15.0,True))
+  self.assertEqual(m.effective_target(-18,-5.0),(-18.0,False))
+  self.assertEqual(m.effective_target(-14,-1.85),(-14.0,False))
+  # Low-ceiling QCY preset (-5 dB) must not be boosted toward -12 LUFS.
+  self.assertEqual(m.auto_recommendation(-15.2,-7.0,-12,-5.0,0),(0,False))
+ def test_sparse_intro_is_skipped_before_boosting(self):
+  with self.assertRaisesRegex(RuntimeError,'main section'):
+   m.auto_recommendation(-28,-5,-16,-1.85,0)
+ def test_per_device_targets_and_prefix_matching(self):
+  eq_cfg=self.root/'music-eq.json'
+  m.write(eq_cfg,{'devices':[{'id':'qcy-h3','name':'QCY H3 (USB)','match_prefixes':['alsa_output.usb-Jieli_']}]})
+  data=[
+   {'type':'PipeWire:Interface:Node','id':55,'info':{'props':{'media.class':'Audio/Sink','node.name':'alsa_output.usb-Jieli_123.analog-stereo','node.description':'USB Composite','object.serial':55}}},
+   {'type':'PipeWire:Interface:Metadata','props':{'metadata.name':'default'},'metadata':[{'key':'default.audio.sink','value':{'name':'alsa_output.usb-Jieli_123.analog-stereo'}}]}
+  ]
+  with patch.object(m,'MUSIC_EQ_CONFIG',eq_cfg):
+   dev=m.output_device(data)
+   self.assertEqual(dev['id'],'qcy-h3');self.assertEqual(dev['name'],'QCY H3 (USB)')
+  cfg={'target_lufs':-16.0,'device_targets':{'qcy-h3':-18.0}}
+  self.assertEqual(m.target_for_device(cfg,'qcy-h3'),-18.0)
+  self.assertEqual(m.target_for_device(cfg,'hyperx-stinger'),-16.0)
  def test_silence_and_fades_do_not_accumulate_automatic_gain(self):
   m.set_auto_match(True)
   for lufs,peak in [(-65,-70),(-45,-25),(-20,-60)]:

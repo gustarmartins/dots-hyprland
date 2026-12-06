@@ -238,24 +238,54 @@ ScrollView {
 
         DesignSection {
             sectionKey: "surfaces"
-            title: "Shell surfaces"
-            subtitle: "Transparency, tint and screen corners"
-            icon: "layers"
-            detailsLabel: "Manual transparency, tint & screen corners"
+            title: "Liquid Glass & shell surfaces"
+            subtitle: "Live optical glass opacity, specular rim, chromatic dispersion & legibility"
+            icon: "water_drop"
+            detailsLabel: "Interactive glint, adaptive contrast, manual transparency & screen corners"
             detailsSummary: {
                 const t = Config.options.appearance.transparency;
-                const mode = !t.enable ? "Opaque" : t.automatic ? "Automatic transparency"
-                    : "BG " + Math.round(t.backgroundTransparency * 100) + "% · Content " + Math.round(t.contentTransparency * 100) + "%";
+                const lg = Config.options.appearance.liquidGlass;
+                const glass = !t.enable ? "Opaque" : lg?.enable
+                    ? ("Liquid Glass · "
+                        + (lg.style === "clear" ? "Clear" : lg.style === "frosted" ? "Frosted" : "Balanced")
+                        + " · Body " + Math.round((lg.tintOpacity ?? 0.28) * 100) + "%"
+                        + " · Rim " + Math.round((lg.intensity ?? 0.75) * 100) + "%")
+                    : (t.automatic ? "Automatic transparency"
+                        : "BG " + Math.round(t.backgroundTransparency * 100) + "% · Content " + Math.round(t.contentTransparency * 100) + "%");
                 const corner = ["Corners off", "Always rounded", "Rounded except fullscreen"][Config.options.appearance.fakeScreenRounding] ?? "";
-                return mode + (corner ? "  ·  " + corner : "");
+                return glass + (corner ? "  ·  " + corner : "");
             }
             DesignRows {
-                paths: ["appearance.transparency.enable", "appearance.transparency.automatic"]
+                paths: ["appearance.transparency.enable", "appearance.liquidGlass.enable"]
+                onEdited: path => root.changed(path)
+            }
+            DesignRows {
+                visible: Config.options.appearance.transparency.enable && Config.options.appearance.liquidGlass.enable
+                paths: [
+                    "appearance.liquidGlass.style",
+                    "appearance.liquidGlass.tintOpacity",
+                    "appearance.liquidGlass.intensity",
+                    "appearance.liquidGlass.dispersion"
+                ]
                 onEdited: path => root.changed(path)
             }
             detailsData: [
+                SubGroupLabel {
+                    visible: Config.options.appearance.transparency.enable && Config.options.appearance.liquidGlass.enable
+                    text: "LIQUID GLASS INTERACTION & LEGIBILITY"
+                },
+                DesignRows {
+                    visible: Config.options.appearance.transparency.enable && Config.options.appearance.liquidGlass.enable
+                    paths: [
+                        "appearance.liquidGlass.pointerGlint",
+                        "appearance.liquidGlass.adaptiveContrast"
+                    ]
+                    onEdited: path => root.changed(path)
+                },
+                SubGroupLabel { text: "TRANSPARENCY & SCREEN CORNERS" },
                 DesignRows {
                     paths: [
+                        "appearance.transparency.automatic",
                         "appearance.transparency.backgroundTransparency",
                         "appearance.transparency.contentTransparency",
                         "appearance.extraBackgroundTint",

@@ -1,0 +1,6 @@
+[Unit]
+Description=Sync illogical-impulse theme and wallpaper into /var/cache/ii-greeter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ii-greeter-sync

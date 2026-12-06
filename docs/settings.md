@@ -24,10 +24,23 @@ columns overlap. `amdgpu_top --smi --no-pc` provides a separate GPU view.
 Open Settings with the existing Super+I shortcut. The app now follows the current
 fork instead of putting most controls into one long Interface page.
 
+Under **Time & language → Time & date**, **Use DankCalendar** controls the optional
+Flatpak (`com.danklinux.dankcalendar`). Install it separately to use it. Fresh
+installs start with the integration off. When enabled, choose whether to start
+the hidden calendar at login and whether Super+Ctrl+C and Super+Ctrl+Shift+C
+open the calendar and agenda. Turning it off stops the app, removes its login
+startup and releases those shortcuts. The sidebar has its own built-in calendar.
+
 - **Your desktop** gives a starting point for each area.
-- **Desktop effects** retains its draft, Apply, saved looks, and animation flow.
-- **Wallpaper & colors** includes discovery, rotation, palette generation,
-  transparency, wallpaper motion, and terminal-color tuning.
+- **Design (Color, GPU effects, Liquid Glass & Typography)** combines Material You
+  palettes, `desktop-effects` looks (including the **Liquid Glass** preset backed
+  by Hyprland 0.57's native `acrylic` renderer for live apps and wallpapers,
+  optional liquid window elasticity, and curated spring animation profiles including
+  **iOS Liquid Glass** alongside **Aether Fusion**), and **Liquid Glass & shell
+  surfaces** (master off switch for the compiled Qt 6 `.qsb` optical glass shader,
+  clarity preset, live body opacity/rim strength/prismatic dispersion sliders,
+  pointer-reactive glint, and adaptive contrast over bright wallpapers and apps;
+  turning Liquid Glass off stops the shader and hides its sub-controls).
 - **Text & fonts** lists all 26 fontctl profiles, with compact and grayscale
   options, preview, explicit desktop apply, and optional per-monitor Kitty
   terminal font sizing (`kitty-font-monitor`, with a master off switch,
@@ -35,7 +48,18 @@ fork instead of putting most controls into one long Interface page.
   reload on preset apply). Individual shell roles and point sizes remain
   available below it.
 - **Bar & resources** includes monitor selection, workspace indicators, tray,
-  warnings, sampling interval and history length.
+  warnings, sampling interval and history length. Under **Bar layout**, turn on
+  **Customize bar per monitor** to choose Top, Bottom, Left, Right or Hidden and
+  Always visible or Reveal on hover for each output. Default inherits the global
+  layout, output list or auto-hide setting. Turning customization off restores
+  those defaults and keeps saved choices for when the output reconnects. The
+  fullscreen and Super-key reveal rules still apply on each output.
+  Under **Workspace indicators**, **Only navigate this monitor’s workspaces**
+  limits clicks and scrolling to that display. The strip includes numbered
+  workspaces assigned by Hyprland even when empty, and follows moved workspaces.
+  Scrolling wraps from the last local workspace to the first. When a display
+  disconnects, its occupied workspaces appear on the bar of their new display.
+  A single display without assignments also offers empty numbered slots.
 - **Control center** offers Classic or Custom tiles, the exact grid column count,
   tile add/remove/reorder/size, sliders, live display & app presentation status
   (`display-app-status`, using `hyprctl` and optional `/proc` inspection; turning
@@ -44,14 +68,27 @@ fork instead of putting most controls into one long Interface page.
   and `/proc/asound` for DAC/ELD readback plus zero-restart quantum/sample-rate
   switching; turning its master switch off hides the strip and stops all polling),
   corner gestures and panel retention.
+  Click a compact **Awake** or **VRR** tile to open its controls in the sidebar.
+  Right-click **Awake** to toggle Keep awake. Larger tiles can show the controls
+  inline. VRR reports support per output, including displays that lack VRR.
 - **Workspaces & dock** and **Desktop widgets** expose overview, dock, clock and
-  weather settings, including placement and the digital clock's font axes.
+  weather settings, including placement and the digital clock's font axes. [Dock placement, app picker and CryoD usage](workspaces-and-dock.md)
 - **Mail** connects Thunderbird accounts, local verification-code and link actions,
   and notification previews. Its master switch stops the owned mail service;
   see [Mail integration](mail.md) for setup and lifecycle details.
 - **Notifications**, **Capture & overlays**, **Launcher & apps**, **Audio & night
   light**, **Time & language**, **Lock & power**, **Sidebar services**, and
   **Advanced** keep their controls in focused, searchable groups.
+- **Lock & power** includes the universal **Sleep, Hibernation & Power Toolkit**
+  (`sleepctl` + explicit `pkexec sleepctl-apply`): separate plugged-in and
+  on-battery auto-sleep timeouts, sleep verbs (`Sleep`, `Sleep then hibernate`,
+  `Hibernate`), lid close actions, hibernate-after-sleep delay, and critical
+  battery action, plus a read-only **Sleep & Hibernation Doctor** (checking
+  ACPI FADT S3 vs S0ix mode, Secure Boot lockdown, kernel-update reboot guard,
+  ZRAM/zswap conflicts, persistent swapfile capacity and `resume_offset`,
+  AC wake loops, and MediaTek/AMDGPU/NVIDIA quirks), one-click privileged
+  repairs, safe kernel `pm_test` / `test_resume` / `rtcwake` hardware tests,
+  persistent ACPI wakeup toggles, active inhibitors, and recent Sleep Study logs.
 
 Ctrl+F searches names, descriptions and config keys across every page. Search
 also links to the separate effects, wallpaper, font and audio editors. Ctrl+Page
@@ -133,6 +170,12 @@ these automated checks.
 Super+I opens Design first. Color & theme leads with Light/Dark, the Material palette style and live color swatches. Accent, application theming and terminal palette controls expand underneath. Mode and palette edits use the existing switchwall/Matugen helper. Opening or expanding a section does not regenerate colors.
 
 Desktop GPU effects keeps complete-look presets, blur and glow visible. Its detail expander groups glass, atmosphere, geometry, opacity and saved preset management. Animations keeps the profile picker visible and groups timing, springs, motion blur, workspace movement and window entrance beneath its expander. GPU presets apply immediately; individual GPU and animation edits remain a draft until Apply custom changes. Apply and Reset stay pinned in the window footer while there are pending edits; Reset edits restores the current state.
+
+**Liquid Glass** starts at 42 px **Lens refraction** and 84% **Core clarity**. Refraction bows lines across the face of the pane and rolls them around its rounded shoulder. The curvature stays fixed to the glass as windows move and apps scroll. At 84% clarity the entire pane mixes roughly equal parts of the broad backdrop blur and a finer filtered view of the same displaced pixels. Lower clarity softens type further. At 100%, the displaced detail is sharp. Zero refraction makes lines straight. Individual slider edits take effect with **Apply custom changes**.
+
+With shell transparency and Liquid Glass enabled, Super+I transmits the live backdrop through its canvas and adds tint beneath labels. Shell body opacity controls that tint. The preset starts with window motion blur and wobble off because Hyprland 0.57.2 temporarily omits the lens geometry while those transforms are active. The animation controls still offer both effects.
+
+The native finish shader lives in `~/.config/hypr/shaders/acrylicfinish.frag`. Hyprland reads it at startup and on `hyprctl reloadshaders`. The Qt shader supplies the shell tint and edge highlights. The optical design follows Apple’s description of lensing and local contrast, and uses a surface normal to trace each backdrop sample. [Apple’s Liquid Glass session](https://developer.apple.com/videos/play/wwdc2025/219/) · [Kube’s refraction study](https://kube.io/blog/liquid-glass-css-svg/)
 
 Shell surfaces, Typography and Background rendering use the same core-controls-then-details structure. Typography loads the desktop font profile tools only when opened. Search still reaches every setting directly, including controls inside collapsed sections. Narrow windows retain sidebar labels. Other desktop feature pages keep their existing organization pending user review of this Design structure.
 

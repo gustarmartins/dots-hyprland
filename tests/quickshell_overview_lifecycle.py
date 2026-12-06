@@ -46,6 +46,12 @@ try:
         shutil.copy2(os.environ['QS_CAPTURE_BASELINE'],shell/'services/HyprlandData.qml')
     p=shell/'modules/common/Directories.qml'
     p.write_text(p.read_text().split('    // Cleanup on init')[0]+'}\n')
+    # Read the actual tooltip binding on each thumbnail in the disposable shell.
+    widget=shell/'modules/ii/overview/OverviewWidget.qml'
+    widget.write_text(widget.read_text().replace('delegate: OverviewWindow {',
+        'delegate: OverviewWindow {\n                    property alias fixtureTip: fixtureTooltip.text', 1)
+        .replace('alternativeVisibleCondition: dragArea.containsMouse',
+                 'id: fixtureTooltip\n                            alternativeVisibleCondition: dragArea.containsMouse', 1))
     p=shell/'modules/ii/overview/Overview.qml'
     p.write_text(p.read_text().replace('    id: overviewScope', '    id: overviewScope\n    property alias fixturePanel: panelWindow\n    property alias fixtureLoader: overviewLoader', 1))
     config=OUT/'config/illogical-impulse/config.json';config.parent.mkdir(parents=True)
@@ -69,8 +75,15 @@ ShellRoot {
   for(const child of n.children ?? []) result=result.concat(captures(child));
   return result;
  }
+ function tips(item) {
+  let found=[];
+  if (item.fixtureTip !== undefined) found.push(item.fixtureTip);
+  for (const child of item.children || []) found=found.concat(tips(child));
+  return found;
+ }
  IpcHandler {
   target:"test"
+  function previewTitles():string {return JSON.stringify(root.tips(overview.fixturePanel.contentItem))}
   function hideGrid(value:bool):void {overview.fixturePanel.setSearchingText(value ? "fixture" : "")}
   function status():string {return JSON.stringify({ready:Config.ready,shown:GlobalStates.overviewOpen,panelVisible:overview.fixturePanel.visible,panelWidth:overview.fixturePanel.width,panelHeight:overview.fixturePanel.height,gridOpacity:overview.fixtureLoader.item?.opacity,count:HyprlandData.windowList.length,gridCreations:root.gridCreations,gridLoaded:overview.fixtureLoader.item!==null,captures:root.captures(overview.fixturePanel.contentItem)})}
  }
@@ -81,8 +94,19 @@ import Quickshell
 import Quickshell.Io
 ShellRoot {
  id:root;property int count:8
+ property bool sampleFrames:false
+ property var frameTimes:[]
+ FrameAnimation {
+  running:root.sampleFrames
+  onTriggered: if (currentFrame > 1) root.frameTimes.push(frameTime * 1000)
+ }
  Variants {model:Array.from({length:root.count},(_,i)=>i);Window {required property var modelData;visible:true;width:333+modelData*13;height:241+modelData*7;title:"Capture fixture "+modelData;color:Qt.hsla(modelData/8,.7,.4,1);Rectangle {anchors.centerIn:parent;width:50;height:50;color:"white";NumberAnimation on rotation {from:0;to:360;duration:3000;loops:Animation.Infinite}}}}
- IpcHandler {target:"clients";function fewer():void {root.count=4}}
+ IpcHandler {
+  target:"clients"
+  function fewer():void {root.count=4}
+  function beginSample():void {root.frameTimes=[];root.sampleFrames=true}
+  function endSample():string {root.sampleFrames=false;return JSON.stringify(root.frameTimes)}
+ }
 }''')
     parent_command=['kwin_wayland','--virtual','--width','1280','--height','720','--no-lockscreen','--no-global-shortcuts','--no-kactivities','--socket','capture-parent']
     launch(parent_command,'kwin')
@@ -121,8 +145,29 @@ ShellRoot {
     for cycle in range(30):
         show(True)
         state=until(all_previews_ready,timeout=10)
-        if first is None:first=state
+        if first is None:
+            first=state
+            expected={f'Capture fixture {i}' for i in range(8)}
+            until(lambda: {tip.split('\n',1)[0] for tip in json.loads(call('previewTitles'))} == expected)
         assert qs.poll() is None
+        # Sample before any window churn, with the same eight animated clients.
+        if cycle == 0 and os.environ.get('QS_CAPTURE_SAMPLE'):
+            def cpu_seconds(pid):
+                fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+                return sum(map(int, fields[11:13])) / os.sysconf('SC_CLK_TCK')
+            time.sleep(1)
+            client_ipc = [str(SHELL_BINARY),'-p',str(client),'ipc','call','clients']
+            subprocess.run([*client_ipc,'beginSample'],env=env,check=True,stdout=subprocess.DEVNULL,timeout=4)
+            start = time.monotonic()
+            before = [cpu_seconds(p.pid) for p in (qs, procs[1])]
+            time.sleep(4)
+            elapsed = time.monotonic() - start
+            load = [(cpu_seconds(p.pid) - initial) / elapsed for p, initial in zip((qs,procs[1]),before)]
+            frames = sorted(json.loads(subprocess.check_output([*client_ipc,'endSample'],env=env,timeout=4)))
+            assert frames, 'No animated-client timing samples'
+            print(json.dumps(dict(windows=state['count'], sample_seconds=elapsed, client_frames=len(frames),
+                client_frame_p95_ms=frames[int(.95*(len(frames)-1))],
+                shell_cpu_cores=load[0], compositor_cpu_cores=load[1])), flush=True)
         if cycle==5:
             call('hideGrid','true')
             hidden=until(lambda:(s if all(not c['source'] and not c['content'] for c in s['captures']) else None) if (s:=status()) else None)

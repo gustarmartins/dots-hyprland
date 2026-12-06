@@ -228,12 +228,11 @@ def download(item, theme, target):
                     if library.shutil.disk_usage(target).free < storage.limits[1] + len(chunk):
                         raise library.StorageFull('Downloads paused to preserve your free-space reserve.')
                     output.write(chunk)
-        with Image.open(temp) as image:
-            width, height = image.size
-            extension = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}.get(image.format)
-            image.verify()
-        if not extension or width < 1920 or height < 1080 or not 1.55 <= width / height <= 2.2:
-            raise ValueError('Downloaded image is not a suitable desktop wallpaper')
+                output.flush()
+                os.fsync(output.fileno())
+        width, height, extension = library.validate_image_file(
+            temp, min_width=1920, min_height=1080, check_aspect=True
+        )
         dest = target / f"{theme}-{item['id']}{extension}"
         # Validate first, then make room for a real original. Failed downloads
         # never evict an earlier wallpaper merely to reserve estimated space.
@@ -261,17 +260,26 @@ def local_wallpapers(theme, current_id):
         if not Path(entry.get('path', '')).is_file():
             continue
         try:
-            with Image.open(entry['path']) as image:
-                w, h = image.size
-                image.verify()
-            if w >= 1920 and h >= 1080 and 1.55 <= w / h <= 2.2:
-                yield dict(entry, width=w, height=h)
+            w, h, _ = library.validate_image_file(
+                entry['path'], min_width=1920, min_height=1080, check_aspect=True
+            )
+            yield dict(entry, width=w, height=h)
         except (OSError, ValueError):
             continue
 
 
 def finish(result, history, download_only, reused=False, keep_busy=False):
     storage = library.Library(Path(result['path']).parent)
+    try:
+        width, height, _ = library.validate_image_file(
+            result['path'], min_width=1920, min_height=1080, check_aspect=True
+        )
+    except (OSError, ValueError) as error:
+        storage.drop_corrupt(result)
+        emit('Skipped an unreadable wallpaper file. Your current wallpaper was kept.',
+             error=str(error), busy=keep_busy)
+        return 1
+    result = dict(result, width=width, height=height)
     result = storage.remember(dict(result, queued=True))
     # Record the original even if applying it fails: it remains restorable.
     if not download_only:
@@ -298,20 +306,19 @@ def finish(result, history, download_only, reused=False, keep_busy=False):
     return 0
 
 
-def fetch_one(theme, settings, history, seen, target, current_id, download_only, storage_limited):
+def fetch_one(theme, settings, history, seen, target, current_id, download_only, storage_error):
     errors = []
     for selected in theme_order(theme, settings.get('includeKonachan', False), history):
         label = 'Konachan · optional' if selected == 'konachan' else THEMES[selected][0]
         emit('Finding ' + label + '…')
         try:
-            for item in (() if storage_limited else candidates(selected, seen)):
+            for item in (() if storage_error else candidates(selected, seen)):
                 emit('Downloading ' + label + '…')
                 try:
                     path, width, height = download(item, selected, target)
                 except library.StorageFull as error:
-                    storage_limited = True
-                    errors.append(str(error))
-                    emit(str(error))
+                    storage_error = str(error)
+                    emit(storage_error)
                     break
                 except OSError as error:
                     errors.append(str(error))
@@ -321,16 +328,16 @@ def fetch_one(theme, settings, history, seen, target, current_id, download_only,
                     continue
                 return dict(id=item['id'], theme=selected, label=label, provider=item['provider'],
                     path=str(path), url=item['url'], imageUrl=item['path'], source=item.get('source', ''), width=width, height=height,
-                    tags=[tag['name'] for tag in item.get('tags', [])], fetchedAt=int(time.time())), False
+                    tags=[tag['name'] for tag in item.get('tags', [])], fetchedAt=int(time.time())), False, storage_error
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             errors.append(f'{label}: {error}')
             print(errors[-1], file=sys.stderr)
         if not download_only:
             for result in local_wallpapers(selected, current_id):
-                return result, True
+                return result, True, storage_error
     if errors:
         print('; '.join(errors), file=sys.stderr)
-    return None, False
+    return None, False, storage_error
 
 
 def main():
@@ -378,20 +385,30 @@ def main():
             # A ready original is available instantly, including with no API/CDN.
             # Never consume a preview merely because someone opens Settings.
             if not download_only:
-                queued = [entry for entry in entries if entry.get('queued') and not entry['current']
-                    and (theme == 'mix' or entry.get('theme') == theme)]
-                if queued:
-                    return finish(min(queued, key=lambda entry: entry.get('fetchedAt', 0)), history, False, reused=True)
-            storage_limited = False
+                queued = sorted(
+                    (entry for entry in entries if entry.get('queued') and not entry['current']
+                     and (theme == 'mix' or entry.get('theme') == theme)),
+                    key=lambda entry: entry.get('fetchedAt', 0),
+                )
+                for candidate in queued:
+                    try:
+                        library.validate_image_file(
+                            candidate['path'], min_width=1920, min_height=1080, check_aspect=True
+                        )
+                    except (OSError, ValueError):
+                        storage.drop_corrupt(candidate)
+                        continue
+                    return finish(candidate, history, False, reused=True)
+            storage_error = ''
             try:
                 storage.enforce()
             except library.StorageFull as error:
-                storage_limited = True
-                emit(str(error))
+                storage_error = str(error)
             seen = {entry['id'] for entry in history[-150:]} | {entry['id'] for entry in storage.entries()}
             count = args.prefetch or 1
             while saved < count:
-                result, reused = fetch_one(theme, settings, history, seen, target, current_id, download_only, storage_limited)
+                result, reused, storage_error = fetch_one(theme, settings, history, seen, target, current_id,
+                                                          download_only, storage_error)
                 if result is None:
                     break
                 code = finish(result, history, download_only, reused=reused, keep_busy=bool(args.prefetch))
@@ -405,12 +422,13 @@ def main():
                 history = read_json(STATE / 'history.json', [])
                 emit(f'Prefetched {saved} of {count} wallpapers. Your wallpaper and colors are unchanged.', savedCount=saved, requestedCount=count)
             if args.prefetch:
-                emit(f'Saved {saved} of {count} wallpapers for preview and offline use.' +
-                    ('' if saved == count else ' No more matching downloads are available right now.'),
-                    savedCount=saved, requestedCount=count, busy=False)
+                detail = storage_error or ('' if saved == count else 'No more matching downloads are available right now.')
+                summary = f'Saved {saved} of {count} wallpapers for preview and offline use.'
+                emit(f'{summary} {detail}' if detail else summary, error=storage_error,
+                     savedCount=saved, requestedCount=count, busy=False)
                 return 0 if saved else 1
-            emit('No matching wallpaper is available right now. Your current wallpaper was kept.',
-                 error='; '.join(PROVIDER_ERRORS.values()), busy=False)
+            emit(storage_error or 'No matching wallpaper is available right now. Your current wallpaper was kept.',
+                 error=storage_error or '; '.join(PROVIDER_ERRORS.values()), busy=False)
             return 1
         except FetchDeadline:
             emit(f'Prefetch timed out; {saved} saved wallpapers are ready to preview.' if args.prefetch

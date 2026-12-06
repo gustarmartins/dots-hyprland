@@ -600,7 +600,8 @@ def clear_sink_users(settings):
     if fallback not in names:
         fallback = default_sink()
     if fallback not in names:
-        fallback = 'easyeffects_sink' if 'easyeffects_sink' in names else next(iter(sorted(names)), None)
+        hw = sorted(n for n in names if n != 'easyeffects_sink' and not n.startswith('effect_input.'))
+        fallback = hw[0] if hw else ('easyeffects_sink' if 'easyeffects_sink' in names else next(iter(sorted(names)), None))
     if fallback is None:
         raise RuntimeError('No normal audio output is available')
     if default_sink() == TARGET:

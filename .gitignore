@@ -23,6 +23,7 @@ __pycache__/
 *.old
 
 # Account settings, mailbox profiles and runtime records belong outside public dots.
+/dots/.config/adbc/devices.json
 /dots/.config/qs-mail/
 /dots/.config/company-sspr/
 /dots/.config/pc-reconnect-watch/

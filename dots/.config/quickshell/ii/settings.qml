@@ -24,6 +24,9 @@ ApplicationWindow {
     readonly property bool isLight: Appearance.m3colors.darkmode === false
     readonly property color canvasColor: isLight ? Appearance.m3colors.m3surfaceContainerLow : Appearance.m3colors.m3background
     readonly property color railColor: isLight ? Appearance.m3colors.m3surfaceContainer : Appearance.m3colors.m3surfaceContainerLowest
+    readonly property bool glassBackdrop: Appearance.liquidGlass.enabled
+        && DesktopEffects.settings.blur === true && DesktopEffects.settings.blur_variant === "acrylic"
+    readonly property real readingSurfaceOpacity: glassBackdrop ? (isLight ? 0.65 : 0.57) : 1
     property bool aboutVisited: false
 
     visible: true
@@ -56,7 +59,7 @@ ApplicationWindow {
         link: Appearance.m3colors.m3primary
         linkVisited: Appearance.m3colors.m3tertiary
     }
-    color: canvasColor
+    color: glassBackdrop ? Qt.alpha(canvasColor, Appearance.liquidGlass.calibratedOpacity(Appearance.liquidGlass.tintOpacity, true)) : canvasColor
     onClosing: event => { if (Config.writesPaused) event.accepted = false; else Qt.quit(); }
     Component.onCompleted: MaterialThemeLoader.reapplyTheme()
 
@@ -81,7 +84,7 @@ ApplicationWindow {
         Rectangle {
             Layout.preferredWidth: root.wide ? 232 : 178
             Layout.fillHeight: true
-            color: root.railColor
+            color: Qt.alpha(root.railColor, root.readingSurfaceOpacity)
 
             ColumnLayout {
                 anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 16; bottomMargin: 14 }
@@ -190,6 +193,17 @@ ApplicationWindow {
             Item {
                 Layout.fillWidth: true
                 implicitHeight: Math.max(102, headerRow.implicitHeight + 44)
+
+                Rectangle {
+                    visible: root.glassBackdrop
+                    anchors.fill: parent
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0; color: Qt.alpha(root.canvasColor, root.readingSurfaceOpacity) }
+                        GradientStop { position: 0.65; color: Qt.alpha(root.canvasColor, root.readingSurfaceOpacity * 0.75) }
+                        GradientStop { position: 1; color: Qt.alpha(root.canvasColor, 0) }
+                    }
+                }
 
                 RowLayout {
                     id: headerRow

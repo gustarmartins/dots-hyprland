@@ -1,5 +1,6 @@
 import qs.modules.common.models.quickToggles
 
-AndroidQuickToggleButton {
+AndroidMemoryActionButton {
+    actionIds: ["compact-memory", "compact-zram"]
     toggleModel: MemoryCompactToggle {}
 }

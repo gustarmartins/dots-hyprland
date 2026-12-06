@@ -2,15 +2,14 @@
 set -euo pipefail
 
 # Manage temporary single-display / virtual-display Hyprland layouts for Sunshine
-# streaming and restore the dual-monitor baseline (DP-1 AOC + HDMI-A-1 Arzopa).
+# streaming and restore the saved monitor baseline from ~/.config/hypr/monitors.lua.
 
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 LOCK_FILE="$RUNTIME_DIR/sunshine-display.lock"
 STATE_FILE="$RUNTIME_DIR/sunshine-display.pending"
-AOC_SELECTOR="desc:AOC 27G2G4 0x00000A71"
-AOC_NAME="DP-1"
-ARZOPA_NAME="HDMI-A-1"
-VIRTUAL_NAME="SUNSHINE"
+PRIMARY_OVERRIDE="${SUNSHINE_PRIMARY_MONITOR:-}"
+SECONDARY_OVERRIDE="${SUNSHINE_SECONDARY_MONITOR:-}"
+VIRTUAL_NAME="${SUNSHINE_VIRTUAL_MONITOR:-SUNSHINE}"
 
 resolve_hypr_env() {
     local instances chosen display="${WAYLAND_DISPLAY:-}"
@@ -52,13 +51,33 @@ hypr_monitors_active_json() {
     hyprctl monitors -j
 }
 
+resolve_physical_monitors() {
+    local json
+    json=$(hypr_monitors_all_json)
+    PRIMARY_NAME="$PRIMARY_OVERRIDE"
+    SECONDARY_NAME="$SECONDARY_OVERRIDE"
+    if [[ -z "$PRIMARY_NAME" ]]; then
+        PRIMARY_NAME=$(jq -r --arg v "$VIRTUAL_NAME" '
+            [.[] | select(.name != $v)]
+            | (([.[] | select(.x == 0 and .y == 0)] + [.[] | select(.focused)] + .) | .[0].name // empty)
+        ' <<<"$json")
+    fi
+    if [[ -z "$SECONDARY_NAME" ]]; then
+        SECONDARY_NAME=$(jq -r --arg v "$VIRTUAL_NAME" --arg p "$PRIMARY_NAME" '
+            [.[] | select(.name != $v and .name != $p)] | .[0].name // empty
+        ' <<<"$json")
+    fi
+}
+
 output_exists() {
     local name="$1"
+    [[ -n "$name" ]] || return 1
     hypr_monitors_all_json | jq -e --arg n "$name" 'any(.[]; .name == $n)' >/dev/null
 }
 
 output_active() {
     local name="$1"
+    [[ -n "$name" ]] || return 1
     hypr_monitors_active_json | jq -e --arg n "$name" 'any(.[]; .name == $n and .disabled == false)' >/dev/null
 }
 
@@ -114,9 +133,7 @@ apply_lua_monitor() {
 
 disable_lua_monitor() {
     local selector="$1"
-    if output_exists "$AOC_NAME" && [[ "$selector" == "$AOC_SELECTOR" || "$selector" == "$AOC_NAME" ]]; then
-        eval_checked "hl.monitor({ output = '$selector', disabled = true })"
-    elif output_exists "$selector"; then
+    if [[ -n "$selector" ]] && output_exists "$selector"; then
         eval_checked "hl.monitor({ output = '$selector', disabled = true })"
     fi
 }
@@ -136,7 +153,7 @@ ensure_dpms_on() {
     local dpms
     dpms=$(hypr_monitors_all_json | jq -r --arg n "$name" '.[] | select(.name == $n) | .dpmsStatus')
     if [[ "$dpms" == "false" ]]; then
-        # refresh-displays wake also reloads the 144 Hz desktop profile, undoing
+        # refresh-displays wake also reloads the desktop profile, undoing
         # the streaming mode we just selected. Wake only the requested output.
         eval_checked "assert(hl.get_monitor('$name')); hl.dispatch(hl.dsp.dpms({ action = 'on', monitor = '$name' }))"
         dpms=$(hypr_monitors_all_json | jq -r --arg n "$name" '.[] | select(.name == $n) | .dpmsStatus')
@@ -169,59 +186,60 @@ prepare_virtual() {
     apply_lua_monitor "$VIRTUAL_NAME" "$mode" "0x0" 0
     wait_output_active "$VIRTUAL_NAME"
 
-    disable_lua_monitor "$AOC_SELECTOR"
-    disable_lua_monitor "$ARZOPA_NAME"
+    disable_lua_monitor "$PRIMARY_NAME"
+    disable_lua_monitor "$SECONDARY_NAME"
     sleep 0.15
     focus_monitor_lua "$VIRTUAL_NAME"
     focus_workspace_lua "$prev_ws"
 }
 
-prepare_aoc() {
+prepare_primary() {
     local hz="$1"
-    if ! output_exists "$AOC_NAME"; then
-        if output_exists "$ARZOPA_NAME"; then
-            prepare_arzopa "$hz"
+    if ! output_exists "$PRIMARY_NAME"; then
+        if output_exists "$SECONDARY_NAME"; then
+            prepare_secondary "$hz"
             return 0
         fi
         prepare_virtual "$hz"
         return 0
     fi
 
-    apply_lua_monitor "$AOC_SELECTOR" "1920x1080@${hz}.0" "0x0" 0
-    wait_output_active "$AOC_NAME"
-    ensure_dpms_on "$AOC_NAME"
+    apply_lua_monitor "$PRIMARY_NAME" "1920x1080@${hz}.0" "0x0" 0
+    wait_output_active "$PRIMARY_NAME"
+    ensure_dpms_on "$PRIMARY_NAME"
 
-    disable_lua_monitor "$ARZOPA_NAME"
+    disable_lua_monitor "$SECONDARY_NAME"
     remove_virtual_if_present
     sleep 0.1
-    focus_monitor_lua "$AOC_NAME"
+    focus_monitor_lua "$PRIMARY_NAME"
 }
 
-prepare_arzopa() {
+prepare_secondary() {
     local hz="$1"
-    if ! output_exists "$ARZOPA_NAME"; then
-        hyprctl notify -1 3500 "rgb(ffb86c)" "Sunshine: $ARZOPA_NAME disconnected, falling back" >/dev/null 2>&1 || true
-        if output_exists "$AOC_NAME"; then
-            prepare_aoc "$hz"
+    if ! output_exists "$SECONDARY_NAME"; then
+        hyprctl notify -1 3500 "rgb(ffb86c)" "Sunshine: secondary display disconnected, falling back" >/dev/null 2>&1 || true
+        if output_exists "$PRIMARY_NAME"; then
+            prepare_primary "$hz"
             return 0
         fi
         prepare_virtual "$hz"
         return 0
     fi
 
-    apply_lua_monitor "$ARZOPA_NAME" "1920x1080@${hz}.0" "0x0" 0
-    wait_output_active "$ARZOPA_NAME"
-    ensure_dpms_on "$ARZOPA_NAME"
+    apply_lua_monitor "$SECONDARY_NAME" "1920x1080@${hz}.0" "0x0" 0
+    wait_output_active "$SECONDARY_NAME"
+    ensure_dpms_on "$SECONDARY_NAME"
 
-    disable_lua_monitor "$AOC_SELECTOR"
+    disable_lua_monitor "$PRIMARY_NAME"
     remove_virtual_if_present
     sleep 0.1
-    focus_monitor_lua "$ARZOPA_NAME"
+    focus_monitor_lua "$SECONDARY_NAME"
 }
 
 restore_monitors() {
     local restored_any=0
     lock_displays
+    resolve_physical_monitors
 
     # Re-enable physical monitors BEFORE removing SUNSHINE so Hyprland never hits 0 outputs.
     eval_checked '
@@ -232,16 +250,24 @@ restore_monitors() {
             t.disabled = false
             return t
         end
-        hl.monitor(clone_enabled(monitors.aoc))
-        hl.monitor(clone_enabled(monitors.arzopa))
+        local keys = {}
+        for k, v in pairs(monitors) do
+            if type(v) == "table" and type(v.output) == "string" and not tostring(k):match("_recovery$") then
+                table.insert(keys, k)
+            end
+        end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            hl.monitor(clone_enabled(monitors[k]))
+        end
     '
 
-    if output_exists "$AOC_NAME"; then
-        wait_output_active "$AOC_NAME"
+    if output_exists "$PRIMARY_NAME"; then
+        wait_output_active "$PRIMARY_NAME"
         restored_any=1
     fi
-    if output_exists "$ARZOPA_NAME"; then
-        wait_output_active "$ARZOPA_NAME"
+    if output_exists "$SECONDARY_NAME"; then
+        wait_output_active "$SECONDARY_NAME"
         restored_any=1
     fi
 
@@ -252,10 +278,10 @@ restore_monitors() {
         return 1
     fi
 
-    # Re-apply canonical profiles and color state when both physical outputs exist.
+    # Re-apply canonical profiles and color state when physical outputs exist.
     # refresh-displays acquires this same lock itself; never nest it.
     flock -u 8
-    if output_exists "$AOC_NAME" && output_exists "$ARZOPA_NAME" && [[ -x "$HOME/.local/bin/refresh-displays" ]]; then
+    if output_exists "$PRIMARY_NAME" && [[ -x "$HOME/.local/bin/refresh-displays" ]]; then
         "$HOME/.local/bin/refresh-displays" apply >/dev/null
     fi
 }
@@ -294,6 +320,8 @@ rollback_failed_prepare() {
 }
 
 cmd="${1:-status}"
+PRIMARY_NAME=""
+SECONDARY_NAME=""
 
 exec 9>"$LOCK_FILE"
 flock -w 5 9 || { echo 'Another Sunshine display operation is running.' >&2; exit 1; }
@@ -302,26 +330,27 @@ case "$cmd" in
     prepare)
         target="${2:-auto}"
         case "$target" in
-            aoc|arzopa|virtual|auto) ;;
+            primary|secondary|virtual|auto) ;;
             *) echo "Unknown prepare target: $target" >&2; exit 2 ;;
         esac
         resolve_hypr_env
         hz="$(resolve_hz "${3:-auto}")"
         lock_displays
+        resolve_physical_monitors
         # Record ownership before changing anything, including partial failures.
         # Both Sunshine's app undo and systemd's stop hook use this same marker.
         mark_restore_pending
         trap rollback_failed_prepare EXIT
         ensure_virtual_keyboard_us
         case "$target" in
-            aoc) prepare_aoc "$hz" ;;
-            arzopa) prepare_arzopa "$hz" ;;
+            primary) prepare_primary "$hz" ;;
+            secondary) prepare_secondary "$hz" ;;
             virtual) prepare_virtual "$hz" ;;
             auto)
-                if output_exists "$AOC_NAME"; then
-                    prepare_aoc "$hz"
-                elif output_exists "$ARZOPA_NAME"; then
-                    prepare_arzopa "$hz"
+                if output_exists "$PRIMARY_NAME"; then
+                    prepare_primary "$hz"
+                elif output_exists "$SECONDARY_NAME"; then
+                    prepare_secondary "$hz"
                 else
                     prepare_virtual "$hz"
                 fi
@@ -362,7 +391,7 @@ case "$cmd" in
         hypr_monitors_all_json | jq -c '.[] | {name, width, height, refreshRate, x, y, disabled, vrr, dpmsStatus, activeWorkspace: .activeWorkspace.id}'
         ;;
     *)
-        echo "Usage: $(basename "$0") {prepare {aoc|arzopa|virtual|auto} [60|120|auto]|restore [--force]|status}" >&2
+        echo "Usage: $(basename "$0") {prepare {primary|secondary|virtual|auto} [60|120|auto]|restore [--force]|status}" >&2
         exit 2
         ;;
 esac

@@ -2,7 +2,7 @@
 # kate: mode syntax Bash;
 # fontctl — Unified font and rendering configuration for Linux desktops
 # Updates fontconfig, GTK2/3/4, KDE/Qt, GSettings, illogical-impulse,
-# Kitty, Firefox and Chromium-family profiles in a single command.
+# Kitty, Firefox, Chromium-family profiles, MarkText and Opensidian in a single command.
 #
 # Usage:
 #   fontctl set [OPTIONS]        Set font and/or rendering across all targets
@@ -454,6 +454,24 @@ cmd_sync_browsers() {
     update_browsers "$(fontconfig_family sans-serif)" "$(fontconfig_family monospace)" "$rgba"
 }
 
+update_obsidian() {
+    [[ -f "$BROWSER_HELPER" ]] || { log_err "Missing font preferences companion: $BROWSER_HELPER"; return 1; }
+    python3 "$BROWSER_HELPER" apply-obsidian --ui "$1" --mono "$2"
+}
+
+cmd_sync_obsidian() {
+    update_obsidian "$(fontconfig_family sans-serif)" "$(fontconfig_family monospace)"
+}
+
+update_marktext() {
+    [[ -f "$BROWSER_HELPER" ]] || { log_err "Missing font preferences companion: $BROWSER_HELPER"; return 1; }
+    python3 "$BROWSER_HELPER" apply-marktext --ui "$1" --mono "$2"
+}
+
+cmd_sync_marktext() {
+    update_marktext "$(fontconfig_family sans-serif)" "$(fontconfig_family monospace)"
+}
+
 # ── Post-Apply Hooks ───────────────────────────────────────────────────────────
 qs_instance_pid() {
     command -v qs &>/dev/null || return 1
@@ -643,6 +661,8 @@ cmd_status() {
     # Saved preferences are not proof of the renderer in an open browser.
     echo ""
     if [[ -f "$BROWSER_HELPER" ]]; then
+        python3 "$BROWSER_HELPER" status-obsidian || log_warn "Could not read Opensidian fonts"
+        python3 "$BROWSER_HELPER" status-marktext || log_warn "Could not read MarkText fonts"
         python3 "$BROWSER_HELPER" status
     else
         log_warn "Browser companion missing: $BROWSER_HELPER"
@@ -817,6 +837,12 @@ cmd_set() {
     
     local browser_failed=false
     update_browsers "$ui_font" "$mono_font" "$subpixel" "$rendering_only" || browser_failed=true
+    local obsidian_failed=false
+    local marktext_failed=false
+    if [[ "$rendering_only" == false ]]; then
+        update_obsidian "$ui_font" "$mono_font" || obsidian_failed=true
+        update_marktext "$ui_font" "$mono_font" || marktext_failed=true
+    fi
 
     local qs_was_running=false qs_pid=""
     qs_pid=$(qs_instance_pid 2>/dev/null || true)
@@ -833,6 +859,14 @@ cmd_set() {
     post_apply "$qs_was_running"
     if [[ "$browser_failed" == true ]]; then
         log_warn "Desktop updated; some browser profiles were deferred or failed. Close busy browsers and run fontctl sync-browsers."
+    fi
+    if [[ "$obsidian_failed" == true ]]; then
+        log_warn "Desktop updated; Opensidian font sync failed. Retry with fontctl sync-obsidian."
+    fi
+    if [[ "$marktext_failed" == true ]]; then
+        log_warn "Desktop updated; MarkText font sync was deferred or failed. Close MarkText and run fontctl sync-marktext."
+    fi
+    if [[ "$browser_failed" == true || "$obsidian_failed" == true || "$marktext_failed" == true ]]; then
         return 1
     fi
 }
@@ -887,12 +921,12 @@ cmd_preset() {
     shift || true
     
     case "$name" in
-        aoc|sharp)
-            # AOC DDC B2=01 confirms vertical RGB stripes, native 1080p scale 1.
+        sharp)
+            # Standard RGB subpixel stripe layout, native 1080p scale 1.
             cmd_set --rendering-only --hintstyle hintfull --subpixel rgb --lcdfilter lcddefault --dpi 98304 "$@"
             ;;
-        arzopa|portable)
-            # Arzopa DDC is unavailable: no verified panel stripe order.
+        portable)
+            # Grayscale smoothing for portable or non-RGB stripe panels.
             cmd_set --rendering-only --hintstyle hintfull --subpixel none --lcdfilter lcddefault --dpi 98304 "$@"
             ;;
         *-10pt)
@@ -1007,8 +1041,8 @@ cmd_preset() {
             ;;
         list)
             echo -e "${BOLD}Rendering presets (preserve families and sizes; apply desktop-wide):${NC}"
-            echo "  aoc / sharp      Full hinting + RGB (DDC-verified AOC stripes)"
-            echo "  arzopa / portable Full hinting + grayscale (unverified stripe order)"
+            echo "  sharp            Full hinting + RGB (standard desktop RGB stripes)"
+            echo "  portable         Full hinting + grayscale (portable / non-RGB panels)"
             echo ""
             echo -e "${BOLD}Available font presets (full hinting + RGB):${NC}"
             echo -e "  ${CYAN}profile${NC} — This fork: Readex Pro + JetBrains Mono Nerd Font"
@@ -1057,6 +1091,8 @@ cmd_help() {
     fontctl preset <name|list|catalog>     Apply a named font preset
     fontctl fix-rendering          Apply rendering fixes without changing fonts
     fontctl sync-browsers          Apply current fonts/rendering to all browser profiles
+    fontctl sync-obsidian          Apply current fonts to the Obsidian Vault only
+    fontctl sync-marktext          Apply current fonts to MarkText preferences only
     fontctl help                   Show this help
 
   SET OPTIONS
@@ -1091,11 +1127,17 @@ cmd_help() {
     10. ~/.config/kitty/kitty.conf
     11. Firefox user.js in legacy, XDG and sandboxed profiles
     12. Closed Chrome/Chromium/Brave/Edge/Vivaldi profile Preferences
+    13. Opensidian/Obsidian vault appearance settings (UI, text and monospace families)
+    14. Closed MarkText preferences.json (editorFontFamily and codeFontFamily)
 
   Browser defaults follow the selected sans/mono families; serif stays serif.
   Website fonts, icons, zoom, sizes and language-specific fallbacks are preserved.
   Firefox reads user.js on restart. Busy Chromium profiles are deferred with an
   error; close them and run sync-browsers. No browser is killed or restarted.
+  Opensidian reads the saved families when the vault opens. Its font size and
+  other appearance settings are preserved.
+  MarkText reads preferences.json on launch; font sizes, line height, theme and
+  customCss are preserved. Running MarkText is deferred until closed.
   Rendering uses Fontconfig/GTK and normal WebRender AA (not forced layering),
   plus sRGB text blending supported by Firefox 150+. Kitty uses grayscale AA.
 
@@ -1115,8 +1157,8 @@ cmd_help() {
     smaller labels and larger text proportional. Bar auto-fit still applies.
 
   EXAMPLES
-    fontctl preset aoc             # Rendering only; RGB, full hinting
-    fontctl preset arzopa          # Rendering only; grayscale, full hinting
+    fontctl preset sharp           # Rendering only; RGB, full hinting
+    fontctl preset portable        # Rendering only; grayscale, full hinting
     fontctl preset profile
     fontctl preset profile --user-only
     fontctl preset inter-10pt
@@ -1138,7 +1180,7 @@ main() {
     
     local cmd="${1:-help}"
     shift || true
-    if [[ "$cmd" == set || "$cmd" == preset || "$cmd" == fix-rendering || "$cmd" == sync-browsers ]]; then
+    if [[ "$cmd" == set || "$cmd" == preset || "$cmd" == fix-rendering || "$cmd" == sync-browsers || "$cmd" == sync-obsidian || "$cmd" == sync-marktext ]]; then
         # Catalog/preview must remain read-only, including their lock directory.
         if [[ " $* " != *" --preview "* && " $* " != " catalog " && " $* " != " list " ]]; then
             mkdir -p "$HOME/.config/fontctl"
@@ -1153,6 +1195,8 @@ main() {
         preset)         cmd_preset "$@" ;;
         fix-rendering)  cmd_fix_rendering "$@" ;;
         sync-browsers)  cmd_sync_browsers "$@" ;;
+        sync-obsidian)  cmd_sync_obsidian "$@" ;;
+        sync-marktext)  cmd_sync_marktext "$@" ;;
         help|--help|-h) cmd_help ;;
         *)              die "Unknown command: $cmd (try 'fontctl help')" ;;
     esac

@@ -42,9 +42,9 @@ try:
  sock=until(lambda:next((rt/'hypr').glob('*/.socket.sock'),None));env['HYPRLAND_INSTANCE_SIGNATURE']=sock.parent.name
  env['WAYLAND_DISPLAY']=until(lambda:next((p.name for p in rt.glob('wayland-*') if not p.name.endswith('.lock')),None))
  until(lambda:json.loads(ctl('monitors','-j')))
- print('output create',ctl('output','create','headless','BOUNDS-ARZOPA'),flush=True)
+ print('output create',ctl('output','create','headless','BOUNDS-SECONDARY'),flush=True)
  until(lambda:len(json.loads(ctl('monitors','-j')))==2)
- print(ctl('eval','hl.monitor({output="BOUNDS-ARZOPA",mode="1920x1080@60",position="1920x500",scale=1}); hl.workspace_rule({workspace="6",monitor="BOUNDS-ARZOPA"}); hl.dispatch(hl.dsp.focus({workspace="6"}))'),flush=True)
+ print(ctl('eval','hl.monitor({output="BOUNDS-SECONDARY",mode="1920x1080@60",position="1920x500",scale=1}); hl.workspace_rule({workspace="6",monitor="BOUNDS-SECONDARY"}); hl.dispatch(hl.dsp.focus({workspace="6"}))'),flush=True)
  launch(['kitty','--config','NONE','--class','float-bounds-probe','/usr/bin/sleep','600'],'kitty')
  client=until(lambda:next((c for c in clients() if c['class']=='float-bounds-probe'),None));addr=client['address']
  print(ctl('eval',f'local w=hl.get_window("address:{addr}"); hl.dispatch(hl.dsp.window.float({{window=w,action="enable"}})); hl.dispatch(hl.dsp.window.resize({{window=w,x=700,y=450,relative=false}})); hl.dispatch(hl.dsp.window.move({{window=w,x=2080,y=620,relative=false}})); hl.dispatch(hl.dsp.focus({{workspace="7"}}))'),flush=True)
@@ -52,8 +52,8 @@ try:
  guard=Path(__file__).resolve().parents[1]/'dots/.config/hypr/custom/float-hotplug.lua'
  if not args.baseline: print('guard',ctl('eval','dofile('+json.dumps(str(guard))+')'),flush=True)
  for i in range(3):
-  print('remove',ctl('output','remove','BOUNDS-ARZOPA'),flush=True);time.sleep(.3);save(f'removed-{i}')
-  print('create',ctl('output','create','headless','BOUNDS-ARZOPA'),flush=True);time.sleep(.5);data=save(f'returned-{i}'); c=next(c for c in data['clients'] if c['address']==addr); assert (c['at']!=[2080,620] if args.baseline else c['at']==[2080,620]),c['at']; assert c['size']==[700,450]
+  print('remove',ctl('output','remove','BOUNDS-SECONDARY'),flush=True);time.sleep(.3);save(f'removed-{i}')
+  print('create',ctl('output','create','headless','BOUNDS-SECONDARY'),flush=True);time.sleep(.5);data=save(f'returned-{i}'); c=next(c for c in data['clients'] if c['address']==addr); assert (c['at']!=[2080,620] if args.baseline else c['at']==[2080,620]),c['at']; assert c['size']==[700,450]
  assert not ctl('configerrors'); print('PASS:', 'native drift reproduced' if args.baseline else 'three hotplug cycles retained exact position and size', 'OUT',out,flush=True)
 finally:
  for p in reversed(procs):

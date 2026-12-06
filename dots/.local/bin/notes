@@ -12,16 +12,29 @@ import subprocess
 import tempfile
 from urllib.parse import quote, urlencode
 
-VAULT = Path(os.environ.get('MEKKI_NOTES_VAULT', str(Path.home() / 'Documents/Obsidian Vault')))
-BRAIN = VAULT / 'Mekki Brain'
+VAULT = Path(os.environ.get('NOTES_VAULT') or str(Path.home() / 'Documents/Obsidian Vault'))
+
+
+def resolve_brain_dir() -> Path:
+    explicit = os.environ.get('NOTES_BRAIN_DIR')
+    if explicit:
+        return VAULT / explicit
+    if VAULT.is_dir():
+        for child in sorted(VAULT.iterdir()):
+            if child.is_dir() and not child.name.startswith('.') and (child / 'Start Here.md').is_file():
+                return child
+    return VAULT / 'Notes'
+
+
+BRAIN = resolve_brain_dir()
 START = BRAIN / 'Start Here.md'
 LIBRARY = BRAIN / 'Saved Notes.md'
 TOPICS = {
     'Memory': 'RAM, swap, ZRAM, ZSTD, compaction and performance',
     'Android': 'Phones, ADB, apps and device diagnostics',
     'Desktop': 'Displays, shortcuts, audio, Linux and backups',
-    'Gaming': 'Eden, HarderAI, race research and osu!',
-    'Company': 'Work, Microsoft 365 and reference notes',
+    'Gaming': 'Emulators, controllers, benchmarks and games',
+    'Work': 'Work, productivity and reference notes',
     'Projects': 'Ideas, plans, experiments and handoffs',
     'Inbox': 'Quick captures and things not filed yet',
     'Archive': 'Earlier setup notes, templates and historical references',
@@ -50,14 +63,14 @@ def topic(path, heading):
     words = (' '.join(relative) + ' ' + heading).lower()
     if any(word in words for word in ('archive', 'template', 'prototype', 'adoption', 'evaluation', 'gemini -')):
         return 'Archive'
-    if any(word in words for word in ('harderai', 'eden', 'lazer', 'race', 'osu')):
+    if any(word in words for word in ('game', 'emulator', 'lazer', 'race', 'osu')):
         return 'Gaming'
-    if any(word in words for word in ('avminfo', 'android', 'poco', 'samsung', 'cryomanager')):
+    if any(word in words for word in ('avminfo', 'android', 'adb', 'phone')):
         return 'Android'
     if any(word in words for word in ('memory', 'vmatlas', 'vmscope', 'focus-mode', 'zram', 'unswap')):
         return 'Memory'
-    if any(word in words for word in ('company', 'm365', 'sharepoint')):
-        return 'Company'
+    if any(word in words for word in ('work', 'company', 'm365', 'sharepoint')):
+        return 'Work'
     if any(word in words for word in ('display', 'hypr', 'workstation', 'script registry', 'runbooks')):
         return 'Desktop'
     if any(word in words for word in ('quick notes', 'inbox', 'untitled', 'welcome')):
@@ -91,14 +104,14 @@ def refresh():
     if not BRAIN.is_dir():
         raise ValueError(f'Existing vault not found: {BRAIN}')
     # A short lock covers generated indexes only; it never locks the editor.
-    lock_path = VAULT / '.mekki-notes-index.lock'
+    lock_path = VAULT / '.notes-index.lock'
     with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         items = inventory()
         grouped = defaultdict(list)
         for item in items:
             grouped[item['topic']].append(item)
-        prefix = '---\ncssclasses: [mekki-brain, mekki-notes-home]\n---\n\n'
+        prefix = '---\ncssclasses: [notes-vault, notes-home]\n---\n\n'
         library = prefix + '# Saved notes\n\n' + link(START, '← Notes home') + '\n\n'
         library += 'Browse by topic. **Ctrl+Shift+F** searches the contents of every note.\n\n'
         for group, purpose in TOPICS.items():
@@ -116,7 +129,7 @@ def refresh():
             home += '**Pinned:** ' + link(guide, 'Memory commands — compact · ZSTD tiers · swap') + '\n\n'
         home += '## What are you dealing with?\n\n| Topic | What you can find | Saved |\n| --- | --- | ---: |\n'
         for group, purpose in TOPICS.items():
-            home += f'| [[Mekki Brain/Saved Notes#{group}\\|{group}]] | {purpose} | {len(grouped[group])} |\n'
+            home += f'| [[{BRAIN.name}/Saved Notes#{group}\\|{group}]] | {purpose} | {len(grouped[group])} |\n'
         recent = sorted([n for n in items if n['topic'] != 'Archive'], key=lambda n: n['modified'], reverse=True)[:5]
         home += '\n## Recently saved or changed\n\n'
         for item in recent:
@@ -136,7 +149,7 @@ def refresh():
 
 
 def launch(url):
-    state = Path.home() / '.local/state/mekki-notes'
+    state = Path.home() / '.local/state/notes'
     state.mkdir(parents=True, exist_ok=True)
     with (state / 'launch.log').open('a') as log:
         subprocess.Popen(['xdg-open', url], stdin=subprocess.DEVNULL,
@@ -155,7 +168,7 @@ def safe_name(name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Notes home, quick capture, search and save into Mekki Brain.')
+    parser = argparse.ArgumentParser(description='Notes home, quick capture, search and save into your Markdown vault.')
     sub = parser.add_subparsers(dest='command')
     sub.add_parser('home', help='open the topic home')
     sub.add_parser('refresh', help='refresh home and library without opening a window')

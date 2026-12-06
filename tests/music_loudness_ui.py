@@ -31,6 +31,11 @@ QtObject {
  property real db: 0
  property real stepDb: 1
  property real targetLufs: -16
+ property real effectiveTargetLufs: -16
+ property bool ceilingCapped: false
+ property real ceiling: -1.85
+ property string outputDeviceId: "qcy-h3"
+ property string outputDeviceName: "QCY H3 (USB)"
  property string title: "Donna Summer — Bad Girls (Dolby Atmos)"
  property string message: "Limiter ready · EQ unchanged"
  property string error: ""
@@ -41,7 +46,7 @@ QtObject {
  function match() { lastAction="match";measuring=true;busy=true; }
  function reset() { lastAction="reset";db=0;active=false;measuring=false;busy=false; }
  function setEnabled(v) { enabled=v;lastAction=v?"enable":"disable"; }
- function setTarget(v) { targetLufs=v;lastAction="target"; }
+ function setTarget(v) { targetLufs=v;effectiveTargetLufs=v;lastAction="target"; }
  function setFollowPresets(v) { followPresets=v; }
  function setStep(v) { stepDb=v; }
  function setAutoMatch(v) { autoMatch=v;lastAction=v?"auto-on":"auto-off"; }
@@ -62,6 +67,7 @@ QtObject { property var m3colors: ({m3error:"#ff9999",m3onSurface:"white",m3onSu
   with (directory/'qmldir').open('a') as manifest:manifest.write(f'singleton {name} 1.0 {name}.qml\n')
   (directory/(name+'.qml')).write_text('pragma Singleton\nimport QtQuick\nQtObject { '+body+' }\n')
  (root/'QuickTileEditor.qml').write_text('import QtQuick\nItem { property var tiles; signal edited(var value) }\n')
+ (root/'BarMonitorEditor.qml').write_text('import QtQuick\nItem { property var overrides; signal edited(var value) }\n')
  (root/'tst_loudness.qml').write_text('''import QtQuick
 import QtTest
 import qs.services
@@ -121,7 +127,14 @@ Rectangle {
   }
   function test_settings_show_the_actual_step_and_target() {
    let step=findChild(settings,"musicLoudnessStep"),target=findChild(settings,"musicLoudnessTarget");
+   let label=findChild(settings,"musicLoudnessTargetLabel"),relaxed=findChild(settings,"musicLoudnessPreset_relaxed"),notice=findChild(settings,"musicLoudnessCeilingNotice");
    compare(step.currentText,"1 dB");compare(target.text,"-16");
+   verify(label!==null && label.text.indexOf("QCY H3 (USB)")>=0);
+   verify(relaxed!==null && !notice.visible);
+   mouseClick(relaxed);compare(MusicLoudness.targetLufs,-18);compare(MusicLoudness.lastAction,"target");
+   MusicLoudness.ceiling=-5;MusicLoudness.effectiveTargetLufs=-15;MusicLoudness.ceilingCapped=true;
+   verify(notice.visible && notice.text.indexOf("-15.0 LUFS")>=0);
+   MusicLoudness.ceilingCapped=false;MusicLoudness.targetLufs=-16;MusicLoudness.effectiveTargetLufs=-16;
    MusicLoudness.stepDb=0.5;compare(step.currentText,"0.5 dB");
    MusicLoudness.stepDb=1;
   }

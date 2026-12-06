@@ -17,10 +17,10 @@ QuickToggleModel {
     altHoldDurationMs: 900
     altHoldLabel: Translation.tr("Compact ZRAM")
     mainAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh compact-memory"])
+        MemoryTools.run("compact-memory")
     }
     altAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh compact-zram"])
+        MemoryTools.run("compact-zram")
     }
     tooltipText: Translation.tr("Hold left-click: global physical compaction. Hold right-click: compact zram's allocator.")
 }

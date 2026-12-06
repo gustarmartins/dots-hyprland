@@ -1,72 +1,43 @@
 pragma Singleton
-
-import qs.modules.common
 import QtQuick
 import Quickshell
 import Quickshell.Wayland
+import qs.modules.common
+import "root:/modules/common/functions/DockApps.js" as Apps
 
 Singleton {
     id: root
+    readonly property var ignored: Apps.patterns(Config.options.dock.ignoredAppRegexes)
+    readonly property var apps: grouped(Config.options.dock.pinnedApps, ToplevelManager.toplevels.values)
 
-    function isPinned(appId) {
-        return Config.options.dock.pinnedApps.indexOf(appId) !== -1;
+    function forDock(groups) {
+        const visible = groups.filter(app => !app.pinned || app.launchable || app.toplevels.length > 0);
+        if (visible[0]?.appId === "SEPARATOR") visible.shift();
+        return visible;
+    }
+    readonly property var dockApps: forDock(apps)
+
+    function lookup(id) { return Apps.desktopEntry(id, DesktopEntries); }
+
+    function grouped(pins, windows) {
+        // Re-resolve StartupWMClass aliases when the desktop entry index changes.
+        const entries = DesktopEntries.applications.values;
+        return Apps.groups(pins, windows, ignored, lookup, win => HyprlandData.clientForToplevel(win)?.initialClass);
     }
 
-    function togglePin(appId) {
-        if (root.isPinned(appId)) {
-            Config.options.dock.pinnedApps = Config.options.dock.pinnedApps.filter(id => id !== appId)
-        } else {
-            Config.options.dock.pinnedApps = Config.options.dock.pinnedApps.concat([appId])
-        }
+    function isPinned(appId, pins = Config.options.dock.pinnedApps) {
+        const wanted = Apps.key(appId, lookup);
+        return pins.some(id => Apps.key(id, lookup) === wanted);
     }
 
-    property list<var> apps: {
-        var map = new Map();
-
-        // Pinned apps
-        const pinnedApps = Config.options?.dock.pinnedApps ?? [];
-        for (const appId of pinnedApps) {
-            if (!map.has(appId.toLowerCase())) map.set(appId.toLowerCase(), ({
-                pinned: true,
-                toplevels: []
-            }));
-        }
-
-        // Separator
-        if (pinnedApps.length > 0) {
-            map.set("SEPARATOR", { pinned: false, toplevels: [] });
-        }
-
-        // Ignored apps
-        const ignoredRegexStrings = Config.options?.dock.ignoredAppRegexes ?? [];
-        const ignoredRegexes = ignoredRegexStrings.map(pattern => new RegExp(pattern, "i"));
-        // Open windows
-        for (const toplevel of ToplevelManager.toplevels.values) {
-            if (ignoredRegexes.some(re => re.test(toplevel.appId))) continue;
-            if (!map.has(toplevel.appId.toLowerCase())) map.set(toplevel.appId.toLowerCase(), ({
-                pinned: false,
-                toplevels: []
-            }));
-            map.get(toplevel.appId.toLowerCase()).toplevels.push(toplevel);
-        }
-
-        var values = [];
-
-        for (const [key, value] of map) {
-            values.push(appEntryComp.createObject(null, { appId: key, toplevels: value.toplevels, pinned: value.pinned }));
-        }
-
-        return values;
-    }
-
-    component TaskbarAppEntry: QtObject {
-        id: wrapper
-        required property string appId
-        required property list<var> toplevels
-        required property bool pinned
-    }
-    Component {
-        id: appEntryComp
-        TaskbarAppEntry {}
+    function togglePin(appId, output = "") {
+        const custom = output ? DockPlacement.overrideFor(output).pinnedApps : null;
+        const pins = DockPlacement.hasPinList(custom) ? custom : Config.options.dock.pinnedApps;
+        const wanted = Apps.key(appId, lookup);
+        const next = isPinned(appId, pins) ? pins.filter(id => Apps.key(id, lookup) !== wanted)
+            : [...pins, Apps.identity(appId, lookup)];
+        if (DockPlacement.hasPinList(custom))
+            Config.options.dock.monitorOverrides = DockPlacement.updateOverride(output, {pinnedApps: next});
+        else Config.options.dock.pinnedApps = next;
     }
 }

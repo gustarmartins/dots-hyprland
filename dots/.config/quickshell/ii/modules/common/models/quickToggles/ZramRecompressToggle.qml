@@ -16,12 +16,11 @@ QuickToggleModel {
     altActionOnRightClick: true
 
     mainAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh recompress-run"])
+        MemoryTools.run("recompress-run")
     }
 
     altAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh recompress-cycle"])
-        refreshDelay.restart()
+        MemoryTools.run("recompress-cycle")
     }
 
     Process {
@@ -36,11 +35,13 @@ QuickToggleModel {
         }
     }
 
-    Timer {
-        id: refreshDelay
-        interval: 500
-        repeat: false
-        onTriggered: fetchMode.running = true
+    Connections {
+        target: MemoryTools
+        function onApplied(args) {
+            if ((args[0] === "run" && args[1] === "recompress-cycle") ||
+                (args[0] === "set" && args[1] === "RECOMPRESS_TIER"))
+                fetchMode.running = true
+        }
     }
 
     tooltipText: Translation.tr("Left: recompress eligible idle pages at the selected tier. Right: choose ZSTD 3 → 9 → 15.")

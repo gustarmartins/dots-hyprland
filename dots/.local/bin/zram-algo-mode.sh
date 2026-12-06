@@ -6,7 +6,7 @@ set -euo pipefail
 
 STAGE=/usr/local/bin/zram-profile-stage
 LIVE=/usr/local/bin/zram-algo-live
-CONF=/etc/systemd/zram-generator.conf
+if [ -r /etc/systemd/zram-generator.conf ]; then CONF=/etc/systemd/zram-generator.conf; else CONF=/etc/systemd/zram-generator.conf.d/90-vmatlas-zram.conf; fi
 LEVELS=/run/vmatlas-tier/levels
 READ_LOCK=/run/lock/vmatlas-zram-tier.lock
 CYCLE=(zstd lz4 lz4hc)

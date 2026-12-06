@@ -87,7 +87,7 @@ var pages = [
     "id": "session",
     "title": "Lock & power",
     "icon": "lock",
-    "description": "Lock-screen appearance, authentication and battery behavior."
+    "description": "Sleep & hibernation toolkit, wakeups, lock-screen appearance and battery behavior."
   },
   {
     "id": "services",
@@ -103,6 +103,10 @@ var pages = [
     "icon": "settings",
     "description": "Interaction tuning, privacy rules and alternate shell options."
   },
+  {"id":"performance", "title":"Performance", "icon":"speed", "description":"Window CPU priority, app classification and hardware settings."},
+  {"id":"tweaks", "title":"System tuning", "icon":"bolt", "description":"Optional audio, gaming, storage and kernel settings for Arch Linux."},
+  {"id":"memoryTools", "title":"Memory Tools", "icon":"memory", "description":"Writeback, recompression, RAM and VRAM actions and preferences."},
+  {"id":"buildQuota", "title":"Build Quota", "icon":"construction", "description":"Game protection, build CPU limits, job usage and queue dispatch."},
   {"id":"cryod", "title":"CryoD", "icon":"memory", "description":"Performance master, CPU priority, optional GPU/latency boost, foreground protection and app freezing preferences."},
   {
     "id": "about",
@@ -135,6 +139,13 @@ var entries = [
     {"path": "appearance.transparency.automatic", "page": "design", "section": "Shell transparency", "title": "Automatic shell transparency", "kind": "toggle", "description": "Let the shell derive transparency from the current theme."},
     {"path": "appearance.transparency.backgroundTransparency", "page": "design", "section": "Shell transparency", "title": "Background transparency", "kind": "number", "min": 0, "max": 100, "step": 1, "scale": 100, "suffix": "%", "when": [["appearance.transparency.enable", true], ["appearance.transparency.automatic", false]]},
     {"path": "appearance.transparency.contentTransparency", "page": "design", "section": "Shell transparency", "title": "Content transparency", "kind": "number", "min": 0, "max": 100, "step": 1, "scale": 100, "suffix": "%", "when": [["appearance.transparency.enable", true], ["appearance.transparency.automatic", false]]},
+    {"path": "appearance.liquidGlass.enable", "page": "design", "section": "Liquid Glass", "title": "Enable Liquid Glass surfaces", "kind": "toggle", "description": "Renders curved glass bevels, Fresnel specular rims, prismatic edge dispersion and interactive light on bars, panels, popups and notifications. Turn off to stop the optical shader and hide its controls.", "keywords": "liquid glass refraction acrylic shader specular fresnel bevel rim bar pills", "when": [["appearance.transparency.enable", true]]},
+    {"path": "appearance.liquidGlass.style", "page": "design", "section": "Liquid Glass", "title": "Liquid Glass clarity", "kind": "choice", "choices": [{"value": "clear", "label": "Clear"}, {"value": "balanced", "label": "Balanced"}, {"value": "frosted", "label": "Frosted"}], "description": "Controls how crystal-clear or satin-frosted the glass body appears behind bar pills and panels.", "keywords": "liquid glass clear balanced frosted material opacity", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
+    {"path": "appearance.liquidGlass.tintOpacity", "page": "design", "section": "Liquid Glass", "title": "Glass body opacity", "kind": "number", "slider": true, "min": 0, "max": 90, "step": 2, "scale": 100, "suffix": "%", "description": "Directly tunes how clear or frosted the Liquid Glass body looks behind bar pills and panels.", "keywords": "liquid glass opacity transparency body tint frost clear slider", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
+    {"path": "appearance.liquidGlass.intensity", "page": "design", "section": "Liquid Glass", "title": "Optical rim & specular strength", "kind": "number", "slider": true, "min": 0, "max": 100, "step": 5, "scale": 100, "suffix": "%", "description": "Strength of the curved bezel normal, Fresnel wrap and caustic highlights.", "keywords": "liquid glass intensity rim specular fresnel caustic bevel slider", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
+    {"path": "appearance.liquidGlass.dispersion", "page": "design", "section": "Liquid Glass", "title": "Prismatic edge dispersion", "kind": "number", "slider": true, "min": 0, "max": 100, "step": 5, "scale": 100, "suffix": "%", "description": "Subtle chromatic light separation along curved glass edges.", "keywords": "liquid glass chromatic aberration dispersion prism rainbow sheen slider", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
+    {"path": "appearance.liquidGlass.pointerGlint", "page": "design", "section": "Liquid Glass", "title": "Pointer-reactive specular glint", "kind": "toggle", "description": "Glides a soft specular reflection along hovered glass edges without idle redraws.", "keywords": "liquid glass hover cursor pointer glint light", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
+    {"path": "appearance.liquidGlass.adaptiveContrast", "page": "design", "section": "Liquid Glass", "title": "Adaptive contrast over bright wallpapers", "kind": "toggle", "description": "Adds optical drop-shadows behind bar text and deepens tint over bright wallpaper patches so labels stay readable.", "keywords": "liquid glass legibility contrast light wallpaper dark mode readable shadow", "when": [["appearance.transparency.enable", true], ["appearance.liquidGlass.enable", true]]},
     {"path": "appearance.wallpaperTheming.enableAppsAndShell", "page": "design", "section": "Apply colors to applications", "title": "Theme shell and applications", "kind": "toggle", "apply": "colors", "description": "Regenerate the shell palette and supported application colors."},
     {"path": "appearance.wallpaperTheming.enableQtApps", "page": "design", "section": "Apply colors to applications", "title": "Theme Qt applications", "kind": "toggle", "apply": "colors", "description": "Requires application theming to be enabled above.", "when": [["appearance.wallpaperTheming.enableAppsAndShell", true]]},
     {"path": "appearance.wallpaperTheming.enableTerminal", "page": "design", "section": "Apply colors to applications", "title": "Theme terminals", "kind": "toggle", "apply": "colors", "description": "Regenerate the terminal palette from the current wallpaper.", "when": [["appearance.wallpaperTheming.enableAppsAndShell", true]]},
@@ -205,45 +216,49 @@ var entries = [
     {"path": "background.parallax.workspaceZoom", "page": "design", "section": "Wallpaper motion", "title": "Preferred wallpaper zoom", "kind": "number", "min": 0, "max": 300, "step": 1, "scale": 100, "suffix": "%"},
     {"path": "background.parallax.enableSidebar", "page": "design", "section": "Wallpaper motion", "title": "Depends on sidebars", "kind": "toggle"},
     {"path": "background.parallax.widgetsFactor", "page": "design", "section": "Wallpaper motion", "title": "Widget parallax strength", "kind": "number", "min": 0, "max": 300, "step": 1, "scale": 100, "suffix": "%"},
-    {"path": "bar.autoHide.enable", "page": "bar", "section": "Auto-hide", "title": "Hide bar automatically", "kind": "toggle", "description": "Reveal the bar from its edge or the Super key, as configured below."},
-    {"path": "bar.autoHide.hoverRegionWidth", "page": "bar", "section": "Auto-hide", "title": "Hover region width", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1},
-    {"path": "bar.autoHide.pushWindows", "page": "bar", "section": "Auto-hide", "title": "Push windows", "kind": "toggle"},
-    {"path": "bar.autoHide.showWhenPressingSuper.enable", "page": "bar", "section": "Auto-hide", "title": "Show the bar while holding Super", "kind": "toggle"},
-    {"path": "bar.autoHide.showWhenPressingSuper.delay", "page": "bar", "section": "Auto-hide", "title": "Bar reveal delay", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1, "unit": "ms", "description": "How long to hold Super before the hidden bar appears."},
-    {"path": "bar.bottom", "page": "bar", "section": "Bar layout", "title": "Place horizontal bar at bottom", "kind": "toggle", "description": "Disable to place it at the top. Vertical layout has its own orientation."},
-    {"path": "bar.cornerStyle", "page": "bar", "section": "Bar layout", "title": "Corner style", "kind": "choice", "min": 0, "max": 10000, "step": 1, "scale": 1, "choices": [{"value": 0, "label": "Hug screen"}, {"value": 1, "label": "Floating"}, {"value": 2, "label": "Rectangle"}]},
-    {"path": "bar.floatStyleShadow", "page": "bar", "section": "Bar layout", "title": "Float style shadow", "kind": "toggle"},
-    {"path": "bar.borderless", "page": "bar", "section": "Bar layout", "title": "Borderless", "kind": "toggle"},
-    {"path": "bar.topLeftIcon", "page": "bar", "section": "Bar layout", "title": "Top left icon", "kind": "text"},
-    {"path": "bar.showBackground", "page": "bar", "section": "Bar layout", "title": "Show background", "kind": "toggle"},
-    {"path": "bar.verbose", "page": "bar", "section": "Bar layout", "title": "Verbose", "kind": "toggle"},
-    {"path": "bar.vertical", "page": "bar", "section": "Bar layout", "title": "Use a vertical bar", "kind": "toggle", "description": "Switch between horizontal and vertical layout."},
-    {"path": "bar.resources.alwaysShowSwap", "page": "bar", "section": "Resource warnings", "title": "Always show swap usage", "kind": "toggle", "description": "Otherwise the indicator follows its normal visibility rules."},
-    {"path": "bar.resources.alwaysShowCpu", "page": "bar", "section": "Resource warnings", "title": "Always show CPU usage", "kind": "toggle", "description": "Otherwise the indicator follows its normal visibility rules."},
-    {"path": "bar.resources.memoryWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "Memory warning threshold", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlight when used RAM reaches this percentage. Reclaimable memory is counted as available."},
-    {"path": "bar.resources.swapWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "Swap warning threshold", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlight when used swap reaches this percentage across all swap devices. This is a usage cue, not a memory-pressure measurement."},
-    {"path": "bar.resources.cpuWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "CPU usage warning", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlight when total CPU utilization reaches this percentage across all logical CPUs."},
-    {"path": "bar.screenList", "page": "bar", "section": "Bar layout", "title": "Show bar on these outputs", "kind": "lines", "description": "One output name per line. Empty uses every connected output."},
-    {"path": "bar.utilButtons.showScreenSnip", "page": "bar", "section": "Utility buttons", "title": "Screen snip", "kind": "toggle"},
-    {"path": "bar.utilButtons.showColorPicker", "page": "bar", "section": "Utility buttons", "title": "Color picker", "kind": "toggle"},
-    {"path": "bar.utilButtons.showMicToggle", "page": "bar", "section": "Utility buttons", "title": "Mic toggle", "kind": "toggle"},
-    {"path": "bar.utilButtons.showKeyboardToggle", "page": "bar", "section": "Utility buttons", "title": "Keyboard toggle", "kind": "toggle"},
-    {"path": "bar.utilButtons.showDarkModeToggle", "page": "bar", "section": "Utility buttons", "title": "Dark/Light toggle", "kind": "toggle"},
-    {"path": "bar.utilButtons.showPerformanceProfileToggle", "page": "bar", "section": "Utility buttons", "title": "Performance profile toggle", "kind": "toggle"},
-    {"path": "bar.utilButtons.showScreenRecord", "page": "bar", "section": "Utility buttons", "title": "Record", "kind": "toggle"},
-    {"path": "bar.workspaces.monochromeIcons", "page": "bar", "section": "Workspace indicators", "title": "Monochrome icons", "kind": "toggle"},
-    {"path": "bar.workspaces.shown", "page": "bar", "section": "Workspace indicators", "title": "Workspace slots", "kind": "number", "description": "Number of workspace indicators in each group.", "min": 1, "max": 30, "step": 1, "scale": 1},
-    {"path": "bar.workspaces.showAppIcons", "page": "bar", "section": "Workspace indicators", "title": "Show app icons", "kind": "toggle"},
-    {"path": "bar.workspaces.alwaysShowNumbers", "page": "bar", "section": "Workspace indicators", "title": "Always show numbers", "kind": "toggle"},
-    {"path": "bar.workspaces.numberMap", "page": "bar", "section": "Workspace indicators", "title": "Custom workspace labels", "kind": "lines", "description": "One label per line, in workspace order."},
-    {"path": "bar.workspaces.useNerdFont", "page": "bar", "section": "Workspace indicators", "title": "Use Nerd Font", "kind": "toggle"},
-    {"path": "bar.weather.enable", "keywords": "poll polling weather refresh", "page": "bar", "section": "Bar weather", "title": "Show weather in bar", "kind": "toggle", "description": "Uses the shared weather location and units."},
-    {"path": "bar.weather.enableGPS", "page": "bar", "section": "Bar weather", "title": "Locate weather automatically", "kind": "toggle", "description": "Disable to use the city entered below."},
-    {"path": "bar.weather.city", "page": "bar", "section": "Bar weather", "title": "Weather city", "kind": "text", "description": "Used when automatic location is off.", "when": [["bar.weather.enableGPS", false]]},
-    {"path": "bar.weather.useUSCS", "page": "bar", "section": "Bar weather", "title": "Use fahrenheit and US units", "kind": "toggle", "description": "Applies to the shared weather service."},
-    {"path": "bar.weather.fetchInterval", "page": "bar", "section": "Bar weather", "title": "Weather refresh interval", "kind": "number", "min": 5.0, "max": 50.0, "step": 1, "scale": 1, "unit": "min", "description": "Time between network weather requests. 15 minutes keeps the weather useful without polling every few minutes."},
+    {"path": "bar.autoHide.enable", "page": "bar", "section": "Auto-hide", "title": "Auto-hide the bar by default", "kind": "toggle", "description": "Point to the screen edge to reveal the bar. Each monitor can override this setting.", "keywords": "hide bar automatically"},
+    {"path": "bar.autoHide.hoverRegionWidth", "page": "bar", "section": "Auto-hide", "title": "Edge reveal width", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1, "description": "A wider strip makes it easier to reveal the hidden bar with the pointer.", "keywords": "hover region width", "suffix": "px"},
+    {"path": "bar.autoHide.pushWindows", "page": "bar", "section": "Auto-hide", "title": "Make room for the revealed bar", "kind": "toggle", "description": "Tiled windows move aside when an auto-hidden bar appears. Turn off to let the bar overlap them.", "keywords": "push windows"},
+    {"path": "bar.autoHide.showWhenPressingSuper.enable", "page": "bar", "section": "Auto-hide", "title": "Reveal the bar while holding Super", "kind": "toggle", "description": "Hold Super to peek at a hidden bar, even in fullscreen. Release it to hide the bar again.", "keywords": "show the bar while holding super"},
+    {"path": "bar.autoHide.showWhenPressingSuper.delay", "page": "bar", "section": "Auto-hide", "title": "Super hold delay", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1, "unit": "ms", "description": "How long to hold Super before the bar appears and the workspace labels are shown.", "keywords": "bar reveal delay"},
+    {"path": "bar.perMonitor", "page": "bar", "section": "Bar layout", "title": "Customize bar per monitor", "kind": "toggle", "description": "Choose a different edge and visibility for each display. Turning this off restores the defaults and keeps your choices.", "keywords": "monitor output position placement hover auto-hide always visible left right top bottom"},
+    {"path": "bar.monitorOverrides", "page": "bar", "section": "Bar layout", "title": "Position and visibility by monitor", "kind": "barMonitors", "keywords": "screen output position placement left right top bottom hidden hover auto-hide always visible per-monitor bar placement and visibility", "when": [["bar.perMonitor", true]], "description": "Default follows the shared settings. Always visible keeps the bar on the desktop and hides it in fullscreen."},
+    {"path": "bar.bottom", "page": "bar", "section": "Bar layout", "title": "Use the bottom or right edge by default", "kind": "toggle", "description": "Moves horizontal bars to the bottom and vertical bars to the right. Turn off for top or left.", "keywords": "default to the bottom or right edge"},
+    {"path": "bar.cornerStyle", "page": "bar", "section": "Bar layout", "title": "Bar shape", "kind": "choice", "min": 0, "max": 10000, "step": 1, "scale": 1, "choices": [{"value": 0, "label": "Hug screen"}, {"value": 1, "label": "Floating"}, {"value": 2, "label": "Rectangle"}], "description": "Hug screen curves into the display corners. Floating leaves a gap around the bar. Rectangle uses a straight edge.", "keywords": "corner style"},
+    {"path": "bar.floatStyleShadow", "page": "bar", "section": "Bar layout", "title": "Floating bar shadow", "kind": "toggle", "description": "Adds a soft shadow behind a floating bar strip or floating glass islands.", "keywords": "float style shadow"},
+    {"path": "bar.borderless", "page": "bar", "section": "Bar layout", "title": "Use transparent widget groups", "kind": "toggle", "description": "Removes shaded group cards. With Liquid Glass and no bar strip, groups float as crystal-clear frameless lenses."},
+    {"path": "bar.topLeftIcon", "page": "bar", "section": "Bar layout", "title": "Sidebar button icon", "kind": "text", "description": "Enter distro for your Linux distribution’s logo, or a bundled icon name such as spark or arch.", "keywords": "top left icon"},
+    {"path": "bar.showBackground", "page": "bar", "section": "Bar layout", "title": "Show bar background", "kind": "toggle", "description": "Fills the full strip behind the widgets. Turn off to float each group as its own glass island with desktop visible between them.", "keywords": "show background"},
+    {"path": "bar.verbose", "page": "bar", "section": "Bar layout", "title": "Show more detail on the horizontal bar", "kind": "toggle", "description": "Shows the date beside the clock, the track title and artist beside the media icon, and utility buttons on wider screens."},
+    {"path": "bar.vertical", "page": "bar", "section": "Bar layout", "title": "Use a vertical bar by default", "kind": "toggle", "description": "Places the bar along a side edge. Turn off for a horizontal bar along the top or bottom."},
+    {"path": "bar.resources.alwaysShowSwap", "page": "bar", "section": "Resource warnings", "title": "Keep swap usage visible with media", "kind": "toggle", "description": "Keeps swap on the horizontal bar when a player reports a track title and some swap is in use.", "keywords": "always show swap usage"},
+    {"path": "bar.resources.alwaysShowCpu", "page": "bar", "section": "Resource warnings", "title": "Keep CPU and memory pressure visible with media", "kind": "toggle", "description": "Keeps both readings on the horizontal bar when a media player reports a track title.", "keywords": "always show cpu usage"},
+    {"path": "bar.resources.memoryWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "RAM warning level", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlights the RAM indicator when usage reaches this percentage. Reclaimable memory counts as available.", "keywords": "memory warning threshold"},
+    {"path": "bar.resources.swapWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "Swap warning level", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlights the swap indicator when this percentage of total swap space is in use.", "keywords": "swap warning threshold"},
+    {"path": "bar.resources.cpuWarningThreshold", "page": "bar", "section": "Resource warnings", "title": "CPU warning level", "kind": "number", "min": 0, "max": 101, "step": 1, "scale": 1, "suffix": "%", "description": "Highlights the CPU indicator when combined usage across all cores reaches this percentage.", "keywords": "cpu usage warning"},
+    {"path": "bar.screenList", "page": "bar", "section": "Bar layout", "title": "Default bar outputs", "kind": "lines", "description": "Enter one output name per line, such as DP-1. Leave empty to show the bar on every connected display by default."},
+    {"path": "bar.utilButtons.showCalculator", "page": "bar", "section": "Horizontal bar buttons", "title": "Calculator button", "kind": "toggle", "description": "Open the quick calculator popup from the horizontal bar.", "keywords": "calculator math utility buttons"},
+    {"path": "bar.utilButtons.showScreenSnip", "page": "bar", "section": "Horizontal bar buttons", "title": "Screenshot button", "kind": "toggle", "description": "Select an area of the screen to copy it to the clipboard.", "keywords": "screen snip utility buttons"},
+    {"path": "bar.utilButtons.showColorPicker", "page": "bar", "section": "Horizontal bar buttons", "title": "Color picker button", "kind": "toggle", "description": "Pick a color on screen to copy its color code to the clipboard.", "keywords": "utility buttons"},
+    {"path": "bar.utilButtons.showMicToggle", "page": "bar", "section": "Horizontal bar buttons", "title": "Microphone button", "kind": "toggle", "description": "Mute or unmute the default microphone.", "keywords": "mic toggle utility buttons"},
+    {"path": "bar.utilButtons.showKeyboardToggle", "page": "bar", "section": "Horizontal bar buttons", "title": "On-screen keyboard button", "kind": "toggle", "description": "Open or close the on-screen keyboard from the bar.", "keywords": "keyboard toggle utility buttons"},
+    {"path": "bar.utilButtons.showDarkModeToggle", "page": "bar", "section": "Horizontal bar buttons", "title": "Light and dark mode button", "kind": "toggle", "description": "Switch between the light and dark color schemes while keeping the current wallpaper.", "keywords": "dark/light toggle utility buttons"},
+    {"path": "bar.utilButtons.showPerformanceProfileToggle", "page": "bar", "section": "Horizontal bar buttons", "title": "Power profile button", "kind": "toggle", "description": "Cycle through Power Saver, Balanced, and Performance when supported.", "keywords": "performance profile toggle utility buttons"},
+    {"path": "bar.utilButtons.showScreenRecord", "page": "bar", "section": "Horizontal bar buttons", "title": "Screen recording button", "kind": "toggle", "description": "Select an area to record without sound. Click the button again to stop.", "keywords": "utility buttons"},
+    {"path": "bar.workspaces.monochromeIcons", "page": "bar", "section": "Workspace indicators", "title": "Tint workspace app icons", "kind": "toggle", "description": "Gives app icons in the workspace strip a stronger tint to match the bar colors.", "keywords": "monochrome icons"},
+    {"path": "bar.workspaces.monitorOnly", "page": "bar", "section": "Workspace indicators", "title": "Only navigate this monitor’s workspaces", "kind": "toggle", "description": "Each bar shows the numbered workspaces on its display, including assigned empty ones. Clicking or scrolling stays on that display.", "keywords": "per monitor local workspace navigation output filter wheel"},
+    {"path": "bar.workspaces.shown", "page": "bar", "section": "Workspace indicators", "title": "Workspaces per group", "kind": "number", "description": "Limits the number of slots shown at once. The strip follows the active workspace, using only local slots when monitor filtering is on.", "min": 1, "max": 30, "step": 1, "scale": 1, "keywords": "workspace slots"},
+    {"path": "bar.workspaces.showAppIcons", "page": "bar", "section": "Workspace indicators", "title": "Show workspace app icons", "kind": "toggle", "description": "Each occupied workspace shows the icon of its largest window.", "keywords": "show app icons"},
+    {"path": "bar.workspaces.alwaysShowNumbers", "page": "bar", "section": "Workspace indicators", "title": "Show workspace labels in place of dots", "kind": "toggle", "description": "Shows the number or custom label wherever an app icon isn’t displayed.", "keywords": "always show numbers"},
+    {"path": "bar.workspaces.numberMap", "page": "bar", "section": "Workspace indicators", "title": "Custom workspace labels", "kind": "lines", "description": "Enter labels in order starting with workspace 1. Workspaces beyond the list keep their numbers."},
+    {"path": "bar.workspaces.useNerdFont", "page": "bar", "section": "Workspace indicators", "title": "Use Nerd Font for workspace labels", "kind": "toggle", "description": "Uses the icon font for workspace text so custom labels can include Nerd Font symbols."},
+    {"path": "bar.weather.enable", "keywords": "poll polling weather refresh show weather in bar", "page": "bar", "section": "Bar weather", "title": "Show weather on the horizontal bar", "kind": "toggle", "description": "Shows the current temperature and a weather icon using the same location as the desktop weather widget."},
+    {"path": "bar.weather.enableGPS", "page": "bar", "section": "Bar weather", "title": "Use device location for weather", "kind": "toggle", "description": "Uses the device’s location when available and falls back to the configured city.", "keywords": "locate weather automatically"},
+    {"path": "bar.weather.city", "page": "bar", "section": "Bar weather", "title": "Weather city", "kind": "text", "description": "Enter the city to use for weather when device location is off or unavailable.", "when": [["bar.weather.enableGPS", false]]},
+    {"path": "bar.weather.useUSCS", "page": "bar", "section": "Bar weather", "title": "Use US weather units", "kind": "toggle", "description": "Shows temperature in °F, wind in mph, and rainfall in inches in the weather widgets.", "keywords": "use fahrenheit and us units"},
+    {"path": "bar.weather.fetchInterval", "page": "bar", "section": "Bar weather", "title": "Weather refresh interval", "kind": "number", "min": 5.0, "max": 50.0, "step": 1, "scale": 1, "unit": "min", "description": "How often to request new weather readings, in minutes."},
     {"path": "bar.indicators.notifications.showUnreadCount", "page": "notifications", "section": "On-screen feedback", "title": "Unread indicator: show count", "kind": "toggle"},
-    {"path": "bar.tooltips.clickToShow", "page": "bar", "section": "Bar tooltips", "title": "Click to show", "kind": "toggle"},
+    {"path": "bar.tooltips.clickToShow", "page": "bar", "section": "Bar tooltips", "title": "Press and hold for bar details", "kind": "toggle", "description": "Hold the pointer button on the clock, battery, or resource meters to see details. Turn off to show them on hover.", "keywords": "click to show"},
     {"path": "battery.low", "page": "session", "section": "Battery warnings & suspend", "title": "Low battery warning threshold", "kind": "number", "suffix": "%", "min": 0, "max": 101, "step": 1, "scale": 1},
     {"path": "battery.critical", "page": "session", "section": "Battery warnings & suspend", "title": "Critical battery warning threshold", "kind": "number", "suffix": "%", "min": 0, "max": 101, "step": 1, "scale": 1},
     {"path": "battery.full", "page": "session", "section": "Battery warnings & suspend", "title": "Full battery warning threshold", "kind": "number", "suffix": "%", "min": 0, "max": 101, "step": 1, "scale": 1, "description": "101 disables the full-charge warning."},
@@ -260,14 +275,21 @@ var entries = [
     {"path": "conflictKiller.autoKillNotificationDaemons", "page": "advanced", "section": "Conflicting desktop services", "title": "Stop other notification daemons", "kind": "toggle", "description": "Allows the shell conflict service to stop competing notification providers."},
     {"path": "conflictKiller.autoKillTrays", "page": "advanced", "section": "Conflicting desktop services", "title": "Stop other tray services", "kind": "toggle", "description": "Allows the shell conflict service to stop competing system trays."},
     {"path": "crosshair.code", "page": "capture", "section": "Floating overlays", "title": "Crosshair code", "kind": "text"},
-    {"path": "dock.enable", "page": "workspaces", "section": "Application dock", "title": "Show application dock", "kind": "toggle", "description": "Enable the dock on the desktop."},
-    {"path": "dock.monochromeIcons", "page": "workspaces", "section": "Application dock", "title": "Tint app icons", "kind": "toggle"},
-    {"path": "dock.height", "page": "workspaces", "section": "Application dock", "title": "Height", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1},
-    {"path": "dock.hoverRegionHeight", "page": "workspaces", "section": "Application dock", "title": "Hover region height", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1},
-    {"path": "dock.pinnedOnStartup", "page": "workspaces", "section": "Application dock", "title": "Pinned on startup", "kind": "toggle"},
-    {"path": "dock.hoverToReveal", "page": "workspaces", "section": "Application dock", "title": "Hover to reveal", "kind": "toggle"},
-    {"path": "dock.pinnedApps", "page": "workspaces", "section": "Application dock", "title": "Pinned dock applications", "kind": "lines", "description": "One desktop application ID per line, in display order."},
-    {"path": "dock.ignoredAppRegexes", "page": "workspaces", "section": "Application dock", "title": "Ignored app regexes", "kind": "lines"},
+    {"path": "dock.enable", "page": "workspaces", "section": "Application dock", "title": "Show application dock", "kind": "toggle", "description": "Show the dock beside the QS bar. Each display can use its own layout."},
+    {"path": "dock.pinnedApps", "page": "workspaces", "section": "Pinned applications", "title": "Pinned apps", "kind": "dockPins", "description": "Choose apps in the order they appear. Fetch open apps to take a snapshot of this session.", "keywords": "picker pinned dock applications installed launcher reorder current windows fetch current open apps most used frequent usage trends", "when": [["dock.enable", true]]},
+    {"path": "dock.usageSuggestions", "page": "workspaces", "section": "Pinned applications", "title": "Use CryoD app usage", "kind": "toggle", "description": "Collect focused time for seven days while the CryoD integration and its focus feed are enabled. Use “Most used” in the picker to choose pins.", "keywords": "optional usage access trends frequent applications", "when": [["dock.enable", true]]},
+    {"path": "dock.edge", "page": "workspaces", "section": "Placement & visibility", "title": "Dock edge", "kind": "choice", "description": "Opposite the bar follows the QS bar on each display. On a shared edge the dock sits just inside the bar.", "choices": [{"value": "auto", "label": "Opposite the bar"}, {"value": "top", "label": "Top"}, {"value": "right", "label": "Right"}, {"value": "bottom", "label": "Bottom"}, {"value": "left", "label": "Left"}], "when": [["dock.enable", true]]},
+    {"path": "dock.alignment", "page": "workspaces", "section": "Placement & visibility", "title": "Along the edge", "kind": "choice", "description": "Start and end follow the edge from left to right or top to bottom.", "choices": [{"value": "start", "label": "Start"}, {"value": "center", "label": "Center"}, {"value": "end", "label": "End"}], "when": [["dock.enable", true]]},
+    {"path": "dock.pinnedOnStartup", "page": "workspaces", "section": "Placement & visibility", "title": "Start pinned", "kind": "toggle", "description": "Reserve space for the dock. Its pin button changes this for the current session on one display.", "when": [["dock.enable", true]]},
+    {"path": "dock.hoverToReveal", "page": "workspaces", "section": "Placement & visibility", "title": "Reveal on hover", "kind": "toggle", "description": "Move to the edge grip to open the dock. Empty workspaces also show it.", "when": [["dock.enable", true]]},
+    {"path": "dock.showHandle", "page": "workspaces", "section": "Placement & visibility", "title": "Show edge grip", "kind": "toggle", "description": "Mark the reveal area when the dock is tucked away.", "when": [["dock.enable", true]]},
+    {"path": "dock.fullscreenPolicy", "page": "workspaces", "section": "Placement & visibility", "title": "Fullscreen behavior", "kind": "choice", "description": "The dock timer overrides this policy on its display for one minute.", "choices": [{"value": "hide", "label": "Hide in fullscreen"}, {"value": "solitary", "label": "Hide for solitary fullscreen"}, {"value": "hover", "label": "Reveal on hover"}, {"value": "show", "label": "Always visible"}], "when": [["dock.enable", true]]},
+    {"path": "dock.windowScope", "page": "workspaces", "section": "Placement & visibility", "title": "Running windows", "kind": "choice", "description": "Show running apps from all displays or only from the dock’s own display.", "choices": [{"value": "all", "label": "All displays"}, {"value": "display", "label": "This display"}], "when": [["dock.enable", true]]},
+    {"path": "dock.monitorOverrides", "page": "workspaces", "section": "Display overrides", "title": "Customize a display", "kind": "dockMonitors", "description": "Choose a display to preview its layout and override the defaults.", "keywords": "monitor output placement alignment visibility fullscreen solitary pin temporary minute show now", "when": [["dock.enable", true]]},
+    {"path": "dock.height", "page": "workspaces", "section": "Dock appearance", "title": "Dock size", "kind": "number", "description": "Height on a horizontal edge and width on a vertical edge.", "min": 32, "max": 96, "step": 2, "scale": 1, "suffix": "px", "when": [["dock.enable", true]]},
+    {"path": "dock.hoverRegionHeight", "page": "workspaces", "section": "Dock appearance", "title": "Reveal area", "kind": "number", "description": "Width of the pointer target along the dock edge.", "min": 1, "max": 24, "step": 1, "scale": 1, "suffix": "px", "when": [["dock.enable", true]]},
+    {"path": "dock.monochromeIcons", "page": "workspaces", "section": "Dock appearance", "title": "Tint app icons", "kind": "toggle", "description": "Use the adaptive foreground color from the current design.", "when": [["dock.enable", true]]},
+    {"path": "dock.ignoredAppRegexes", "page": "workspaces", "section": "Dock filters", "title": "Ignore matching windows", "kind": "lines", "description": "One app ID pattern per line. Saved pins remain available.", "when": [["dock.enable", true]]},
     {"path": "interactions.scrolling.fasterTouchpadScroll", "page": "advanced", "section": "Scrolling & edge input", "title": "Faster touchpad scroll", "kind": "toggle"},
     {"path": "interactions.scrolling.mouseScrollDeltaThreshold", "page": "advanced", "section": "Scrolling & edge input", "title": "Mouse wheel step threshold", "kind": "number", "min": 1, "max": 1200, "step": 1, "scale": 1, "suffix": "units", "description": "Wheel angle-delta units used to distinguish a mouse notch from touchpad scrolling. A standard notch is 120 units."},
     {"path": "interactions.scrolling.mouseScrollFactor", "page": "advanced", "section": "Scrolling & edge input", "title": "Mouse scroll factor", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1},
@@ -323,13 +345,13 @@ var entries = [
     {"path": "regionSelector.circle.strokeWidth", "page": "capture", "section": "Screenshot selection", "title": "Stroke width", "kind": "number", "min": 1.0, "max": 20.0, "step": 1, "scale": 1},
     {"path": "regionSelector.circle.padding", "page": "capture", "section": "Screenshot selection", "title": "Padding", "kind": "number", "min": 0.0, "max": 100.0, "step": 1, "scale": 1},
     {"path": "regionSelector.annotation.useSatty", "page": "capture", "section": "Screenshot selection", "title": "Use Satty for annotations", "kind": "toggle", "description": "Requires Satty to be installed; otherwise use the default editor."},
-    {"path": "resources.updateInterval", "page": "bar", "section": "Resource monitoring", "title": "Resource sampling interval", "kind": "number", "description": "Refresh CPU, memory, swap, GPU and pressure readings. 1000 ms suits a responsive desktop; the minimum is 250 ms.", "min": 250, "max": 60000, "step": 250, "scale": 1, "unit": "ms"},
-    {"path": "resources.historyLength", "page": "bar", "section": "Resource monitoring", "title": "Resource history samples", "kind": "number", "description": "Samples retained per resource graph. 60 samples at 1000 ms cover about one minute.", "min": 2, "max": 600, "step": 1, "scale": 1, "suffix": "samples"},
-    {"path": "tray.monochromeIcons", "page": "bar", "section": "System tray", "title": "Monochrome icons", "kind": "toggle"},
-    {"path": "tray.showItemId", "page": "bar", "section": "System tray", "title": "Show tray item IDs", "kind": "toggle"},
-    {"path": "tray.invertPinnedItems", "page": "bar", "section": "System tray", "title": "Invert pinned items", "kind": "toggle"},
-    {"path": "tray.pinnedItems", "page": "bar", "section": "System tray", "title": "Pinned items", "kind": "lines"},
-    {"path": "tray.filterPassive", "page": "bar", "section": "System tray", "title": "Hide passive tray items", "kind": "toggle"},
+    {"path": "resources.updateInterval", "page": "bar", "section": "Resource monitoring", "title": "Resource refresh interval", "kind": "number", "description": "Sets how often CPU, memory, swap, GPU, and pressure readings update. 1000 milliseconds is one second.", "min": 250, "max": 60000, "step": 250, "scale": 1, "unit": "ms", "keywords": "resource sampling interval"},
+    {"path": "resources.historyLength", "page": "bar", "section": "Resource monitoring", "title": "Resource graph history", "kind": "number", "description": "Sets how many readings each graph keeps. At one reading per second, 60 samples cover one minute.", "min": 2, "max": 600, "step": 1, "scale": 1, "suffix": "samples", "keywords": "resource history samples"},
+    {"path": "tray.monochromeIcons", "page": "bar", "section": "System tray", "title": "Use single-color tray icons", "kind": "toggle", "description": "Draws tray app icons in the bar’s foreground color. Turn off to use each app’s colors.", "keywords": "monochrome icons"},
+    {"path": "tray.showItemId", "page": "bar", "section": "System tray", "title": "Show app IDs in tray tooltips", "kind": "toggle", "description": "Hover over a tray icon to see the ID you can use in the pin list.", "keywords": "show tray item ids"},
+    {"path": "tray.invertPinnedItems", "page": "bar", "section": "System tray", "title": "Put listed apps in the tray overflow", "kind": "toggle", "description": "Moves listed apps behind the tray arrow and keeps unlisted apps on the bar.", "keywords": "invert pinned items"},
+    {"path": "tray.pinnedItems", "page": "bar", "section": "System tray", "title": "Tray pin list", "kind": "lines", "description": "Enter one tray app ID per line. By default, listed apps stay on the bar.", "keywords": "pinned items"},
+    {"path": "tray.filterPassive", "page": "bar", "section": "System tray", "title": "Hide inactive tray icons", "kind": "toggle", "description": "Hides icons from the bar and its overflow menu when an app reports that its icon is passive.", "keywords": "hide passive tray items"},
     {"path": "musicRecognition.timeout", "page": "audio", "section": "Music recognition", "title": "Music recognition timeout", "kind": "number", "min": 10.0, "max": 100.0, "step": 1, "scale": 1, "unit": "s"},
     {"path": "musicRecognition.interval", "page": "audio", "section": "Music recognition", "title": "Music recognition check interval", "kind": "number", "min": 2.0, "max": 10.0, "step": 1, "scale": 1, "unit": "s"},
     {"path": "search.nonAppResultDelay", "page": "launcher", "section": "Launcher search", "title": "Non-app search delay", "kind": "number", "min": 0, "max": 10000, "step": 1, "scale": 1, "unit": "ms", "description": "Wait after typing before loading non-app search results."},
@@ -368,8 +390,8 @@ var entries = [
     {"path": "sidebar.quickSliders.showMic", "page": "control", "section": "Quick sliders", "title": "Show microphone slider", "kind": "toggle", "when": [["sidebar.quickSliders.enable", true]]},
     {"path": "sidebar.quickSliders.showVolume", "page": "control", "section": "Quick sliders", "title": "Show volume slider", "kind": "toggle", "when": [["sidebar.quickSliders.enable", true]]},
     {"path": "sidebar.quickSliders.showBrightness", "page": "control", "section": "Quick sliders", "title": "Show brightness slider", "kind": "toggle", "when": [["sidebar.quickSliders.enable", true]]},
-    {"path": "sidebar.displayStatus.enable", "keywords": "aoc direct scanout gamemode fullscreen vrr tearing wayland xwayland presentation", "page": "control", "section": "Display status", "title": "Show display & app status card", "kind": "toggle", "description": "Show live fullscreen, direct scanout, VRR, game mode and tearing status in Control center. Turning off hides the card and stops all status queries."},
-    {"path": "sidebar.displayStatus.monitor", "keywords": "aoc dp-1 output monitor display", "page": "control", "section": "Display status", "title": "Tracked display", "kind": "monitor", "description": "Leave unselected to auto-track the AOC display (or fallback to the focused output).", "when": [["sidebar.displayStatus.enable", true]]},
+    {"path": "sidebar.displayStatus.enable", "keywords": "direct scanout gamemode fullscreen vrr tearing wayland xwayland presentation", "page": "control", "section": "Display status", "title": "Show display & app status card", "kind": "toggle", "description": "Show live fullscreen, direct scanout, VRR, game mode and tearing status in Control center. Turning off hides the card and stops all status queries."},
+    {"path": "sidebar.displayStatus.monitor", "keywords": "output monitor display focused", "page": "control", "section": "Display status", "title": "Tracked display", "kind": "monitor", "description": "Leave unselected to auto-track the focused display.", "when": [["sidebar.displayStatus.enable", true]]},
     {"path": "sidebar.displayStatus.showProcessDetails", "keywords": "vulkan present immediate mailbox fifo wsi lsfg", "page": "control", "section": "Display status", "title": "Inspect Vulkan & WSI details", "kind": "toggle", "description": "Read active app Vulkan present mode, WSI sync workaround and lsfg-vk status when expanded. Turning off queries only Hyprland.", "when": [["sidebar.displayStatus.enable", true]]},
     {"path": "sidebar.displayStatus.expandedByDefault", "page": "control", "section": "Display status", "title": "Start with details expanded", "kind": "toggle", "description": "Open the Control center status card with full presentation diagnostics expanded.", "when": [["sidebar.displayStatus.enable", true]]},
     {"path": "sidebar.audioStatus.enable", "keywords": "pipewire kernel fifo realtime quantum latency sample rate dac alc892 signal chain audio", "page": "control", "section": "Audio status", "title": "Show PipeWire audio strip", "kind": "toggle", "description": "Show live PipeWire sample rate, quantum latency, Linux kernel RT scheduling and runtime clock controls in Control center. Turning off hides the strip and stops all status queries."},
@@ -417,6 +439,7 @@ var retired = {
   "sidebar.booru.defaultProvider": "The provider is selected in the sidebar and persisted separately."
 };
 var managed = {
+  "sidebar.quickToggles.memoryToolsEnabled": "Memory Tools panel switch",
   "cryod.enabled": "CryoD desktop integration",
   "cryod.protectForeground": "CryoD focused workload protection",
   "cryod.protectVisible": "CryoD visible window protection",
@@ -452,36 +475,49 @@ function matchingDestinations(query) {
     var words = wordsOf(query);
     return words.length ? destinations.filter(function(e) { return matchesWords(e, words); }) : [];
 }
+// These controls read the installed Flatpak and user service on demand.
+var calendarEntries = [
+    {page:"general", section:"Time & date", path:"dankCalendar.enabled", provider:"dankCalendar", key:"enabled", kind:"toggle", title:"Use DankCalendar", description:"Enable the optional calendar app. Turning this off stops DankCalendar and disables its login service and shortcuts.", keywords:"calendar agenda flatpak autostart"},
+    {page:"general", section:"Time & date", path:"dankCalendar.login", provider:"dankCalendar", key:"login", kind:"toggle", title:"Start DankCalendar at login", description:"Run the calendar in the background for this graphical session and future logins.", keywords:"autostart session daemon hidden"},
+    {page:"general", section:"Time & date", path:"dankCalendar.shortcuts", provider:"dankCalendar", key:"shortcuts", kind:"toggle", title:"DankCalendar keyboard shortcuts", description:"Super+Ctrl+C opens the calendar. Super+Ctrl+Shift+C opens the agenda."}
+];
+
 function searchGroups(query) {
     var words = wordsOf(query);
     if (!words.length) return [];
     var groups = new Map();
-    function add(entry, field) {
-        if (!matchesWords(entry, words)) return;
+    function add(entry, field, include) {
+        if (!include && !matchesWords(entry, words)) return;
         var id = canonicalPage(entry.page);
         if (!groups.has(id)) groups.set(id, {page:id, title:page(id).title, entries:[], timings:[], links:[]});
         groups.get(id)[field].push(entry);
     }
     entries.forEach(function(e) { add(e, "entries"); });
+    if (calendarEntries.some(function(e) { return matchesWords(e, words); })) {
+        calendarEntries.forEach(function(e) { add(e, "entries", e.key === "enabled"); });
+    }
     externalTimings.forEach(function(e) { add(e, "timings"); });
     destinations.forEach(function(e) { add(e, "links"); });
     return pages.filter(function(p) { return groups.has(p.id); }).map(function(p) { return groups.get(p.id); });
 }
+var sectionDescriptions = {
+    "bar/Horizontal bar buttons": "These buttons appear on wider screens when “Show more detail on the horizontal bar” is on."
+};
 function sections(pageId, query) {
     var groups = [];
     var byKey = new Map();
     var words = wordsOf(query);
-    entries.forEach(function(e) {
+    entries.concat(calendarEntries).forEach(function(e) {
         if ((pageId && e.page !== pageId) || !matchesWords(e, words)) return;
         var key = e.page + "/" + e.section;
         var group = byKey.get(key);
-        if (!group) { group = {key:key, title:e.section, page:e.page, entries:[]}; groups.push(group); byKey.set(key, group); }
+        if (!group) { group = {key:key, title:e.section, description:sectionDescriptions[key] || "", page:e.page, entries:[]}; groups.push(group); byKey.set(key, group); }
         group.entries.push(e);
     });
     var order = {
         wallpaper: ["Wallpaper discovery", "Offline & preview queue", "Saved wallpaper storage", "Wallpaper picker"],
         control: ["Quick tiles", "Quick sliders", "Display status", "Audio status", "Panel loading", "Corner gestures", "On-screen keyboard"],
-        bar: ["Bar layout", "Workspace indicators", "Resource monitoring", "Resource warnings", "System tray", "Utility buttons", "Auto-hide", "Bar weather", "Bar tooltips"]
+        bar: ["Bar layout", "Workspace indicators", "Resource monitoring", "Resource warnings", "System tray", "Horizontal bar buttons", "Auto-hide", "Bar weather", "Bar tooltips"]
     }[pageId];
     if (order) groups.sort(function(a,b) { return order.indexOf(a.title) - order.indexOf(b.title); });
     return groups;
@@ -490,23 +526,31 @@ function sections(pageId, query) {
 var destinations = [
     {page:"launcher", title:"Emergency terminal shortcut", description:"Super Ctrl Enter recovery rescue lightweight foot Bash shell memory pressure independent Kitty"},
     {page:"control", title:"VRR by monitor", description:"display variable refresh rate FreeSync Adaptive Sync per monitor Off Always fullscreen games video global policy GPU actual state flicker"},
-    {page:"session", title:"Sleep & Keep awake", description:"keep awake auto sleep plugged in AC battery lid close suspend hibernate hypridle logind inhibitor never timeout"},
+    {page:"session", title:"Wayland login screen (ii-greeter)", description:"greetd login screen greeter display manager sddm replacement wayland quickshell material 3 wallpaper blur password shapes primary monitor clock sync tuigreet"},
+    {page:"session", title:"Sleep & Keep awake", description:"keep awake auto sleep plugged in AC battery lid close suspend hibernate suspend-then-hibernate hibernate delay critical battery hypridle logind inhibitor never timeout"},
+    {page:"session", title:"Sleep & Hibernation Doctor", description:"sleep doctor diagnostics repair fix s2idle deep S3 S4 modern standby zram zswap swapfile resume_offset secure boot lockdown wakeup acpi spurious wake rtcwake pm_test test_resume sleep study mt7921 amdgpu nvidia"},
     {page:"capture", title:"Screen recorder & performance", description:"gpu-screen-recorder kms zero-copy wf-recorder vaapi hevc h264 av1 10-bit fps vfr cfr qp bitrate low power performance gaming eden audio opus aac flac mic cursor mp4 mkv"},
-    {page:"control", title:"Display & app presentation status", description:"AOC DP-1 direct scanout solitary fullscreen native app hyprland gamemode game mode tearing immediate VRR Wayland XWayland Vulkan present mode WSI control center card master off"},
+    {page:"control", title:"Display & app presentation status", description:"display monitor direct scanout solitary fullscreen native app hyprland gamemode game mode tearing immediate VRR Wayland XWayland Vulkan present mode WSI control center card master off"},
     {page:"agents", title:"AI sessions and workloads", description:"Codex agent session thread ID PID CPU RAM RSS swap virtual memory child process tmux Haven SSH terminal Kitty monitor"},
     {page:"agents", title:"Codex session notifications", description:"Codex notification full response expand ellipsis dots open focus terminal Kitty tmux detached resume reopen session master off"},
+    {page:"storage", title:"Dolphin folder sizes", description:"file manager incremental RAM index Btrfs ext4 NTFS3 cache disk monitoring"},
     {page:"storage", title:"Disk space alerts & build cleanup", description:"storage disk disks NVMe SSD SATA HDD Btrfs btrfs-stat capacity free space full warning forecast Gradle compiler caches trash cleanup preview master off"},
+    {page:"performance", title:"Performance controls", description:"focused open window app priority heavy classification rules CPU governor acpi-cpufreq GPU amdgpu profiles clocks latency"},
+    {page:"tweaks", title:"System tuning profiles", description:"tweaks Arch Linux gaming osu lazer stable PipeWire realtime SCHED_FIFO memlock shaped5 dither sinc resample 10 xrun USB DAC autosuspend HDA power_save ntsync split_lock_mitigate vm.max_map_count nofile gamemode HPET cpu_dma_latency nmi_watchdog THP transparent hugepages madvise preempt full TCP BBR CAKE bufferbloat IO scheduler NVMe SSD fstrim paccache ZRAM"},
+    {page:"memoryTools", title:"Memory Tools controls", description:"memory preferences idle huge incompressible writeback ZRAM tier recompression pass budget quota drop caches compact RAM GPU VRAM eviction running actions cancel"},
+    {page:"buildQuota", title:"Build Quota controls", description:"adaptive fixed physical cores protected games build jobs usage CPU limit boost pause resume verify sync run enqueue follow queue dispatch results cancel"},
     {page:"cryod", title:"CryoD desktop integration", description:"memory foreground focus mode cpu priority gpu latency boost visible windows monitor workload protection session bridge master off app application launcher groups freeze freezer allow deny preference consent"},
     {page:"company", title:"PC reconnection alerts", description:"remote Windows PC SSH online reconnect connection monitor polling desktop notification watcher arm stop"},
     {page:"memory", title:"OOM kill notifications", description:"memory pressure kernel systemd-oomd PID killed LMKD log notifications alerts history"},
     {page:"audio", title:"Boost current app (+12 dB)", description:"current app focused window active audio press hold +12 dB boost volume loud loudness preset reset eden"},
-    {page:"audio", title:"Music loudness controls", description:"Eden automatic +10 dB default quiet songs gain boost volume plus minus limiter EasyEffects match LUFS target step reset master off app picker Firefox browser selected application auto match loudness automatic normalization normalisation interval"},
+    {page:"audio", title:"Music loudness controls", description:"Eden Eglantine automatic +12 dB default quiet songs gain boost volume plus minus limiter EasyEffects match LUFS target step reset master off app picker Firefox browser selected application auto match loudness automatic normalization normalisation interval"},
     {page:"memory", title:"Memory locks, RSS & process search", description:"noswap swap RAM RSS resident memory large usage sort PID process name search suggested lock unlock release group tree protection reminders locked paging saved names future launches startup automatic matching shared group permissions mpv qs easyeffects pipewire wireplumber draft batch apply all discard selection"},
     {page:"mail", title:"Mail accounts and smart actions", description:"Thunderbird email notifications 2FA OTP verification codes links add accounts master toggle"},
+    {page:"design", title:"Liquid Glass & optical refraction", description:"liquid glass acrylic refraction chromatic aberration dispersion Fresnel specular bevel rim pointer glint adaptive contrast bar pills islands blur material"},
     {page:"design", title:"Color mode, palette & desktop effects", description:"Matugen Monet Material light dark palette accent saved looks, blur, glow, borders, opacity, transparency, springs, animation, workspace motion and presets"},
     {page:"fonts", title:"Desktop font profiles", description:"fontctl presets, typefaces, font preview, compact 10 pt, system fonts, Kitty fonts"},
-    {page:"fonts", title:"Terminal font sizing by monitor (Kitty)", description:"Kitty terminal font size per monitor AOC Arzopa DPI PPI smaller bigger preset override auto move reload master off kitty-font-monitor"},
-    {page:"audio", title:"Automatic music EQ", description:"James Control Spotify Jukebox mpv osu osu!lazer game audio song artist genre automatic EasyEffects presets music EQ on off"},
+    {page:"fonts", title:"Terminal font sizing by monitor (Kitty)", description:"Kitty terminal font size per monitor desktop portable DPI PPI smaller bigger preset override auto move reload master off kitty-font-monitor"},
+    {page:"audio", title:"Automatic music EQ", description:"James Control AutoEQ Spotify Jukebox mpv osu osu!lazer Eden Eglantine emulator game audio MusicBrainz offline song artist genre style mapping output device profiles ANC pool pause resume remember choice automatic EasyEffects presets music EQ on off"},
     {page:"audio", title:"PipeWire & kernel audio", description:"PipeWire Linux kernel SCHED_FIFO real-time RT PREEMPT quantum latency sample rate 44.1 48 96 192 kHz ALC892 DAC ALSA signal chain audio strip control center master off zero restart"},
     {page:"audio", title:"Spatial audio & Dolby for mpv", description:"Dolby Atmos binaural surround headphones multichannel m4a mpv F8 spatial SOFA KEMAR libmysofa HRTF HDMI bitstream passthrough E-AC-3 TrueHD switch on off"},
     {page:"audio", title:"EasyEffects presets", description:"Equalizer, music, audio processing, output preset and EasyEffects"},

@@ -47,7 +47,7 @@ elif args[:1] == ['eval']:
                     m['disabled'], m['refreshRate'] = False, 144.0
         else:
             output = re.search(r"output = '([^']+)'", code).group(1)
-            name = 'DP-1' if output.startswith('desc:AOC') else output
+            name = output
             for m in s['monitors']:
                 if m['name'] == name:
                     m['disabled'] = 'disabled = true' in code
@@ -90,6 +90,7 @@ class SunshineDisplay(unittest.TestCase):
         self.state = self.root / 'state.json'
         self.state.write_text(json.dumps({'calls': [], 'mutation_markers': [], 'monitors': [
             dict(name=name, disabled=False, refreshRate=144, focused=index == 0,
+                 x=0 if index == 0 else 1920, y=0,
                  dpmsStatus=True, activeWorkspace={'id': index + 1})
             for index, name in enumerate(['DP-1', 'HDMI-A-1'])]}))
         self.marker = self.runtime / 'sunshine-display.pending'
@@ -119,7 +120,7 @@ class SunshineDisplay(unittest.TestCase):
         self.assertFalse(self.marker.exists())
 
     def test_prepare_then_undo_then_stop_restores_only_once(self):
-        for target in ['aoc', 'arzopa', 'virtual', 'auto']:
+        for target in ['primary', 'secondary', 'virtual', 'auto']:
             with self.subTest(target=target):
                 before = len([c for c in self.data()['calls'] if c[0] == 'refresh-displays'])
                 self.call('prepare', target, '120')
@@ -134,28 +135,28 @@ class SunshineDisplay(unittest.TestCase):
                 self.call('restore')
                 self.assertEqual(self.data(), restored)
 
-    def test_prepare_arzopa_disables_hdr_and_wide_color_for_8bit_srgb(self):
-        self.call('prepare', 'arzopa', '120')
+    def test_prepare_secondary_disables_hdr_and_wide_color_for_8bit_srgb(self):
+        self.call('prepare', 'secondary', '120')
         evals = [args[1] for tool, args in self.data()['calls'] if tool == 'hyprctl' and args[:1] == ['eval']]
-        arzopa_apply = next(c for c in evals if "output = 'HDMI-A-1'" in c and 'disabled = false' in c)
-        self.assertIn('supports_hdr = -1', arzopa_apply)
-        self.assertIn('supports_wide_color = -1', arzopa_apply)
+        secondary_apply = next(c for c in evals if "output = 'HDMI-A-1'" in c and 'disabled = false' in c)
+        self.assertIn('supports_hdr = -1', secondary_apply)
+        self.assertIn('supports_wide_color = -1', secondary_apply)
 
     def test_failed_prepare_rolls_back_immediately(self):
-        self.call('prepare', 'aoc', env=dict(self.env, SUNSHINE_TEST_FAIL_PREPARE='1'), ok=False)
+        self.call('prepare', 'primary', env=dict(self.env, SUNSHINE_TEST_FAIL_PREPARE='1'), ok=False)
         self.assertFalse(self.marker.exists())
         self.assertTrue(all(self.data()['mutation_markers']))
         self.assertTrue(all(not m['disabled'] and m['refreshRate'] == 144 for m in self.data()['monitors']))
 
     def test_failed_rollback_retains_recovery_ownership(self):
-        self.call('prepare', 'aoc', env=dict(self.env, SUNSHINE_TEST_FAIL_PREPARE='1',
-                                            SUNSHINE_TEST_FAIL_RESTORE='1'), ok=False)
+        self.call('prepare', 'primary', env=dict(self.env, SUNSHINE_TEST_FAIL_PREPARE='1',
+                                                SUNSHINE_TEST_FAIL_RESTORE='1'), ok=False)
         self.assertTrue(self.marker.exists())
         self.call('restore')
         self.assertFalse(self.marker.exists())
 
     def test_zero_exit_lua_error_is_not_success(self):
-        result = self.call('prepare', 'aoc', env=dict(self.env, SUNSHINE_TEST_LUA_ERROR='1'), ok=False)
+        result = self.call('prepare', 'primary', env=dict(self.env, SUNSHINE_TEST_LUA_ERROR='1'), ok=False)
         self.assertIn('rejected', result.stderr)
         self.assertFalse(self.marker.exists())
 
@@ -163,7 +164,7 @@ class SunshineDisplay(unittest.TestCase):
         data = self.data()
         data['monitors'][0]['dpmsStatus'] = False
         self.state.write_text(json.dumps(data))
-        self.call('prepare', 'aoc', '120')
+        self.call('prepare', 'primary', '120')
         monitor = self.data()['monitors'][0]
         self.assertTrue(monitor['dpmsStatus'])
         self.assertEqual(monitor['refreshRate'], 120)
@@ -183,19 +184,19 @@ class SunshineDisplay(unittest.TestCase):
         data['instances'] = [{'instance': 'a', 'wl_socket': 'wayland-a'},
                              {'instance': 'b', 'wl_socket': 'wayland-b'}]
         self.state.write_text(json.dumps(data))
-        self.call('prepare', 'aoc', ok=False)
+        self.call('prepare', 'primary', ok=False)
         self.assertEqual(self.data()['calls'], [['hyprctl', ['instances', '-j']]])
         self.assertFalse(self.marker.exists())
 
     def test_common_display_lock_prevents_conflicting_changes(self):
         with (self.runtime / 'refresh-displays.lock').open('w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.call('prepare', 'aoc', ok=False)
+            self.call('prepare', 'primary', ok=False)
         self.assertEqual(self.data()['calls'], [['hyprctl', ['instances', '-j']]])
         self.assertFalse(self.marker.exists())
 
     def test_failed_restore_can_retry(self):
-        self.call('prepare', 'aoc')
+        self.call('prepare', 'primary')
         self.call('restore', env=dict(self.env, SUNSHINE_TEST_FAIL_RESTORE='1'), ok=False)
         self.assertTrue(self.marker.exists())
         self.call('restore')

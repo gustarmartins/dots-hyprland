@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""OS-like sleep, auto-sleep (AC / Battery), lid and Keep awake policy manager."""
+"""OS-like sleep, auto-sleep (AC / Battery), lid, Keep awake, and Sleep Doctor toolkit."""
 import argparse
 import contextlib
+import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +19,11 @@ CONFIG_DIR = Path(os.environ.get('SLEEPCTL_CONFIG_DIR', str(Path.home() / '.conf
 STATE_FILE = CONFIG_DIR / 'sleep-policy.json'
 HYPRIDLE_CONF = CONFIG_DIR / 'hypridle.conf'
 POWER_SUPPLY_DIR = Path(os.environ.get('SLEEPCTL_POWER_SUPPLY_DIR', '/sys/class/power_supply'))
+SYS_ROOT = Path(os.environ.get('SLEEPCTL_SYS_ROOT', '/sys'))
+PROC_ROOT = Path(os.environ.get('SLEEPCTL_PROC_ROOT', '/proc'))
+ETC_ROOT = Path(os.environ.get('SLEEPCTL_ETC_ROOT', '/etc'))
+RUN_ROOT = Path(os.environ.get('SLEEPCTL_RUN_ROOT', '/run'))
+USR_ROOT = Path(os.environ.get('SLEEPCTL_USR_ROOT', '/usr'))
 RUNTIME_DIR = Path(os.environ.get('SLEEPCTL_RUNTIME_DIR',
                                   os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')))
 INHIBIT_UNIT = 'dots-sleep-inhibit.service'
@@ -22,7 +31,10 @@ INHIBIT_META = RUNTIME_DIR / 'dots-sleep-inhibit.json'
 DRY_RUN_SYSTEM = os.environ.get('SLEEPCTL_NO_SYSTEM') == '1'
 
 ALLOWED_TIMEOUTS = (0, 5, 10, 15, 30, 60, 120)
-ALLOWED_LID_ACTIONS = ('ignore', 'suspend')
+ALLOWED_LID_ACTIONS = ('ignore', 'suspend', 'suspend-then-hibernate', 'hibernate')
+ALLOWED_SLEEP_ACTIONS = ('suspend', 'suspend-then-hibernate', 'hibernate')
+ALLOWED_HIBERNATE_DELAYS = (0, 15, 30, 60, 120, 180)
+ALLOWED_CRITICAL_ACTIONS = ('hibernate', 'suspend', 'poweroff')
 
 DEFAULT_POLICY = {
     'keepAwake': False,
@@ -30,6 +42,10 @@ DEFAULT_POLICY = {
     'batterySleepMinutes': 15,
     'lidOnAc': 'ignore',
     'lidOnBattery': 'suspend',
+    'acSleepAction': 'suspend',
+    'batterySleepAction': 'suspend-then-hibernate',
+    'hibernateDelayMinutes': 30,
+    'criticalBatteryAction': 'hibernate',
 }
 
 
@@ -55,6 +71,16 @@ def normalize_policy(raw: dict | None) -> dict:
             val = raw.get(key)
             if val in ALLOWED_LID_ACTIONS:
                 data[key] = val
+        for key in ('acSleepAction', 'batterySleepAction'):
+            val = raw.get(key)
+            if val in ALLOWED_SLEEP_ACTIONS:
+                data[key] = val
+        hdelay = raw.get('hibernateDelayMinutes')
+        if isinstance(hdelay, int) and not isinstance(hdelay, bool) and hdelay in ALLOWED_HIBERNATE_DELAYS:
+            data['hibernateDelayMinutes'] = hdelay
+        crit = raw.get('criticalBatteryAction')
+        if crit in ALLOWED_CRITICAL_ACTIONS:
+            data['criticalBatteryAction'] = crit
     return data
 
 
@@ -73,15 +99,23 @@ def save_policy(policy: dict) -> None:
 
 def read_text_quiet(path: Path) -> str:
     try:
-        return path.read_text(encoding='utf-8').strip()
+        return path.read_text(encoding='utf-8', errors='replace').strip()
     except OSError:
         return ''
+
+
+def run_quiet(args: list[str], timeout: int = 8) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(args, 127, '', str(exc))
 
 
 def detect_power() -> dict:
     has_battery = False
     mains_online = None
     battery_discharging = False
+    battery_percent = None
 
     if POWER_SUPPLY_DIR.is_dir():
         for entry in sorted(POWER_SUPPLY_DIR.iterdir()):
@@ -95,6 +129,9 @@ def detect_power() -> dict:
                 has_battery = True
                 if read_text_quiet(entry / 'status') == 'Discharging':
                     battery_discharging = True
+                cap = read_text_quiet(entry / 'capacity')
+                if cap.isdigit() and battery_percent is None:
+                    battery_percent = int(cap)
             elif ptype == 'Mains':
                 online = read_text_quiet(entry / 'online')
                 if online == '1':
@@ -113,10 +150,65 @@ def detect_power() -> dict:
         'hasBattery': has_battery,
         'onAc': on_ac,
         'powerSource': 'ac' if on_ac else 'battery',
+        'batteryPercent': battery_percent,
     }
 
 
-def compute_effective(policy: dict, power: dict) -> dict:
+def parse_bracketed(text: str) -> tuple[str, list[str]]:
+    active = ''
+    items: list[str] = []
+    for tok in text.split():
+        if tok.startswith('[') and tok.endswith(']'):
+            val = tok[1:-1]
+            active = val
+            items.append(val)
+        else:
+            items.append(tok)
+    return active, items
+
+
+def supported_login1(method: str) -> bool:
+    if DRY_RUN_SYSTEM:
+        return method in ('CanSuspend', 'CanHibernate', 'CanSuspendThenHibernate', 'CanHybridSleep')
+    res = run_quiet([
+        'busctl', 'call', 'org.freedesktop.login1', '/org/freedesktop/login1',
+        'org.freedesktop.login1.Manager', method,
+    ])
+    return res.returncode == 0 and res.stdout.strip() in ('s "yes"', 's "challenge"')
+
+
+def detect_capabilities() -> dict:
+    mem_active, mem_modes = parse_bracketed(read_text_quiet(SYS_ROOT / 'power/mem_sleep'))
+    disk_active, disk_modes = parse_bracketed(read_text_quiet(SYS_ROOT / 'power/disk'))
+    states = read_text_quiet(SYS_ROOT / 'power/state').split()
+    return {
+        'canSuspend': supported_login1('CanSuspend'),
+        'canHibernate': supported_login1('CanHibernate'),
+        'canSuspendThenHibernate': supported_login1('CanSuspendThenHibernate'),
+        'canHybridSleep': supported_login1('CanHybridSleep'),
+        'states': states,
+        'memSleepActive': mem_active,
+        'memSleepSupported': mem_modes,
+        'diskActive': disk_active,
+        'diskModes': disk_modes,
+    }
+
+
+def resolve_sleep_verb(requested: str, caps: dict) -> str:
+    if requested == 'suspend-then-hibernate':
+        if caps.get('canSuspendThenHibernate'):
+            return 'suspend-then-hibernate'
+        if caps.get('canSuspend'):
+            return 'suspend'
+        return 'hibernate' if caps.get('canHibernate') else 'suspend'
+    if requested == 'hibernate':
+        if caps.get('canHibernate'):
+            return 'hibernate'
+        return 'suspend'
+    return 'suspend'
+
+
+def compute_effective(policy: dict, power: dict, caps: dict | None = None) -> dict:
     keep_awake = bool(policy['keepAwake'])
     on_ac = bool(power['onAc'])
     has_battery = bool(power['hasBattery'])
@@ -124,6 +216,7 @@ def compute_effective(policy: dict, power: dict) -> dict:
     if keep_awake:
         eff_sleep = 0
         eff_lid = 'ignore'
+        eff_action = 'ignore'
         inhibit_parts = ['idle', 'sleep']
         if has_battery:
             inhibit_parts.append('handle-lid-switch')
@@ -131,6 +224,8 @@ def compute_effective(policy: dict, power: dict) -> dict:
     else:
         eff_sleep = policy['acSleepMinutes'] if on_ac else policy['batterySleepMinutes']
         eff_lid = policy['lidOnAc'] if on_ac else policy['lidOnBattery']
+        raw_action = policy['acSleepAction'] if on_ac else policy['batterySleepAction']
+        eff_action = resolve_sleep_verb(raw_action, caps) if caps is not None else raw_action
         inhibit_parts = []
         if eff_sleep == 0:
             inhibit_parts.append('idle')
@@ -142,6 +237,7 @@ def compute_effective(policy: dict, power: dict) -> dict:
     return {
         'effectiveSleepMinutes': eff_sleep,
         'effectiveLidAction': eff_lid,
+        'effectiveSleepAction': eff_action,
         'desiredInhibitWhat': ':'.join(inhibit_parts),
         'desiredInhibitWhy': inhibit_why,
     }
@@ -192,10 +288,6 @@ def render_hypridle_conf(policy: dict, effective: dict) -> str:
         '',
     ])
     return '\n'.join(lines)
-
-
-def run_quiet(args: list[str], timeout: int = 8) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
 def unit_is_active(unit: str) -> bool:
@@ -257,22 +349,24 @@ def reconcile_inhibitor(what: str, why: str) -> None:
     atomic_write(INHIBIT_META, json.dumps({'what': what, 'why': why}) + '\n')
 
 
-def reconcile_hypridle(sleep_min: int) -> None:
+def reconcile_hypridle(sleep_min: int, conf_changed: bool) -> None:
     if DRY_RUN_SYSTEM:
         return
     if sleep_min <= 0:
         if unit_is_active('hypridle.service'):
             run_quiet(['systemctl', '--user', 'stop', 'hypridle.service'])
         return
-    # Restart so hypridle always reloads the freshly generated config.
-    run_quiet(['systemctl', '--user', 'restart', 'hypridle.service'])
+    # Avoid restarting hypridle needlessly mid-resume if config did not change and it is already running.
+    if conf_changed or not unit_is_active('hypridle.service'):
+        run_quiet(['systemctl', '--user', 'restart', 'hypridle.service'])
 
 
 def build_status(policy: dict | None = None) -> dict:
     if policy is None:
         policy = load_policy()
     power = detect_power()
-    effective = compute_effective(policy, power)
+    caps = detect_capabilities()
+    effective = compute_effective(policy, power, caps)
     meta = read_inhibit_meta()
     inhibit_active = bool(meta.get('what')) if DRY_RUN_SYSTEM else unit_is_active(INHIBIT_UNIT)
     hypridle_active = (effective['effectiveSleepMinutes'] > 0) if DRY_RUN_SYSTEM else unit_is_active('hypridle.service')
@@ -281,9 +375,11 @@ def build_status(policy: dict | None = None) -> dict:
         **power,
         'effectiveSleepMinutes': effective['effectiveSleepMinutes'],
         'effectiveLidAction': effective['effectiveLidAction'],
+        'effectiveSleepAction': effective['effectiveSleepAction'],
         'inhibitorActive': inhibit_active,
         'inhibitorWhat': meta.get('what', '') if inhibit_active else '',
         'hypridleActive': hypridle_active,
+        'capabilities': caps,
     }
 
 
@@ -291,25 +387,43 @@ def apply_policy(policy: dict | None = None) -> dict:
     if policy is None:
         policy = load_policy()
     power = detect_power()
-    effective = compute_effective(policy, power)
-    atomic_write(HYPRIDLE_CONF, render_hypridle_conf(policy, effective))
-    reconcile_hypridle(effective['effectiveSleepMinutes'])
+    caps = detect_capabilities()
+    effective = compute_effective(policy, power, caps)
+    rendered = render_hypridle_conf(policy, effective)
+    prev = read_text_quiet(HYPRIDLE_CONF) + '\n' if HYPRIDLE_CONF.exists() else ''
+    conf_changed = (prev != rendered)
+    if conf_changed or not HYPRIDLE_CONF.exists():
+        atomic_write(HYPRIDLE_CONF, rendered)
+    reconcile_hypridle(effective['effectiveSleepMinutes'], conf_changed)
     reconcile_inhibitor(effective['desiredInhibitWhat'], effective['desiredInhibitWhy'])
     return build_status(policy)
-
-
-def supported_login1(method: str) -> bool:
-    res = run_quiet([
-        'busctl', 'call', 'org.freedesktop.login1', '/org/freedesktop/login1',
-        'org.freedesktop.login1.Manager', method,
-    ])
-    return res.returncode == 0 and res.stdout.strip() in ('s "yes"', 's "challenge"')
 
 
 def run_action(kind: str) -> int:
     policy = load_policy()
     power = detect_power()
-    effective = compute_effective(policy, power)
+    caps = detect_capabilities()
+    effective = compute_effective(policy, power, caps)
+
+    if kind in ('suspend', 'hibernate', 'suspend-then-hibernate', 'hybrid-sleep'):
+        if DRY_RUN_SYSTEM:
+            print(json.dumps({'action': kind, 'dryRun': True}))
+            return 0
+        return run_quiet(['systemctl', kind], timeout=45).returncode
+
+    if kind == 'critical':
+        if not DRY_RUN_SYSTEM and run_quiet(['systemctl', 'is-active', '--quiet', 'powerbank-mode.service']).returncode == 0:
+            return 0
+        req = policy['criticalBatteryAction']
+        if req == 'poweroff':
+            verb = 'poweroff'
+        else:
+            verb = resolve_sleep_verb(req, caps)
+        if DRY_RUN_SYSTEM:
+            print(json.dumps({'action': verb, 'critical': True, 'dryRun': True}))
+            return 0
+        return run_quiet(['systemctl', verb], timeout=45).returncode
+
     if policy['keepAwake'] or effective['effectiveSleepMinutes'] <= 0:
         return 0
 
@@ -318,10 +432,13 @@ def run_action(kind: str) -> int:
     if kind == 'dpms-off':
         return run_quiet(['hyprctl', 'dispatch', 'hl.dsp.dpms({ action = "disable" })']).returncode
     if kind == 'sleep':
-        if run_quiet(['systemctl', 'is-active', '--quiet', 'powerbank-mode.service']).returncode == 0:
+        if not DRY_RUN_SYSTEM and run_quiet(['systemctl', 'is-active', '--quiet', 'powerbank-mode.service']).returncode == 0:
             return 0
-        action = 'suspend-then-hibernate' if supported_login1('CanSuspendThenHibernate') else 'suspend'
-        return run_quiet(['systemctl', action], timeout=30).returncode
+        verb = resolve_sleep_verb(effective['effectiveSleepAction'], caps)
+        if DRY_RUN_SYSTEM:
+            print(json.dumps({'action': verb, 'dryRun': True}))
+            return 0
+        return run_quiet(['systemctl', verb], timeout=45).returncode
     raise ValueError(f'Unknown action: {kind}')
 
 
@@ -334,6 +451,979 @@ def run_lock_screen() -> int:
     if shutil.which('hyprlock'):
         return subprocess.run(['hyprlock']).returncode
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Sleep & Hibernation Doctor (universal Linux firmware/kernel/swap/quirk audit)
+# ---------------------------------------------------------------------------
+
+def parse_ini_dirs(main_file: Path, dropin_dirs: list[Path], section: str) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    files: list[Path] = []
+    if main_file.is_file():
+        files.append(main_file)
+    for d in dropin_dirs:
+        if d.is_dir():
+            files.extend(sorted(p for p in d.iterdir() if p.is_file() and p.suffix == '.conf'))
+    for path in files:
+        cur_sec = None
+        try:
+            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith(('#', ';')):
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                cur_sec = line[1:-1].strip()
+                continue
+            if cur_sec == section and '=' in line:
+                k, v = line.split('=', 1)
+                merged[k.strip()] = v.strip()
+    return merged
+
+
+def parse_cmdline(text: str) -> dict[str, list[str]]:
+    params: dict[str, list[str]] = {}
+    for tok in text.split():
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            params.setdefault(k, []).append(v)
+        else:
+            params.setdefault(tok, []).append('')
+    return params
+
+
+def detect_hardware() -> dict:
+    dmi = SYS_ROOT / 'class/dmi/id'
+    vendor = read_text_quiet(dmi / 'sys_vendor') or 'Unknown'
+    model = read_text_quiet(dmi / 'product_name') or 'Unknown'
+    bios_ver = read_text_quiet(dmi / 'bios_version') or ''
+    bios_date = read_text_quiet(dmi / 'bios_date') or ''
+    chassis_num = read_text_quiet(dmi / 'chassis_type')
+    laptop_chassis = chassis_num in ('8', '9', '10', '11', '14', '30', '31', '32')
+
+    cpu_vendor = ''
+    cpu_model = ''
+    for line in read_text_quiet(PROC_ROOT / 'cpuinfo').splitlines():
+        if line.startswith('vendor_id') and ':' in line and not cpu_vendor:
+            cpu_vendor = line.split(':', 1)[1].strip()
+        elif line.startswith('model name') and ':' in line and not cpu_model:
+            cpu_model = line.split(':', 1)[1].strip()
+        if cpu_vendor and cpu_model:
+            break
+
+    pci_drivers: dict[str, list[str]] = {}
+    pci_dir = SYS_ROOT / 'bus/pci/devices'
+    if pci_dir.is_dir():
+        for dev in sorted(pci_dir.iterdir()):
+            drv_link = dev / 'driver'
+            try:
+                if drv_link.is_symlink():
+                    drv = Path(os.readlink(drv_link)).name
+                    pci_drivers.setdefault(drv, []).append(dev.name)
+            except OSError:
+                continue
+
+    gpu_drivers = [d for d in ('amdgpu', 'nvidia', 'nouveau', 'i915', 'xe') if d in pci_drivers]
+    wifi_drivers = [d for d in pci_drivers if any(
+        d.startswith(p) for p in ('mt792', 'mt76', 'iwlwifi', 'rtw88', 'rtw89', 'ath10k', 'ath11k', 'ath12k', 'brcmfmac', 'wl')
+    )]
+    nvme_models: list[str] = []
+    nvme_dir = SYS_ROOT / 'class/nvme'
+    if nvme_dir.is_dir():
+        for ctrl in sorted(nvme_dir.iterdir()):
+            m = read_text_quiet(ctrl / 'model')
+            if m:
+                nvme_models.append(m)
+
+    loaded_mods = {
+        line.split()[0]
+        for line in read_text_quiet(PROC_ROOT / 'modules').splitlines()
+        if line.strip()
+    }
+
+    return {
+        'vendor': vendor,
+        'model': model,
+        'biosVersion': bios_ver,
+        'biosDate': bios_date,
+        'chassis': 'laptop' if (laptop_chassis or detect_power()['hasBattery']) else 'desktop',
+        'kernel': platform.release(),
+        'arch': platform.machine(),
+        'cpuVendor': cpu_vendor,
+        'cpuModel': cpu_model,
+        'gpuDrivers': gpu_drivers,
+        'wifiDrivers': wifi_drivers,
+        'nvmeModels': nvme_models,
+        'pciDrivers': {k: v for k, v in pci_drivers.items() if k in gpu_drivers or k in wifi_drivers or k == 'nvme'},
+        'amdPmcLoaded': 'amd_pmc' in loaded_mods or any((SYS_ROOT / 'devices/platform').glob('AMDI0005*')),
+        'intelPmcLoaded': 'intel_pmc_core' in loaded_mods,
+    }
+
+
+def detect_firmware(hw: dict, caps: dict) -> dict:
+    facp = SYS_ROOT / 'firmware/acpi/tables/FACP'
+    fadt_low_power_s0 = None
+    fadt_rtc_s4 = None
+    if facp.is_file():
+        try:
+            raw = facp.read_bytes()
+            if len(raw) >= 116:
+                flags = struct.unpack_from('<I', raw, 112)[0]
+                fadt_low_power_s0 = bool(flags & (1 << 21))
+                fadt_rtc_s4 = bool(flags & (1 << 7))
+        except OSError:
+            pass
+
+    if fadt_low_power_s0 is None:
+        # Unprivileged fallback: infer from kernel mem_sleep & PMC presence.
+        if 'deep' not in caps['memSleepSupported'] and 's2idle' in caps['memSleepSupported']:
+            fadt_low_power_s0 = True
+        elif 'deep' in caps['memSleepSupported'] and not (hw['amdPmcLoaded'] or hw['intelPmcLoaded']):
+            fadt_low_power_s0 = False
+
+    lockdown_active, _ = parse_bracketed(read_text_quiet(SYS_ROOT / 'kernel/security/lockdown'))
+    if not lockdown_active:
+        lockdown_active = 'none'
+
+    secure_boot = None
+    efivars = SYS_ROOT / 'firmware/efi/efivars'
+    if efivars.is_dir():
+        for p in efivars.glob('SecureBoot-*'):
+            try:
+                data = p.read_bytes()
+                if len(data) >= 5:
+                    secure_boot = bool(data[4])
+            except OSError:
+                pass
+            break
+
+    if 'deep' in caps['memSleepSupported'] and fadt_low_power_s0 is False:
+        recommended = 'deep'
+        reason = 'Firmware exposes native ACPI S3 (deep) and does not advertise Modern Standby S0ix.'
+    elif fadt_low_power_s0 is True and 's2idle' in caps['memSleepSupported']:
+        recommended = 's2idle'
+        reason = 'Firmware advertises Modern Standby (FADT LOW_POWER_S0_IDLE_CAPABLE); s2idle (S0ix) is native.'
+    elif 'deep' in caps['memSleepSupported']:
+        recommended = 'deep'
+        reason = 'ACPI S3 (deep) is available and generally offers the lowest idle sleep draw on Linux.'
+    else:
+        recommended = 's2idle'
+        reason = 'Only Suspend-to-Idle (s2idle) is exposed by platform firmware.'
+
+    return {
+        'fadtLowPowerS0': fadt_low_power_s0,
+        'fadtRtcS4': fadt_rtc_s4,
+        'memSleepActive': caps['memSleepActive'],
+        'memSleepSupported': caps['memSleepSupported'],
+        'recommendedMemSleep': recommended,
+        'recommendedReason': reason,
+        'diskActive': caps['diskActive'],
+        'diskModes': caps['diskModes'],
+        'states': caps['states'],
+        'lockdown': lockdown_active,
+        'secureBoot': secure_boot,
+        'pmAsync': read_text_quiet(SYS_ROOT / 'power/pm_async') == '1',
+        'freezeFilesystems': read_text_quiet(SYS_ROOT / 'power/freeze_filesystems') == '1',
+        'efiBoot': (SYS_ROOT / 'firmware/efi').is_dir(),
+    }
+
+
+def detect_memory_and_swap() -> dict:
+    meminfo: dict[str, int] = {}
+    for line in read_text_quiet(PROC_ROOT / 'meminfo').splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(':'):
+            try:
+                meminfo[parts[0][:-1]] = int(parts[1]) * 1024
+            except ValueError:
+                pass
+
+    swaps: list[dict] = []
+    for line in read_text_quiet(PROC_ROOT / 'swaps').splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        raw_name, kind, size_k, used_k, prio = parts[:5]
+        name = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), raw_name)
+        is_zram = bool(re.fullmatch(r'/dev/zram[0-9]+', name))
+        entry = {
+            'path': name,
+            'type': kind,
+            'sizeBytes': int(size_k) * 1024,
+            'usedBytes': int(used_k) * 1024,
+            'priority': int(prio),
+            'isZram': is_zram,
+        }
+        if is_zram:
+            zdir = SYS_ROOT / 'block' / Path(name).name
+            entry['backingDev'] = read_text_quiet(zdir / 'backing_dev')
+            comp_active, _ = parse_bracketed(read_text_quiet(zdir / 'comp_algorithm'))
+            entry['algorithm'] = comp_active
+            mm = read_text_quiet(zdir / 'mm_stat').split()
+            if len(mm) >= 3:
+                entry['origBytes'] = int(mm[0])
+                entry['comprBytes'] = int(mm[1])
+                entry['memUsedBytes'] = int(mm[2])
+            bd = read_text_quiet(zdir / 'bd_stat').split()
+            if len(bd) >= 3:
+                entry['bdCountBytes'] = int(bd[0]) * 4096
+                entry['bdReadsBytes'] = int(bd[1]) * 4096
+                entry['bdWritesBytes'] = int(bd[2]) * 4096
+        else:
+            if not DRY_RUN_SYSTEM and kind == 'file' and Path(name).exists():
+                fm = run_quiet(['findmnt', '-no', 'FSTYPE,UUID', '-T', name], timeout=4)
+                if fm.returncode == 0 and fm.stdout.strip():
+                    fparts = fm.stdout.strip().split()
+                    entry['fstype'] = fparts[0]
+                    if len(fparts) > 1:
+                        entry['fsUuid'] = fparts[1]
+        swaps.append(entry)
+
+    zswap_enabled = read_text_quiet(SYS_ROOT / 'module/zswap/parameters/enabled').upper() == 'Y'
+    zswap_max_pct = read_text_quiet(SYS_ROOT / 'module/zswap/parameters/max_pool_percent')
+    cmdline_str = read_text_quiet(PROC_ROOT / 'cmdline')
+    cmdline = parse_cmdline(cmdline_str)
+
+    mem_total = meminfo.get('MemTotal', 0)
+    mem_avail = meminfo.get('MemAvailable', 0)
+    zram_used = sum(s['usedBytes'] for s in swaps if s['isZram'])
+    disk_swaps = [s for s in swaps if not s['isZram']]
+    disk_total = sum(s['sizeBytes'] for s in disk_swaps)
+    disk_free = sum(max(0, s['sizeBytes'] - s['usedBytes']) for s in disk_swaps)
+    margin = max(1024 * 1024 * 1024, mem_total // 6) if mem_total else 0
+    ram_est = min(mem_total, max(mem_total - mem_avail + margin, mem_total // 2)) if mem_avail else mem_total
+    needed = zram_used + ram_est
+
+    # Detect initramfs tool & resume support
+    initramfs_tool = 'unknown'
+    initramfs_has_resume = None
+    mkinit = ETC_ROOT / 'mkinitcpio.conf'
+    if mkinit.is_file():
+        initramfs_tool = 'mkinitcpio'
+        txt = read_text_quiet(mkinit)
+        m = re.search(r'^HOOKS=\(([^)]*)\)', txt, re.M)
+        if m:
+            hooks = m.group(1).split()
+            initramfs_has_resume = ('systemd' in hooks) or ('resume' in hooks)
+    elif (ETC_ROOT / 'dracut.conf.d').is_dir() or (ETC_ROOT / 'dracut.conf').is_file():
+        initramfs_tool = 'dracut'
+        dracut_txt = read_text_quiet(ETC_ROOT / 'dracut.conf')
+        if (ETC_ROOT / 'dracut.conf.d').is_dir():
+            for p in sorted((ETC_ROOT / 'dracut.conf.d').glob('*.conf')):
+                dracut_txt += '\n' + read_text_quiet(p)
+        initramfs_has_resume = 'resume' in dracut_txt
+    elif (ETC_ROOT / 'initramfs-tools').is_dir():
+        initramfs_tool = 'initramfs-tools'
+        initramfs_has_resume = (ETC_ROOT / 'initramfs-tools/conf.d/resume').is_file()
+
+    bootloader = 'unknown'
+    if (ETC_ROOT / 'default/grub').is_file():
+        bootloader = 'grub'
+    elif Path('/boot/loader/entries').is_dir() or Path('/efi/loader/entries').is_dir():
+        bootloader = 'systemd-boot'
+
+    return {
+        'memTotalBytes': mem_total,
+        'memAvailableBytes': mem_avail,
+        'zswapEnabled': zswap_enabled,
+        'zswapMaxPoolPercent': int(zswap_max_pct) if zswap_max_pct.isdigit() else None,
+        'swaps': swaps,
+        'hasZram': any(s['isZram'] for s in swaps),
+        'hasDiskSwap': bool(disk_swaps),
+        'zramUsedBytes': zram_used,
+        'diskSwapTotalBytes': disk_total,
+        'diskSwapFreeBytes': disk_free,
+        'hibernationNeededBytes': needed,
+        'hibernationHeadroomOk': bool(disk_swaps) and disk_free >= needed,
+        'resumeParam': (cmdline.get('resume') or [''])[-1],
+        'resumeOffsetParam': (cmdline.get('resume_offset') or [''])[-1],
+        'sysfsResume': read_text_quiet(SYS_ROOT / 'power/resume'),
+        'sysfsResumeOffset': read_text_quiet(SYS_ROOT / 'power/resume_offset'),
+        'imageSizeBytes': int(read_text_quiet(SYS_ROOT / 'power/image_size') or '0'),
+        'initramfsTool': initramfs_tool,
+        'initramfsHasResume': initramfs_has_resume,
+        'bootloader': bootloader,
+        'cmdline': cmdline_str,
+    }
+
+
+def list_wakeups() -> dict:
+    pci_names: dict[str, str] = {}
+    if not DRY_RUN_SYSTEM and shutil.which('lspci'):
+        res = run_quiet(['lspci', '-D'], timeout=4)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if ' ' in line:
+                    bdf, desc = line.split(' ', 1)
+                    pci_names[bdf.strip()] = desc.strip()
+
+    def describe_pci(bdf: str) -> str:
+        desc = pci_names.get(bdf, '')
+        # If this is a PCIe root port / bridge, resolve attached downstream devices!
+        if bdf and ('PCI bridge' in desc or not desc):
+            dev_dir = SYS_ROOT / 'bus/pci/devices' / bdf
+            children: list[str] = []
+            if dev_dir.is_dir():
+                for child in sorted(dev_dir.iterdir()):
+                    if re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', child.name):
+                        cdesc = pci_names.get(child.name, '')
+                        if cdesc:
+                            # Strip verbose class prefix for concise UI display
+                            short = cdesc.split(':', 1)[1].strip() if ':' in cdesc else cdesc
+                            children.append(short)
+            if children:
+                return ' · '.join(children[:2]) + (f' (+{len(children) - 2})' if len(children) > 2 else '')
+        if not desc and bdf:
+            drv_link = SYS_ROOT / 'bus/pci/devices' / bdf / 'driver'
+            try:
+                if drv_link.is_symlink():
+                    desc = Path(os.readlink(drv_link)).name
+            except OSError:
+                pass
+        return desc
+
+    devices: list[dict] = []
+    for line in read_text_quiet(PROC_ROOT / 'acpi/wakeup').splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        dev = parts[0]
+        sstate = parts[1]
+        enabled = parts[2].lstrip('*') == 'enabled'
+        sysfs_node = parts[3] if len(parts) >= 4 else ''
+        pci_bdf = sysfs_node[4:] if sysfs_node.startswith('pci:') else ''
+        desc = describe_pci(pci_bdf)
+        # Identify common spurious wake triggers on laptops/desktops
+        low_desc = f'{dev} {desc}'.lower()
+        spurious_risk = any(k in low_desc for k in ('xhc', 'usb', 'ethernet', 'r8169', 'rtl81', 'network', 'wireless', 'wifi', 'mt79', 'iwl'))
+        devices.append({
+            'device': dev,
+            'sState': sstate,
+            'enabled': enabled,
+            'sysfsNode': sysfs_node,
+            'pciAddress': pci_bdf,
+            'description': desc or sysfs_node or 'Platform ACPI wakeup device',
+            'spuriousRisk': spurious_risk,
+        })
+
+    inhibitors: list[dict] = []
+    if not DRY_RUN_SYSTEM and shutil.which('systemd-inhibit'):
+        res = run_quiet(['systemd-inhibit', '--list', '--output=json', '--no-pager'], timeout=4)
+        if res.returncode == 0 and res.stdout.strip().startswith('['):
+            try:
+                for row in json.loads(res.stdout):
+                    inhibitors.append({
+                        'who': row.get('who', ''),
+                        'what': row.get('what', ''),
+                        'why': row.get('why', ''),
+                        'mode': row.get('mode', ''),
+                        'user': row.get('user', ''),
+                        'comm': row.get('comm', ''),
+                        'pid': row.get('pid', 0),
+                    })
+            except ValueError:
+                pass
+
+    return {'wakeupDevices': devices, 'inhibitors': inhibitors}
+
+
+def read_sleep_history(max_events: int = 15) -> dict:
+    events: list[dict] = []
+    issues: list[str] = []
+    if DRY_RUN_SYSTEM or not shutil.which('journalctl'):
+        return {'events': events, 'issues': issues}
+
+    boots_res = run_quiet(['journalctl', '--list-boots', '--no-pager'], timeout=5)
+    boot_idxs: list[str] = []
+    if boots_res.returncode == 0:
+        for line in boots_res.stdout.splitlines()[-4:]:
+            toks = line.split()
+            if toks and re.fullmatch(r'-?\d+', toks[0]):
+                boot_idxs.append(toks[0])
+    if not boot_idxs:
+        boot_idxs = ['0']
+
+    pat = (
+        r'Performing sleep operation|System returned from sleep operation|'
+        r'Failed to put system to sleep|PM: hibernation: hibernation entry|'
+        r'PM: hibernation: hibernation exit|Reported hibernation image:|'
+        r'PM: Image not found|Freezing of tasks failed|'
+        r'vmatlas-hibernate:.*(error|Insufficient|remains|failed)|'
+        r'mt7921e.*-110|amdgpu.*(suspend|resume|hibernat).*(fail|error|timeout)|'
+        r'amdgpu.*(ib ring test failed|bad_op_irq)'
+    )
+    current_boot_issues: list[str] = []
+    previous_boot_issues: list[str] = []
+    current_boot_clean_hibernate = False
+
+    def record_issue(bidx: str, msg: str) -> None:
+        issues.append(msg)
+        if bidx == '0':
+            current_boot_issues.append(msg)
+        else:
+            previous_boot_issues.append(msg)
+
+    for bidx in boot_idxs:
+        # Use explicit -r -n 200 and reverse back to strict chronological order across systemd versions.
+        res = run_quiet([
+            'journalctl', '-b', bidx, '--no-pager', '-o', 'short-iso',
+            '-g', pat, '-r', '-n', '200',
+        ], timeout=6)
+        if res.returncode != 0 or not res.stdout.strip():
+            continue
+        lines = list(reversed(res.stdout.splitlines()))
+        cur_start = None
+        cur_op = None
+        cur_via_sysfs = False
+        wake_loop_count = 0
+        reported_image = False
+        amdgpu_reported = False
+        for line in lines:
+            ts = line.split()[0] if line.split() else ''
+            if 'Reported hibernation image:' in line:
+                reported_image = True
+            elif 'Performing sleep operation' in line:
+                m = re.search(r"'([^']+)'", line)
+                cur_op = m.group(1) if m else 'sleep'
+                cur_start = ts
+                cur_via_sysfs = False
+            elif 'PM: hibernation: hibernation entry' in line:
+                if cur_op is None:
+                    cur_op = 'hibernate'
+                    cur_start = ts
+                    cur_via_sysfs = True
+            elif 'PM: hibernation: hibernation exit' in line:
+                if cur_via_sysfs and cur_op == 'hibernate':
+                    events.append({
+                        'boot': bidx,
+                        'timestamp': ts,
+                        'operation': 'hibernate',
+                        'outcome': 'ok',
+                        'note': f'Started {cur_start} (sysfs test)' if cur_start else 'Resumed cleanly',
+                    })
+                    if bidx == '0':
+                        current_boot_clean_hibernate = True
+                    cur_start = None
+                    cur_op = None
+                    cur_via_sysfs = False
+            elif 'System returned from sleep operation' in line:
+                m = re.search(r"'([^']+)'", line)
+                op = m.group(1) if m else (cur_op or 'sleep')
+                if op == 'suspend-then-hibernate' and cur_op == 'suspend':
+                    wake_loop_count += 1
+                if op == 'hibernate' and bidx == '0':
+                    current_boot_clean_hibernate = True
+                events.append({
+                    'boot': bidx,
+                    'timestamp': ts,
+                    'operation': op,
+                    'outcome': 'ok',
+                    'note': f'Started {cur_start}' if cur_start else 'Resumed cleanly',
+                })
+                cur_start = None
+                cur_op = None
+                cur_via_sysfs = False
+            elif 'PM: Image not found' in line:
+                # Only treat as a real failure when systemd's EFI HibernateLocation
+                # reported an image was expected on this boot (otherwise normal cold boot).
+                if reported_image:
+                    record_issue(bidx, f'Boot {bidx}: Expected hibernation image was missing (PM: Image not found -22).')
+                    events.append({
+                        'boot': bidx,
+                        'timestamp': ts,
+                        'operation': 'hibernate-resume',
+                        'outcome': 'failed',
+                        'note': 'Expected hibernation image not found (code -22); booted fresh instead of resuming.',
+                    })
+                    reported_image = False
+            elif 'Failed to put system to sleep' in line or 'Freezing of tasks failed' in line:
+                msg = line.split(']:', 1)[-1].strip() if ']:' in line else line
+                record_issue(bidx, f'Boot {bidx}: {msg}')
+                events.append({
+                    'boot': bidx,
+                    'timestamp': ts,
+                    'operation': cur_op or 'sleep',
+                    'outcome': 'failed',
+                    'note': msg,
+                })
+                cur_start = None
+                cur_op = None
+                cur_via_sysfs = False
+            elif 'mt7921e' in line and '-110' in line:
+                record_issue(bidx, f'Boot {bidx}: MT7921 Wi-Fi firmware timeout (-110) after wake.')
+            elif 'amdgpu' in line:
+                if not amdgpu_reported:
+                    amdgpu_reported = True
+                    detail = line.split('kernel:', 1)[-1].strip()
+                    hint = ' (MODE2/GPU reset regression — test devices-mem or try linux-lts)' if ('ib ring test failed' in line or 'bad_op_irq' in line) else ''
+                    record_issue(bidx, f'Boot {bidx}: AMDGPU PM error: {detail}{hint}')
+
+        if cur_op == 'hibernate' and cur_start:
+            record_issue(bidx, f'Boot {bidx}: Hibernation entered at {cur_start} with no recorded resume or clean completion.')
+            events.append({
+                'boot': bidx,
+                'timestamp': cur_start,
+                'operation': 'hibernate',
+                'outcome': 'unclean',
+                'note': 'Entered hibernation without recorded completion (crash/hang or hard power-off).',
+            })
+        if wake_loop_count >= 4:
+            record_issue(bidx, f'Boot {bidx}: suspend-then-hibernate woke and re-suspended {wake_loop_count} times in one session (AC HibernateOnACPower=no loop).')
+
+    return {
+        'events': list(reversed(events[-max_events:])),
+        'issues': list(dict.fromkeys(issues)),
+        'currentBootIssues': list(dict.fromkeys(current_boot_issues)),
+        'previousBootIssues': list(dict.fromkeys(previous_boot_issues)),
+        'currentBootCleanHibernate': current_boot_clean_hibernate,
+    }
+
+
+def run_doctor() -> dict:
+    policy = load_policy()
+    power = detect_power()
+    caps = detect_capabilities()
+    hw = detect_hardware()
+    fw = detect_firmware(hw, caps)
+    mem = detect_memory_and_swap()
+    wake = list_wakeups()
+    hist = read_sleep_history()
+
+    sleep_conf = parse_ini_dirs(
+        ETC_ROOT / 'systemd/sleep.conf',
+        [ETC_ROOT / 'systemd/sleep.conf.d', RUN_ROOT / 'systemd/sleep.conf.d'],
+        'Sleep',
+    )
+    logind_conf = parse_ini_dirs(
+        ETC_ROOT / 'systemd/logind.conf',
+        [ETC_ROOT / 'systemd/logind.conf.d', RUN_ROOT / 'systemd/logind.conf.d'],
+        'Login',
+    )
+    upower_conf = parse_ini_dirs(ETC_ROOT / 'UPower/UPower.conf', [], 'UPower')
+
+    sleep_hooks_dir = USR_ROOT / 'lib/systemd/system-sleep'
+    sleep_hooks = sorted(p.name for p in sleep_hooks_dir.iterdir() if p.is_file()) if sleep_hooks_dir.is_dir() else []
+
+    pending_kernel_reboot = not (USR_ROOT / 'lib/modules' / hw['kernel']).is_dir() and not DRY_RUN_SYSTEM
+
+    checks: list[dict] = []
+    fixes: list[dict] = []
+    seen_fixes: set[str] = set()
+
+    def add_check(cid: str, cat: str, sev: str, title: str, detail: str, fix: dict | None = None):
+        item = {
+            'id': cid,
+            'category': cat,
+            'severity': sev,
+            'title': title,
+            'detail': detail,
+            'fixId': fix['id'] if fix else '',
+            'fixLabel': fix['label'] if fix else '',
+        }
+        checks.append(item)
+        if fix and fix['id'] not in seen_fixes:
+            seen_fixes.add(fix['id'])
+            fixes.append(fix)
+
+    # 1. Firmware sleep state (S3 vs S0ix)
+    rec = fw['recommendedMemSleep']
+    act = fw['memSleepActive']
+    if not fw['memSleepSupported']:
+        add_check('sleep-mode', 'firmware', 'fail', 'No kernel suspend sleep modes detected',
+                  'Neither s2idle nor deep appears in /sys/power/mem_sleep.')
+    elif act != rec:
+        add_check(
+            'sleep-mode', 'firmware', 'warn',
+            f'Sleep mode is [{act}], recommended [{rec}]',
+            fw['recommendedReason'],
+            {
+                'id': f'set-mem-sleep-{rec}',
+                'label': f'Switch to {rec}',
+                'title': f'Use {rec} sleep mode',
+                'description': fw['recommendedReason'],
+                'command': ['set-mem-sleep', rec],
+            },
+        )
+    else:
+        pmc_note = ''
+        if act == 's2idle':
+            if 'AMD' in hw['cpuVendor'] and not hw['amdPmcLoaded']:
+                pmc_note = ' Warning: amd_pmc driver is not loaded, so S0ix deep residency may fail.'
+            elif 'Intel' in hw['cpuVendor'] and not hw['intelPmcLoaded']:
+                pmc_note = ' Note: intel_pmc_core is not loaded; S0ix residency counters unavailable.'
+        add_check(
+            'sleep-mode', 'firmware', 'warn' if pmc_note else 'pass',
+            f'Suspend mode [{act}] matches platform firmware',
+            fw['recommendedReason'] + pmc_note,
+        )
+
+    # 2. Secure Boot / Kernel Lockdown
+    if fw['lockdown'] != 'none':
+        add_check(
+            'lockdown', 'security', 'fail',
+            f'Kernel lockdown ({fw["lockdown"]}) blocks hibernation',
+            'Linux disables unencrypted hibernation when Secure Boot kernel lockdown is active. '
+            'Disable Secure Boot in UEFI firmware (or configure signed/encrypted swap resume) to enable hibernate.',
+        )
+    else:
+        add_check('lockdown', 'security', 'pass', 'Kernel lockdown is disabled',
+                  'Hibernation is permitted by kernel security policy.')
+
+    # 3. Pending kernel upgrade guard
+    if pending_kernel_reboot:
+        add_check(
+            'kernel-reboot', 'kernel', 'warn',
+            f'Reboot needed before hibernating (running {hw["kernel"]})',
+            f'/usr/lib/modules/{hw["kernel"]} was replaced by a kernel update. '
+            'Hibernation images must be resumed by the exact same kernel version; reboot first.',
+        )
+    else:
+        has_guard = (ETC_ROOT / 'pacman.d/hooks/99-laptop-power-kernel.hook').is_file() or (ETC_ROOT / 'pacman.d/hooks/99-dots-sleep-kernel.hook').is_file()
+        if (ETC_ROOT / 'pacman.d').is_dir() and not has_guard:
+            add_check(
+                'kernel-guard', 'kernel', 'info',
+                'Kernel-upgrade hibernation guard not installed',
+                'On Arch Linux, upgrading the kernel invalidates hibernation until reboot. '
+                'Install the guard hook to automatically fall back to suspend until reboot.',
+                {
+                    'id': 'install-kernel-guard',
+                    'label': 'Install kernel guard',
+                    'title': 'Guard hibernation across kernel updates',
+                    'description': 'Adds a pacman hook that switches lid/sleep to suspend-only after a kernel update until you reboot.',
+                    'command': ['install-kernel-guard'],
+                },
+            )
+        else:
+            add_check('kernel-reboot', 'kernel', 'pass', f'Running kernel {hw["kernel"]} matches installed modules',
+                      'Kernel modules are present on disk for clean hibernation resume.')
+
+    # 4. ZRAM + ZSWAP conflict
+    if mem['hasZram'] and mem['zswapEnabled']:
+        add_check(
+            'zswap-zram-conflict', 'memory', 'fail',
+            'Zswap is enabled on top of ZRAM',
+            'zswap intercepts swapped pages in its own RAM pool before ZRAM or NVMe writeback ever receive them, '
+            'starving ZRAM writeback/recompression and inflating hibernation RAM pressure. Set zswap.enabled=0.',
+            {
+                'id': 'disable-zswap',
+                'label': 'Disable zswap',
+                'title': 'Disable zswap so ZRAM & writeback work cleanly',
+                'description': 'Sets /sys/module/zswap/parameters/enabled=N live and adds zswap.enabled=0 to bootloader config.',
+                'command': ['disable-zswap'],
+            },
+        )
+    elif mem['hasZram']:
+        add_check('zswap-zram-conflict', 'memory', 'pass', 'ZRAM active with zswap disabled',
+                  'Swap pages flow directly to ZRAM (and backing writeback device if configured) without double-caching.')
+
+    # 5. Persistent hibernation swap & headroom
+    if not mem['hasDiskSwap']:
+        rec_gib = max(8, int((mem['memTotalBytes'] / (1024 ** 3)) + 2))
+        add_check(
+            'hibernate-swap', 'storage', 'fail',
+            'No persistent disk swap configured for hibernation',
+            'ZRAM lives in volatile RAM and cannot hold a hibernation image across power-off. '
+            f'Create a dedicated {rec_gib} GiB swapfile (or swap partition) with lower priority than ZRAM.',
+            {
+                'id': 'setup-hibernate-swap',
+                'label': f'Create {rec_gib} GiB swapfile',
+                'title': f'Create {rec_gib} GiB hibernation swapfile & resume params',
+                'description': 'Allocates a zero-filled (or Btrfs nocow) swapfile, configures fstab with low priority, updates bootloader resume=/resume_offset=, and installs ZRAM pre-hibernate evacuation.',
+                'command': ['setup-hibernate-swap', '--size-gib', str(rec_gib)],
+            },
+        )
+    elif not mem['hibernationHeadroomOk']:
+        free_g = mem['diskSwapFreeBytes'] / (1024 ** 3)
+        need_g = mem['hibernationNeededBytes'] / (1024 ** 3)
+        add_check(
+            'hibernate-swap', 'storage', 'warn',
+            f'Disk swap headroom is tight ({free_g:.1f} GiB free vs {need_g:.1f} GiB needed)',
+            'Active RAM plus ZRAM contents exceed free persistent disk swap. Close heavy workloads or enlarge the hibernation swapfile.',
+        )
+    else:
+        disk_g = mem['diskSwapTotalBytes'] / (1024 ** 3)
+        free_g = mem['diskSwapFreeBytes'] / (1024 ** 3)
+        add_check(
+            'hibernate-swap', 'storage', 'pass',
+            f'Persistent hibernation swap ready ({free_g:.1f} / {disk_g:.1f} GiB free)',
+            'Disk swap has enough free capacity for RAM + ZRAM evacuation.',
+        )
+
+    # 6. Bootloader resume= / resume_offset= & initramfs hook
+    if mem['hasDiskSwap']:
+        has_resume_param = bool(mem['resumeParam']) or bool(mem['sysfsResume'] and mem['sysfsResume'] != '0:0')
+        disk_is_file = any(s['type'] == 'file' for s in mem['swaps'] if not s['isZram'])
+        has_offset = bool(mem['resumeOffsetParam']) or (mem['sysfsResumeOffset'] not in ('', '0'))
+        offset_mismatch = (
+            disk_is_file
+            and mem['resumeOffsetParam']
+            and mem['sysfsResumeOffset'] not in ('', '0')
+            and mem['resumeOffsetParam'] != mem['sysfsResumeOffset']
+        )
+        if not has_resume_param or (disk_is_file and not has_offset):
+            add_check(
+                'resume-params', 'boot', 'fail',
+                'Bootloader resume parameters incomplete',
+                f'resume={mem["resumeParam"] or "(missing)"} resume_offset={mem["resumeOffsetParam"] or "(missing)"}. '
+                'Kernel cannot locate the hibernation image on boot without both UUID and physical offset for swapfiles.',
+            )
+        elif mem['initramfsHasResume'] is False:
+            add_check(
+                'resume-params', 'boot', 'fail',
+                f'Initramfs ({mem["initramfsTool"]}) missing resume hook',
+                'Add systemd or resume hook to initramfs and rebuild so the system resumes before mounting root.',
+            )
+        elif offset_mismatch:
+            add_check(
+                'resume-params', 'boot', 'warn',
+                f'Swapfile offset changed (reboot pending: cmdline {mem["resumeOffsetParam"]} vs live {mem["sysfsResumeOffset"]})',
+                f'Live /sys/power/resume_offset is {mem["sysfsResumeOffset"]} while the booted cmdline still has {mem["resumeOffsetParam"]}. Reboot so initramfs resumes from the rebuilt swapfile.',
+            )
+        else:
+            add_check(
+                'resume-params', 'boot', 'pass',
+                f'Resume configured ({mem["bootloader"]} + {mem["initramfsTool"]})',
+                f'resume={mem["resumeParam"] or mem["sysfsResume"]} offset={mem["sysfsResumeOffset"] if mem["sysfsResumeOffset"] not in ("", "0") else (mem["resumeOffsetParam"] or "partition")}',
+            )
+
+    # 7. ZRAM hibernation hook & pre-suspend stall detection
+    if mem['hasZram'] and mem['hasDiskSwap']:
+        has_sleep_hook = any(('vmatlas-hibernate' in h or 'zram-hibernate' in h) for h in sleep_hooks)
+        has_unit_hook = (ETC_ROOT / 'systemd/system/systemd-hibernate.service.d').is_dir() and any(
+            'hibernate' in p.name for p in (ETC_ROOT / 'systemd/system/systemd-hibernate.service.d').glob('*.conf')
+        )
+        sth_pre_stall = False
+        sth_dir = ETC_ROOT / 'systemd/system/systemd-suspend-then-hibernate.service.d'
+        if sth_dir.is_dir():
+            for p in sth_dir.glob('*.conf'):
+                if 'ExecStartPre=' in read_text_quiet(p) and 'hibernate' in read_text_quiet(p):
+                    sth_pre_stall = True
+        if not (has_sleep_hook or has_unit_hook):
+            add_check(
+                'zram-hibernate-hook', 'memory', 'warn',
+                'No pre-hibernate ZRAM evacuation hook installed',
+                'During hibernation the kernel swaps pages to highest-priority swap (ZRAM), keeping them in RAM and risking ENOMEM. '
+                'Install the portable ZRAM pre-hibernate hook so ZRAM evacuates cleanly right before hibernation.',
+                {
+                    'id': 'install-zram-hibernate-hook',
+                    'label': 'Install ZRAM hook',
+                    'title': 'Install ZRAM pre-hibernate evacuation hook',
+                    'description': 'Evacuates ZRAM to disk swap only on actual hibernation (never stalling plain suspend) and restores ZRAM on wake.',
+                    'command': ['install-zram-hibernate-hook'],
+                },
+            )
+        elif sth_pre_stall:
+            add_check(
+                'zram-hibernate-hook', 'memory', 'warn',
+                'ZRAM evacuation runs before suspend-then-hibernate S3 sleep',
+                'ExecStartPre on systemd-suspend-then-hibernate stalls plain lid-close sleep for 25-90s. '
+                'Move evacuation to a system-sleep hook gated on SYSTEMD_SLEEP_ACTION=hibernate.',
+                {
+                    'id': 'install-zram-hibernate-hook',
+                    'label': 'Fix suspend stall',
+                    'title': 'Defer ZRAM evacuation until actual hibernation',
+                    'description': 'Makes lid-close suspend instant (<1s) while still evacuating ZRAM when transitioning to hibernate.',
+                    'command': ['install-zram-hibernate-hook'],
+                },
+            )
+        else:
+            add_check('zram-hibernate-hook', 'memory', 'pass', 'ZRAM pre-hibernate evacuation hook active',
+                      'Plain suspend stays instant while hibernation evacuates ZRAM to disk swap.')
+
+    # 8. AC 30-min wake loop detection
+    hib_on_ac = sleep_conf.get('HibernateOnACPower', 'yes').lower()
+    lid_ac_sys = logind_conf.get('HandleLidSwitchExternalPower', '')
+    lid_bat_sys = logind_conf.get('HandleLidSwitch', '')
+    susp_key_sys = logind_conf.get('HandleSuspendKey', '')
+    uses_sth = 'suspend-then-hibernate' in (lid_ac_sys, lid_bat_sys, susp_key_sys)
+    if power['hasBattery'] and hib_on_ac in ('no', 'false', '0') and uses_sth:
+        add_check(
+            'ac-wake-loop', 'policy', 'warn',
+            'HibernateOnACPower=no can trigger 30-min AC wake-up loops',
+            'When suspend-then-hibernate is active and AC is present (or plugged in while asleep), '
+            'HibernateOnACPower=no causes systemd-sleep to wake every HibernateDelaySec just to re-suspend. '
+            'Use HandleLidSwitchExternalPower=suspend for AC lid close and set HibernateOnACPower=yes.',
+            {
+                'id': 'sync-system-policy',
+                'label': 'Sync sleep policy',
+                'title': 'Sync systemd logind & sleep.conf policy',
+                'description': 'Aligns HandleLidSwitch, HandleLidSwitchExternalPower, MemorySleepMode, HibernateDelaySec, and HibernateOnACPower=yes without AC wake loops.',
+                'command': ['sync-system-policy'],
+            },
+        )
+    else:
+        add_check('ac-wake-loop', 'policy', 'pass', 'No AC suspend-then-hibernate wake loop detected',
+                  f'Lid on battery: {lid_bat_sys or "default"}, lid on AC: {lid_ac_sys or "default"}, HibernateDelaySec={sleep_conf.get("HibernateDelaySec", "default")}, HibernateOnACPower={hib_on_ac}.')
+
+    # 9. Hardware driver quirks (MediaTek MT7921, NVIDIA, AMDGPU, NVMe)
+    if any(w in ('mt7921e', 'mt7925e') for w in hw['wifiDrivers']):
+        has_mt_service = (ETC_ROOT / 'systemd/system/systemd-suspend.service.d').is_dir() and any(
+            'mt792' in p.name for p in (ETC_ROOT / 'systemd/system/systemd-suspend.service.d').glob('*.conf')
+        )
+        has_mt_hook = any('mt7921' in h or 'mt792' in h for h in sleep_hooks)
+        if not (has_mt_service or has_mt_hook):
+            add_check(
+                'wifi-mt7921', 'drivers', 'warn',
+                'MediaTek MT7921/MT7925 Wi-Fi lacks pre-sleep unbind hook',
+                'MT7921e adapters frequently hit firmware timeout (-110) after S3/S4 resume unless cleanly unbound before sleep and rebound after wake.',
+                {
+                    'id': 'install-mt7921-hook',
+                    'label': 'Install Wi-Fi hook',
+                    'title': 'Install MediaTek MT7921/MT7925 sleep recovery hook',
+                    'description': 'Unbinds MediaTek PCI Wi-Fi once before sleep (ExecStartPre) and rebinds once after full resume (ExecStopPost), avoiding S3->S4 rebind churn and -110 timeouts.',
+                    'command': ['install-mt7921-hook'],
+                },
+            )
+        elif has_mt_service:
+            add_check('wifi-mt7921', 'drivers', 'pass', 'MediaTek MT7921 service-level sleep hook active',
+                      'Wi-Fi PCI driver detaches once before sleep and rebinds once after full resume (no S3->S4 churn).')
+        else:
+            add_check(
+                'wifi-mt7921', 'drivers', 'info',
+                'MediaTek MT7921 uses legacy system-sleep hook',
+                'Works for plain suspend, but rebinds/unbinds Wi-Fi between S3 wake and S4 entry during suspend-then-hibernate. Upgrade to service-level ExecStartPre/ExecStopPost drop-ins.',
+                {
+                    'id': 'install-mt7921-hook',
+                    'label': 'Upgrade Wi-Fi hook',
+                    'title': 'Upgrade MT7921 hook to service-level ExecStartPre/ExecStopPost',
+                    'description': 'Prevents redundant Wi-Fi rebind/unbind churn during suspend-then-hibernate transitions while keeping early S3 wake Wi-Fi working.',
+                    'command': ['install-mt7921-hook'],
+                },
+            )
+
+    if 'nvidia' in hw['gpuDrivers']:
+        nv_params = read_text_quiet(PROC_ROOT / 'driver/nvidia/params')
+        preserve = 'PreserveVideoMemoryAllocations: 1' in nv_params
+        if not preserve:
+            add_check(
+                'gpu-nvidia', 'drivers', 'warn',
+                'NVIDIA PreserveVideoMemoryAllocations is not enabled',
+                'Wayland sessions on NVIDIA require NVreg_PreserveVideoMemoryAllocations=1 plus nvidia-suspend/hibernate/resume services for reliable sleep.',
+            )
+        else:
+            add_check('gpu-nvidia', 'drivers', 'pass', 'NVIDIA VRAM preservation enabled',
+                      'NVreg_PreserveVideoMemoryAllocations=1 is active.')
+
+    if 'amdgpu' in hw['gpuDrivers']:
+        cur_amd = [i for i in hist.get('currentBootIssues', []) if 'AMDGPU' in i]
+        prev_amd = [i for i in hist.get('previousBootIssues', []) if 'AMDGPU' in i]
+        if cur_amd:
+            add_check(
+                'gpu-amdgpu', 'drivers', 'warn',
+                'AMDGPU driver present (PM/reset errors in current boot)',
+                cur_amd[0],
+            )
+        elif prev_amd:
+            add_check(
+                'gpu-amdgpu', 'drivers', 'info',
+                'AMDGPU driver present (historical PM/reset error in older boot)',
+                prev_amd[0],
+            )
+        else:
+            add_check(
+                'gpu-amdgpu', 'drivers', 'pass',
+                'AMDGPU driver present',
+                'No AMDGPU suspend/hibernate errors detected in recent boots.',
+            )
+
+    # 10. Recent sleep/hibernate failures in journal
+    cur_issues = hist.get('currentBootIssues', [])
+    prev_issues = hist.get('previousBootIssues', [])
+    if cur_issues:
+        add_check(
+            'recent-failures', 'history', 'warn',
+            f'{len(cur_issues)} sleep/hibernate issue(s) in current boot',
+            ' · '.join(cur_issues[:3]),
+        )
+    elif prev_issues:
+        add_check(
+            'recent-failures', 'history', 'info',
+            f'Current boot clean ({len(prev_issues)} historical issue(s) in older boots)',
+            ' · '.join(prev_issues[:3]),
+        )
+    else:
+        add_check('recent-failures', 'history', 'pass', 'No recent sleep or hibernation failures in journal',
+                  'Recent boot logs show no failed sleep or missing hibernation images.')
+
+    # Always offer "Sync system policy" as a handy repair when policy differs or user wants OS-wide alignment
+    if 'sync-system-policy' not in seen_fixes:
+        fixes.append({
+            'id': 'sync-system-policy',
+            'label': 'Sync system policy',
+            'title': 'Sync systemd logind & sleep.conf with your preferences',
+            'description': 'Writes clean drop-ins under /etc/systemd/sleep.conf.d and logind.conf.d matching your chosen sleep mode, lid actions, and hibernate delay.',
+            'command': ['sync-system-policy'],
+        })
+
+    fails = sum(1 for c in checks if c['severity'] == 'fail')
+    warns = sum(1 for c in checks if c['severity'] == 'warn')
+    score = max(0, 100 - fails * 25 - warns * 10)
+    verdict = 'broken' if fails > 0 else ('degraded' if warns > 0 else 'ready')
+    summary = (
+        f'{fails} blocking issue(s), {warns} warning(s)' if fails
+        else (f'Working with {warns} recommendation(s)' if warns else 'Sleep & hibernation stack looks healthy')
+    )
+
+    return {
+        'generatedAt': datetime.datetime.now().isoformat(timespec='seconds'),
+        'score': score,
+        'verdict': verdict,
+        'summary': summary,
+        'hardware': hw,
+        'firmware': fw,
+        'capabilities': caps,
+        'memory': mem,
+        'policy': {
+            'user': policy,
+            'sleepConf': sleep_conf,
+            'logindConf': logind_conf,
+            'upowerConf': upower_conf,
+            'systemSleepHooks': sleep_hooks,
+            'pendingKernelReboot': pending_kernel_reboot,
+        },
+        'checks': checks,
+        'fixes': fixes,
+        'wakeups': wake,
+        'history': hist,
+    }
+
+
+def format_doctor_text(report: dict) -> str:
+    hw = report['hardware']
+    fw = report['firmware']
+    mem = report['memory']
+    caps = report['capabilities']
+    lines = [
+        f'# Sleep & Hibernation Doctor — {report["verdict"].upper()} ({report["score"]}/100)',
+        f'Generated: {report["generatedAt"]}',
+        f'Host: {hw["vendor"]} {hw["model"]} ({hw["chassis"]}) · BIOS {hw["biosVersion"]} ({hw["biosDate"]})',
+        f'CPU: {hw["cpuModel"] or hw["cpuVendor"]} · Kernel: {hw["kernel"]}',
+        f'GPUs: {", ".join(hw["gpuDrivers"]) or "none"} · Wi-Fi: {", ".join(hw["wifiDrivers"]) or "none"}',
+        f'Sleep modes: mem_sleep={fw["memSleepActive"]} (supported: {", ".join(fw["memSleepSupported"])}, recommended: {fw["recommendedMemSleep"]})',
+        f'Capabilities: suspend={caps["canSuspend"]} hibernate={caps["canHibernate"]} suspend-then-hibernate={caps["canSuspendThenHibernate"]}',
+        f'Memory: RAM={mem["memTotalBytes"]/1073741824:.1f} GiB · zswap={"ON" if mem["zswapEnabled"] else "off"} · disk swap={mem["diskSwapTotalBytes"]/1073741824:.1f} GiB',
+        '',
+        '## Checks',
+    ]
+    icon = {'pass': 'PASS', 'warn': 'WARN', 'fail': 'FAIL', 'info': 'INFO'}
+    for c in report['checks']:
+        lines.append(f'- [{icon.get(c["severity"], "INFO")}] {c["title"]}: {c["detail"]}')
+    if report['wakeups']['wakeupDevices']:
+        lines.append('')
+        lines.append('## Enabled ACPI Wakeup Devices')
+        for w in report['wakeups']['wakeupDevices']:
+            if w['enabled']:
+                flag = ' (spurious wake risk)' if w['spuriousRisk'] else ''
+                lines.append(f'- {w["device"]} ({w["sState"]}): {w["description"]}{flag}')
+    if report['history']['events']:
+        lines.append('')
+        lines.append('## Recent Sleep Study')
+        for e in report['history']['events'][:10]:
+            lines.append(f'- [{e["outcome"].upper()}] {e["timestamp"]} · {e["operation"]} · {e["note"]}')
+    return '\n'.join(lines) + '\n'
 
 
 def parse_bool_flag(value: str) -> bool:
@@ -354,15 +1444,34 @@ def main() -> int:
     sub.add_parser('toggle')
     sub.add_parser('lock')
 
+    doc_p = sub.add_parser('doctor')
+    doc_p.add_argument('--json', action='store_true', dest='as_json')
+
+    wake_p = sub.add_parser('wakeups')
+    wake_p.add_argument('--json', action='store_true', dest='as_json')
+
+    hist_p = sub.add_parser('history')
+    hist_p.add_argument('--json', action='store_true', dest='as_json')
+
+    rep_p = sub.add_parser('report')
+    rep_p.add_argument('--output', type=Path)
+
     set_p = sub.add_parser('set')
     set_p.add_argument('--keep-awake', dest='keep_awake')
     set_p.add_argument('--ac', type=int, choices=ALLOWED_TIMEOUTS)
     set_p.add_argument('--battery', type=int, choices=ALLOWED_TIMEOUTS)
     set_p.add_argument('--lid-ac', dest='lid_ac', choices=ALLOWED_LID_ACTIONS)
     set_p.add_argument('--lid-battery', dest='lid_battery', choices=ALLOWED_LID_ACTIONS)
+    set_p.add_argument('--ac-action', dest='ac_action', choices=ALLOWED_SLEEP_ACTIONS)
+    set_p.add_argument('--battery-action', dest='battery_action', choices=ALLOWED_SLEEP_ACTIONS)
+    set_p.add_argument('--hibernate-delay', dest='hibernate_delay', type=int, choices=ALLOWED_HIBERNATE_DELAYS)
+    set_p.add_argument('--critical-action', dest='critical_action', choices=ALLOWED_CRITICAL_ACTIONS)
 
     act_p = sub.add_parser('action')
-    act_p.add_argument('kind', choices=('lock', 'dpms-off', 'sleep'))
+    act_p.add_argument(
+        'kind',
+        choices=('lock', 'dpms-off', 'sleep', 'critical', 'suspend', 'hibernate', 'suspend-then-hibernate', 'hybrid-sleep'),
+    )
 
     args = parser.parse_args()
 
@@ -373,6 +1482,36 @@ def main() -> int:
         return run_lock_screen()
     if args.cmd == 'action':
         return run_action(args.kind)
+    if args.cmd == 'doctor':
+        rep = run_doctor()
+        if args.as_json:
+            print(json.dumps(rep, ensure_ascii=False))
+        else:
+            print(format_doctor_text(rep), end='')
+        return 0
+    if args.cmd == 'wakeups':
+        data = list_wakeups()
+        if args.as_json:
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            for w in data['wakeupDevices']:
+                print(f'{w["device"]:6s} {w["sState"]:4s} {"enabled" if w["enabled"] else "disabled":8s}  {w["description"]}')
+        return 0
+    if args.cmd == 'history':
+        data = read_sleep_history()
+        if args.as_json:
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            for e in data['events']:
+                print(f'{e["timestamp"]} [{e["outcome"]:7s}] {e["operation"]:22s} {e["note"]}')
+        return 0
+    if args.cmd == 'report':
+        rep = run_doctor()
+        text = format_doctor_text(rep)
+        out = args.output or (Path.home() / f'sleep-doctor-report-{datetime.datetime.now().strftime("%Y%m%d-%H%M%S")}.md')
+        atomic_write(out, text)
+        print(json.dumps({'path': str(out), 'verdict': rep['verdict'], 'score': rep['score']}, ensure_ascii=False))
+        return 0
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with contextlib.ExitStack() as stack:
@@ -394,6 +1533,14 @@ def main() -> int:
                 policy['lidOnAc'] = args.lid_ac
             if args.lid_battery is not None:
                 policy['lidOnBattery'] = args.lid_battery
+            if args.ac_action is not None:
+                policy['acSleepAction'] = args.ac_action
+            if args.battery_action is not None:
+                policy['batterySleepAction'] = args.battery_action
+            if args.hibernate_delay is not None:
+                policy['hibernateDelayMinutes'] = args.hibernate_delay
+            if args.critical_action is not None:
+                policy['criticalBatteryAction'] = args.critical_action
             save_policy(policy)
         elif args.cmd in ('apply', 'sync'):
             if not STATE_FILE.exists():

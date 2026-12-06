@@ -1,147 +1,167 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Hyprland
+import Quickshell.Wayland
 import qs
 import qs.services
 import qs.modules.common
-import qs.modules.common.widgets
-import QtQuick
-import QtQuick.Controls
-import QtQuick.Effects
-import QtQuick.Layouts
-import Quickshell.Io
-import Quickshell
-import Quickshell.Widgets
-import Quickshell.Wayland
-import Quickshell.Hyprland
+import "root:/modules/common/functions/WorkspaceIdentity.js" as WorkspaceIdentity
 
-Scope { // Scope
+Scope {
     id: root
-    property bool pinned: Config.options?.dock.pinnedOnStartup ?? false
+
+    // Only the main shell owns the collector. Reuse CryoD's existing publication
+    // notifications so a settings window never starts focus discovery.
+    readonly property bool collectUsage: Config.ready && !GlobalStates.screenLocked && Config.options.dock.enable && Config.options.dock.usageSuggestions
+        && Config.options.cryod.enabled && CryoDSession.wanted
+    Process {
+        id: collector
+        command: [Quickshell.env("HOME") + "/.local/bin/cryod-dock-usage", "collect"]
+        running: root.collectUsage
+        stdinEnabled: true
+        onStarted: write("sample\n")
+    }
+    Connections {
+        target: root.collectUsage ? CryoDSession : null
+        function onFocusFileLoaded() {
+            if (collector.running) collector.write("sample\n");
+        }
+    }
+
+    readonly property bool solitaryRequested: outputs.instances.some(d => d.available && d.fullscreen && d.policy === "solitary")
+    onSolitaryRequestedChanged: if (solitaryRequested) settledMonitors.restart(); else settledMonitors.stop()
+    Timer {
+        id: settledMonitors
+        interval: 420
+        onTriggered: if (root.solitaryRequested) Hyprland.refreshMonitors()
+    }
+    Connections {
+        target: root.solitaryRequested ? Hyprland : null
+        function onRawEvent(event) {
+            if (["openlayer", "closelayer", "fullscreen", "activewindowv2"].includes(event.name))
+                settledMonitors.restart();
+        }
+    }
+
+    function instance(output) {
+        const name = output || Hyprland.focusedMonitor?.name;
+        return outputs.instances.find(instance => instance.output === name);
+    }
+    IpcHandler {
+        target: "dock"
+        function status(): string {
+            return JSON.stringify(outputs.instances.map(d => ({
+                output: d.output, edge: d.edge, alignment: d.alignment, pinned: d.pinned, temporary: d.temporary,
+                fullscreen: d.fullscreen, policy: d.policy, visible: !!d.panel?.visible,
+                revealed: !!d.panel?.reveal, barEdge: d.barEdge, sharedZone: d.sharedZone
+            })));
+        }
+        function peek(output: string, seconds: int): bool {
+            return root.instance(output)?.peek(seconds) ?? false;
+        }
+        function togglePin(output: string): bool {
+            const instance = root.instance(output);
+            if (!instance || !instance.available) return false;
+            instance.togglePin();
+            return true;
+        }
+    }
 
     Variants {
-        // For each monitor
+        id: outputs
         model: Quickshell.screens
 
-        PanelWindow {
-            id: dockRoot
-            // Window
-            required property var modelData
-            property bool fullscreen: HyprlandData.monitorHasFullscreen(modelData?.name ?? "")
-            screen: modelData
-            visible: !GlobalStates.screenLocked && !fullscreen
+        Scope {
+            id: display
+            required property ShellScreen modelData
+            readonly property alias panel: panelLoader.item
+            readonly property string output: modelData?.name ?? ""
+            readonly property var prefs: DockPlacement.overrideFor(output)
+            readonly property string edge: DockPlacement.edgeFor(output)
+            readonly property bool vertical: edge === "left" || edge === "right"
+            readonly property string alignment: prefs.alignment || Config.options.dock.alignment
+            readonly property int thickness: Math.round(Math.max(32, Math.min(96, prefs.size || Config.options.dock.height)))
+            readonly property int gap: DockPlacement.gap
+            readonly property string policy: prefs.fullscreen || Config.options.dock.fullscreenPolicy
+            readonly property bool savedPin: prefs.visibility ? prefs.visibility === "pinned" : Config.options.dock.pinnedOnStartup
+            property var pinOverride: null
+            readonly property bool pinned: pinOverride ?? savedPin
+            readonly property bool hover: prefs.visibility === "hover" || Config.options.dock.hoverToReveal
+            readonly property var monitor: HyprlandData.monitors.find(mon => mon.name === output)
+            readonly property bool fullscreen: HyprlandData.monitorHasFullscreen(output)
+            readonly property bool available: !!output && !!monitor && !GlobalStates.screenLocked && edge !== "hidden"
+            readonly property bool temporary: peekTimer.running
+            readonly property bool mapped: available && (temporary || !fullscreen ||
+                (policy !== "hide" && (policy !== "solitary" || !DockPlacement.isSolitary(monitor))))
+            readonly property bool forceVisible: temporary || (fullscreen && policy === "show")
+                || (pinned && !(fullscreen && policy === "hover"))
+            readonly property bool canHover: fullscreen && policy === "hover" || hover
+            readonly property bool emptyWorkspace: !fullscreen && !!monitor && !HyprlandData.windowList.some(win =>
+                win.monitor === monitor.id && win.mapped !== false && !win.hidden && WorkspaceIdentity.visibleOnMonitor(win, monitor))
+            readonly property string barEdge: GlobalStates.barOpen && (!fullscreen ||
+                (GlobalStates.superDown && Config.options.bar.autoHide.showWhenPressingSuper.enable))
+                ? BarPlacement.edgeFor(output) : "hidden"
+            readonly property int barDepth: DockPlacement.barDepth(barEdge)
+            readonly property bool sharedEdge: edge === barEdge
+            readonly property bool reserve: mapped && pinned && !fullscreen
+            readonly property int reservedDepth: thickness + gap * 2
+            readonly property int sharedZone: reserve && sharedEdge ? barDepth + reservedDepth : 0
+            // When the dock owns a different edge, a non-reserving bar still
+            // spans the physical output, including its auto-hide trigger.
+            readonly property int barZone: reserve && !sharedEdge && barEdge !== "hidden" ? -1 : sharedZone
+            property string reservationOwner: ""
+            onBarZoneChanged: syncReservation()
+            onOutputChanged: syncReservation()
+            function syncReservation() {
+                if (reservationOwner && reservationOwner !== output) DockPlacement.setBarZone(reservationOwner, 0);
+                reservationOwner = output;
+                DockPlacement.setBarZone(output, barZone);
+            }
+            Component.onDestruction: DockPlacement.setBarZone(reservationOwner, 0)
+            readonly property string visibilityChoice: prefs.visibility || ""
+            onVisibilityChoiceChanged: pinOverride = null
+            onSavedPinChanged: pinOverride = null
+            onAvailableChanged: if (!available) peekTimer.stop()
 
-            property bool reveal: root.pinned || (Config.options?.dock.hoverToReveal && dockMouseArea.containsMouse) || dockApps.requestDockShow || (!ToplevelManager.activeToplevel?.activated)
+            function peek(seconds) {
+                if (!available) return false;
+                if (seconds <= 0) peekTimer.stop();
+                else {
+                    peekTimer.interval = Math.min(3600, seconds) * 1000;
+                    peekTimer.restart();
+                }
+                return true;
+            }
+            function togglePin() { pinOverride = !pinned; }
 
-            anchors {
-                bottom: true
-                left: true
-                right: true
+            Timer { id: peekTimer }
+
+            LazyLoader {
+                id: panelLoader
+                active: display.mapped
+                component: DockSurface { placement: display }
             }
 
-            exclusiveZone: root.pinned ? implicitHeight - (Appearance.sizes.hyprlandGapsOut) - (Appearance.sizes.elevationMargin - Appearance.sizes.hyprlandGapsOut) : 0
-
-            implicitWidth: dockBackground.implicitWidth
-            WlrLayershell.namespace: "quickshell:dock"
-            color: "transparent"
-
-            implicitHeight: (Config.options?.dock.height ?? 70) + Appearance.sizes.elevationMargin + Appearance.sizes.hyprlandGapsOut
-
-            mask: Region {
-                item: dockMouseArea
-            }
-
-            MouseArea {
-                id: dockMouseArea
-                height: parent.height
-                anchors {
-                    top: parent.top
-                    topMargin: dockRoot.reveal ? 0 : Config.options?.dock.hoverToReveal ? (dockRoot.implicitHeight - Config.options.dock.hoverRegionHeight) : (dockRoot.implicitHeight + 1)
-                    horizontalCenter: parent.horizontalCenter
-                }
-                implicitWidth: dockHoverRegion.implicitWidth + Appearance.sizes.elevationMargin * 2
-                hoverEnabled: true
-
-                Behavior on anchors.topMargin {
-                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                }
-
-                Item {
-                    id: dockHoverRegion
-                    anchors.fill: parent
-                    implicitWidth: dockBackground.implicitWidth
-
-                    Item { // Wrapper for the dock background
-                        id: dockBackground
-                        anchors {
-                            top: parent.top
-                            bottom: parent.bottom
-                            horizontalCenter: parent.horizontalCenter
-                        }
-
-                        implicitWidth: dockRow.implicitWidth + 5 * 2
-                        height: parent.height - Appearance.sizes.elevationMargin - Appearance.sizes.hyprlandGapsOut
-
-                        StyledRectangularShadow {
-                            target: dockVisualBackground
-                        }
-                        Rectangle { // The real rectangle that is visible
-                            id: dockVisualBackground
-                            property real margin: Appearance.sizes.elevationMargin
-                            anchors.fill: parent
-                            anchors.topMargin: Appearance.sizes.elevationMargin
-                            anchors.bottomMargin: Appearance.sizes.hyprlandGapsOut
-                            color: Appearance.colors.colLayer0
-                            border.width: 1
-                            border.color: Appearance.colors.colLayer0Border
-                            radius: Appearance.rounding.large
-                        }
-
-                        RowLayout {
-                            id: dockRow
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            spacing: 3
-                            property real padding: 5
-
-                            VerticalButtonGroup {
-                                Layout.topMargin: Appearance.sizes.hyprlandGapsOut // why does this work
-                                GroupButton {
-                                    // Pin button
-                                    baseWidth: 35
-                                    baseHeight: 35
-                                    clickedWidth: baseWidth
-                                    clickedHeight: baseHeight + 20
-                                    buttonRadius: Appearance.rounding.normal
-                                    toggled: root.pinned
-                                    onClicked: root.pinned = !root.pinned
-                                    contentItem: MaterialSymbol {
-                                        text: "keep"
-                                        horizontalAlignment: Text.AlignHCenter
-                                        iconSize: Appearance.font.pixelSize.larger
-                                        color: root.pinned ? Appearance.m3colors.m3onPrimary : Appearance.colors.colOnLayer0
-                                    }
-                                }
-                            }
-                            DockSeparator {}
-                            DockApps {
-                                id: dockApps
-                                buttonPadding: dockRow.padding
-                            }
-                            DockSeparator {}
-                            DockButton {
-                                Layout.fillHeight: true
-                                onClicked: GlobalStates.overviewOpen = !GlobalStates.overviewOpen
-                                topInset: Appearance.sizes.hyprlandGapsOut + dockRow.padding
-                                bottomInset: Appearance.sizes.hyprlandGapsOut + dockRow.padding
-                                contentItem: MaterialSymbol {
-                                    anchors.fill: parent
-                                    horizontalAlignment: Text.AlignHCenter
-                                    font.pixelSize: parent.width / 2
-                                    text: "apps"
-                                    color: Appearance.colors.colOnLayer0
-                                }
-                            }
-                        }
-                    }
+            // A pinned dock reserves a single edge. A co-located bar owns the
+            // combined zone, so an auto-hiding bar keeps its physical edge.
+            LazyLoader {
+                active: display.reserve && !display.sharedEdge
+                component: PanelWindow {
+                    screen: display.modelData
+                    anchors.left: display.edge === "left"
+                    anchors.right: display.edge === "right"
+                    anchors.top: display.edge === "top"
+                    anchors.bottom: display.edge === "bottom"
+                    implicitWidth: 1
+                    implicitHeight: 1
+                    exclusiveZone: display.reservedDepth
+                    WlrLayershell.namespace: "quickshell:dock-reserve"
+                    WlrLayershell.layer: WlrLayer.Overlay
+                    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+                    color: "transparent"
+                    mask: Region {}
                 }
             }
         }

@@ -1,11 +1,14 @@
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
+import Quickshell
 import QtQuick.Layouts
 import Quickshell.Widgets
 
 Item {
     id: root
+    readonly property string edge: BarPlacement.anchorFor(root.QsWindow.window?.screen ?? null)
+    readonly property bool onBottom: edge === "bottom" || edge === "right"
     property alias glassSurface: valueIndicator
     required property real value
     required property string icon
@@ -32,10 +35,10 @@ Item {
             margins: Appearance.sizes.elevationMargin
         }
         radius: 26
-        topLeftRadius: !Config.options.bar.bottom ? 12 : 26
-        topRightRadius: !Config.options.bar.bottom ? 12 : 26
-        bottomLeftRadius: Config.options.bar.bottom ? 12 : 26
-        bottomRightRadius: Config.options.bar.bottom ? 12 : 26
+        topLeftRadius: !root.onBottom ? 12 : 26
+        topRightRadius: !root.onBottom ? 12 : 26
+        bottomLeftRadius: root.onBottom ? 12 : 26
+        bottomRightRadius: root.onBottom ? 12 : 26
 
         implicitWidth: valueRow.implicitWidth
         implicitHeight: valueRow.implicitHeight

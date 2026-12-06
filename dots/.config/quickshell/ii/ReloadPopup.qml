@@ -7,8 +7,18 @@ import qs.services
 
 Scope {
 	id: root
-	property bool failed;
-	property string errorString;
+	property bool failed: false
+	property string errorString: ""
+
+	function showPopup() {
+		if (HyprlandData.anyMonitorHasFullscreen())
+			return;
+		if (popupLoader.active && popupLoader.item) {
+			popupLoader.item.restartCountdown();
+		} else {
+			popupLoader.active = true;
+		}
+	}
 
 	// Connect to the Quickshell global to listen for the reload signals.
 	Connections {
@@ -16,27 +26,38 @@ Scope {
 
 		function onReloadCompleted() {
 			root.failed = false;
-			if (!HyprlandData.anyMonitorHasFullscreen())
-				popupLoader.loading = true;
+			root.errorString = "";
+			root.showPopup();
 		}
 
 		function onReloadFailed(error: string) {
-			// Close any existing popup before making a new one.
-			popupLoader.active = false;
-
 			root.failed = true;
 			root.errorString = error;
-			if (!HyprlandData.anyMonitorHasFullscreen())
-				popupLoader.loading = true;
+			root.showPopup();
 		}
 	}
 
-	// Keep the popup in a loader because it isn't needed most of the time
-	LazyLoader {
+	// Use synchronous Loader (not async LazyLoader) so a back-to-back reload
+	// cannot destroy the QML engine mid-incubation and orphan the PanelWindow
+	// layer surface forever.
+	Loader {
 		id: popupLoader
+		active: false
+		asynchronous: false
 
-		PanelWindow {
+		sourceComponent: PanelWindow {
 			id: popup
+
+			function restartCountdown() {
+				autoHideTimer.restart();
+				Qt.callLater(() => {
+					if (!popupLoader.active)
+						return;
+					anim.stop();
+					bar.width = Math.max(0, rect.width - bar.anchors.margins * 2);
+					anim.start();
+				});
+			}
 
 			exclusiveZone: 0
 			anchors.top: true
@@ -50,10 +71,21 @@ Scope {
 			// color blending is a bit odd as detailed in the type reference.
 			color: "transparent"
 
+			// Guaranteed fallback timer so the popup can never stay stuck if
+			// PropertyAnimation starts before layout width settles or is raced by
+			// back-to-back reloads.
+			Timer {
+				id: autoHideTimer
+				interval: (root.failed ? 10000 : 1000) + 250
+				repeat: false
+				running: !mouseArea.containsMouse
+				onTriggered: popupLoader.active = false
+			}
+
 			Rectangle {
 				id: rect
 				anchors.centerIn: parent
-				color: failed ?  "#ffe99195" : "#ffD1E8D5"
+				color: root.failed ? "#ffe99195" : "#ffD1E8D5"
 
 				implicitHeight: layout.implicitHeight + 30
 				implicitWidth: layout.implicitWidth + 30
@@ -71,6 +103,13 @@ Scope {
 					// makes the mouse area track mouse hovering, so the hide animation
 					// can be paused when hovering.
 					hoverEnabled: true
+					onContainsMouseChanged: {
+						if (containsMouse) {
+							autoHideTimer.stop();
+						} else if (popupLoader.active) {
+							autoHideTimer.restart();
+						}
+					}
 				}
 
 				ColumnLayout {
@@ -87,7 +126,7 @@ Scope {
 						font.family: "Google Sans Flex"
 						font.pointSize: 14
 						text: root.failed ? "Quickshell: Reload failed" : "Quickshell reloaded"
-						color: failed ? "#ff93000A" : "#ff0C1F13"
+						color: root.failed ? "#ff93000A" : "#ff0C1F13"
 					}
 
 					Text {
@@ -95,7 +134,7 @@ Scope {
 						font.family: "JetBrains Mono NF"
 						font.pointSize: 11
 						text: root.errorString
-						color: failed ? "#ff93000A" : "#ff0C1F13"
+						color: root.failed ? "#ff93000A" : "#ff0C1F13"
 						// When visible is false, it also takes up no space.
 						visible: root.errorString != ""
 					}
@@ -106,7 +145,7 @@ Scope {
 				Rectangle {
 					z: 2
 					id: bar
-					color: failed ? "#ff93000A" : "#ff0C1F13"
+					color: root.failed ? "#ff93000A" : "#ff0C1F13"
 					anchors.bottom: parent.bottom
 					anchors.left: parent.left
 					anchors.margins: 10
@@ -117,9 +156,9 @@ Scope {
 						id: anim
 						target: bar
 						property: "width"
-						from: rect.width - bar.anchors.margins * 2
+						from: Math.max(0, rect.width - bar.anchors.margins * 2)
 						to: 0
-						duration: failed ? 10000 : 1000
+						duration: root.failed ? 10000 : 1000
 						onFinished: popupLoader.active = false
 
 						// Pause the animation when the mouse is hovering over the popup,
@@ -132,32 +171,28 @@ Scope {
 				Rectangle {
 					z: 1
 					id: bar_bg
-					color: failed ? "#30af1b25" : "#4027643e"
+					color: root.failed ? "#30af1b25" : "#4027643e"
 					anchors.bottom: parent.bottom
 					anchors.left: parent.left
 					anchors.margins: 10
 					height: 5
 					radius: 9999
-					width: rect.width - bar.anchors.margins * 2
+					width: Math.max(0, rect.width - bar.anchors.margins * 2)
 				}
 
-				// We could set `running: true` inside the animation, but the width of the
-				// rectangle might not be calculated yet, due to the layout.
-				// In the `Component.onCompleted` event handler, all of the component's
-				// properties and children have been initialized.
-				Component.onCompleted: anim.start()
+				Component.onCompleted: popup.restartCountdown()
 			}
 
 			DropShadow {
 				id: shadow
-                anchors.fill: rect
-                horizontalOffset: 0
-                verticalOffset: 2
-                radius: 6
-                samples: radius * 2 + 1 // Ideally should be 2 * radius + 1, see qt docs
-                color: "#44000000"
-                source: rect
-            }
+				anchors.fill: rect
+				horizontalOffset: 0
+				verticalOffset: 2
+				radius: 6
+				samples: radius * 2 + 1 // Ideally should be 2 * radius + 1, see qt docs
+				color: "#44000000"
+				source: rect
+			}
 		}
 	}
 }

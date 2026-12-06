@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Sync illogical-impulse theme, wallpaper, sessions, and monitor layout to /var/cache/ii-greeter."""
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+CACHE_DIR = Path("/var/cache/ii-greeter")
+HOME = Path.home()
+II_CONFIG = HOME / ".config/illogical-impulse/config.json"
+GREETER_PREFS = HOME / ".config/illogical-impulse/greeter.json"
+COLORS_JSON = HOME / ".local/state/quickshell/user/generated/colors.json"
+MONITORS_LUA = HOME / ".config/hypr/monitors.lua"
+GENERAL_CUSTOM_LUA = HOME / ".config/hypr/custom/general.lua"
+
+DEFAULT_PREFS: dict[str, Any] = {
+    "autoSync": True,
+    "primaryMonitor": "",
+    "primaryMonitorMatch": "",
+    "blurEnabled": True,
+    "blurAmount": 0.72,
+    "wallpaperZoom": 1.08,
+    "use24Hour": True,
+    "showSeconds": False,
+    "showGreeting": True,
+    "expressiveShapes": True,
+    "showSecondaryClock": True,
+    "syncWallpaper": True,
+    "customWallpaper": "",
+    "showAllUsers": False,
+    "hiddenUsers": [],
+}
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def atomic_write_text(dst: Path, content: str, mode: int = 0o644) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    tmp.replace(dst)
+
+
+def copy_if_changed(src: Path, dst: Path, mode: int = 0o644) -> bool:
+    if not src.is_file():
+        return False
+    data = src.read_bytes()
+    h_src = hashlib.sha256(data).hexdigest()
+    if dst.is_file():
+        try:
+            if hashlib.sha256(dst.read_bytes()).hexdigest() == h_src:
+                os.chmod(dst, mode)
+                return False
+        except OSError:
+            pass
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    os.chmod(tmp, mode)
+    tmp.replace(dst)
+    return True
+
+
+def load_prefs() -> dict[str, Any]:
+    prefs = dict(DEFAULT_PREFS)
+    prefs.update(load_json(GREETER_PREFS))
+    return prefs
+
+
+def save_prefs(prefs: dict[str, Any]) -> None:
+    GREETER_PREFS.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(GREETER_PREFS, json.dumps(prefs, indent=2) + "\n", mode=0o644)
+
+
+def discover_sessions() -> list[dict[str, Any]]:
+    sessions: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    startx_bin = shutil.which("startx")
+    sources = [
+        (Path("/usr/share/wayland-sessions"), "wayland"),
+        (Path("/usr/local/share/wayland-sessions"), "wayland"),
+        (Path("/usr/share/xsessions"), "x11"),
+    ]
+    for directory, stype in sources:
+        if not directory.is_dir():
+            continue
+        if stype == "x11" and not startx_bin:
+            continue
+        for desktop_file in sorted(directory.glob("*.desktop")):
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(desktop_file, encoding="utf-8")
+            except Exception:
+                continue
+            if "Desktop Entry" not in cp:
+                continue
+            ent = cp["Desktop Entry"]
+            if ent.get("Hidden", "").lower() == "true" or ent.get("NoDisplay", "").lower() == "true":
+                continue
+            try_exec = ent.get("TryExec", "").strip()
+            if try_exec and not shutil.which(try_exec):
+                continue
+            name = ent.get("Name", "").strip()
+            exec_raw = ent.get("Exec", "").strip()
+            if not name or not exec_raw:
+                continue
+            try:
+                cmd = [tok for tok in shlex.split(exec_raw) if not re.fullmatch(r"%[a-zA-Z]", tok)]
+            except ValueError:
+                continue
+            if not cmd or not shutil.which(cmd[0]):
+                continue
+            if stype == "x11" and startx_bin:
+                cmd = [startx_bin, *cmd]
+            sid = desktop_file.stem
+            if sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            desktop = ent.get("DesktopNames", "").split(";")[0].strip() or name
+            sessions.append({
+                "id": sid,
+                "name": name,
+                "cmd": cmd,
+                "desktop": desktop,
+                "type": stype,
+            })
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, str]:
+        sid = item["id"].lower()
+        if sid == "hyprland":
+            return (0, sid)
+        if sid.startswith("hyprland"):
+            return (1, sid)
+        if item["type"] == "wayland":
+            return (2, item["name"].lower())
+        return (3, item["name"].lower())
+
+    sessions.sort(key=sort_key)
+    if not sessions:
+        sessions.append({
+            "id": "hyprland",
+            "name": "Hyprland",
+            "cmd": ["/usr/bin/start-hyprland"],
+            "desktop": "Hyprland",
+            "type": "wayland",
+        })
+    return sessions
+
+
+def is_accounts_service_system_user(username: str) -> bool:
+    acct = Path(f"/var/lib/AccountsService/users/{username}")
+    if not acct.is_file():
+        return False
+    try:
+        txt = acct.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return bool(re.search(r"^\s*SystemAccount\s*=\s*true\s*$", txt, re.IGNORECASE | re.MULTILINE))
+
+
+def discover_users(cache_dir: Path, prefs: dict[str, Any]) -> list[dict[str, Any]]:
+    users: list[dict[str, Any]] = []
+    invalid_shells = {"/sbin/nologin", "/usr/bin/nologin", "/bin/false", "/usr/bin/false"}
+    show_all = bool(prefs.get("showAllUsers", False))
+    hidden = {str(u).strip() for u in (prefs.get("hiddenUsers") or []) if str(u).strip()}
+    current_user = pwd.getpwuid(os.getuid()).pw_name
+    for entry in sorted(pwd.getpwall(), key=lambda e: (0 if e.pw_name == current_user else 1, e.pw_uid)):
+        if entry.pw_uid < 1000 or entry.pw_uid >= 60000:
+            continue
+        if entry.pw_shell in invalid_shells:
+            continue
+        if not show_all and entry.pw_name != current_user:
+            if entry.pw_name in hidden or entry.pw_name.endswith(("-jail", "_jail")):
+                continue
+            if is_accounts_service_system_user(entry.pw_name):
+                continue
+            if not entry.pw_dir.startswith("/home/") or not Path(entry.pw_dir).is_dir():
+                continue
+        gecos = (entry.pw_gecos or "").split(",")[0].strip()
+        display = gecos or entry.pw_name
+        avatar_dst = ""
+        for cand in (
+            Path(f"/var/lib/AccountsService/icons/{entry.pw_name}"),
+            Path(entry.pw_dir) / ".face.icon",
+            Path(entry.pw_dir) / ".face",
+        ):
+            if cand.is_file() and os.access(cand, os.R_OK):
+                target = cache_dir / f"avatar-{entry.pw_name}"
+                try:
+                    copy_if_changed(cand, target, mode=0o644)
+                    avatar_dst = str(target)
+                    break
+                except OSError:
+                    pass
+        users.append({
+            "username": entry.pw_name,
+            "displayName": display,
+            "avatar": avatar_dst,
+        })
+    if not users:
+        users.append({"username": current_user, "displayName": current_user, "avatar": ""})
+    return users
+
+
+def detect_kb_layout() -> tuple[str, str, list[str]]:
+    layout = "us"
+    options = "grp:win_space_toggle"
+    for candidate in (GENERAL_CUSTOM_LUA, HOME / ".config/hypr/hyprland/general.lua"):
+        if not candidate.is_file():
+            continue
+        txt = candidate.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'kb_layout\s*=\s*"([^"]+)"', txt)
+        if m:
+            layout = m.group(1).strip()
+            break
+    codes = [c.strip().split("(")[0].upper() for c in layout.split(",") if c.strip()]
+    if not codes:
+        codes = ["US"]
+    return layout, options, codes
+
+
+def build_greeter_monitors_lua() -> str:
+    """Emit standalone Hyprland 0.57 Lua monitor rules with zero user-home dependencies."""
+    lines = [
+        "-- Auto-generated by ii-greeter-sync from user monitors.lua (safe standalone for greeter user).",
+    ]
+    if MONITORS_LUA.is_file():
+        src = MONITORS_LUA.read_text(encoding="utf-8", errors="ignore")
+        # Extract known dual-monitor profile() declarations cleanly when present
+        profiles = re.findall(
+            r'profile\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*([0-9]+)\s*\)',
+            src,
+        )
+        mode_m = re.search(r'mode\s*=\s*"([^"]+)"', src)
+        mode_str = mode_m.group(1) if mode_m else "preferred"
+        if profiles:
+            for out_name, pos_str, _vrr in profiles:
+                extra = ""
+                if out_name.startswith("HDMI-") and "supports_hdr = -1" in src:
+                    extra = ", supports_hdr = -1, supports_wide_color = -1"
+                lines.append(
+                    f'hl.monitor({{ output = "{out_name}", mode = "{mode_str}", position = "{pos_str}", '
+                    f'scale = 1.0, transform = 0, bitdepth = 8, cm = "srgb", vrr = 0{extra} }})'
+                )
+            return "\n".join(lines) + "\n"
+    lines.append('hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1.0 })')
+    return "\n".join(lines) + "\n"
+
+
+def hex_to_hypr_rgba(hex_color: str) -> str:
+    s = (hex_color or "#141314").strip().lstrip("#")
+    if len(s) == 6 and re.fullmatch(r"[0-9a-fA-F]{6}", s):
+        return f"rgba({s.upper()}FF)"
+    return "rgba(141314FF)"
+
+
+def unit_state(scope: str, unit: str) -> str:
+    cmd = ["systemctl", *(["--user"] if scope == "user" else []), "is-active", unit]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return (r.stdout or r.stderr).strip() or "unknown"
+
+
+def unit_enabled(scope: str, unit: str) -> str:
+    cmd = ["systemctl", *(["--user"] if scope == "user" else []), "is-enabled", unit]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return (r.stdout or r.stderr).strip() or "unknown"
+
+
+def do_sync(prefs: dict[str, Any]) -> dict[str, Any]:
+    if not CACHE_DIR.is_dir():
+        raise SystemExit(f"error: {CACHE_DIR} does not exist — run greeter/install.sh first")
+
+    ii = load_json(II_CONFIG)
+    palette = load_json(COLORS_JSON)
+
+    # Wallpaper selection
+    wall_dst_str = ""
+    raw_wall = ""
+    if prefs.get("customWallpaper"):
+        raw_wall = os.path.expanduser(str(prefs["customWallpaper"]))
+    elif prefs.get("syncWallpaper", True):
+        raw_wall = os.path.expanduser(str((ii.get("background") or {}).get("wallpaperPath") or ""))
+
+    if raw_wall:
+        wsrc = Path(raw_wall)
+        if wsrc.is_file() and wsrc.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".jxl"}:
+            ext = wsrc.suffix.lower()
+            wdst = CACHE_DIR / f"wallpaper{ext}"
+            for old in CACHE_DIR.glob("wallpaper.*"):
+                if old != wdst:
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            copy_if_changed(wsrc, wdst, mode=0o644)
+            wall_dst_str = str(wdst)
+    if not wall_dst_str:
+        existing = sorted(CACHE_DIR.glob("wallpaper.*"))
+        if existing:
+            wall_dst_str = str(existing[0])
+
+    # Fonts from illogical-impulse config.json
+    ii_fonts = (ii.get("appearance") or {}).get("fonts") or {}
+    fonts = {
+        "display": ii_fonts.get("expressive") or "Space Grotesk",
+        "body": ii_fonts.get("main") or "Inter Variable",
+        "mono": ii_fonts.get("monospace") or "JetBrainsMono Nerd Font Mono",
+    }
+
+    kb_layout, kb_options, kb_codes = detect_kb_layout()
+    users = discover_users(CACHE_DIR, prefs)
+    sessions = discover_sessions()
+
+    theme = {
+        "version": 1,
+        "hostname": socket.gethostname(),
+        "palette": palette,
+        "wallpaper": wall_dst_str,
+        "primaryMonitor": prefs.get("primaryMonitor", ""),
+        "primaryMonitorMatch": prefs.get("primaryMonitorMatch", ""),
+        "blurEnabled": bool(prefs.get("blurEnabled", True)),
+        "blurAmount": float(prefs.get("blurAmount", 0.72)),
+        "wallpaperZoom": float(prefs.get("wallpaperZoom", 1.08)),
+        "use24Hour": bool(prefs.get("use24Hour", True)),
+        "showSeconds": bool(prefs.get("showSeconds", False)),
+        "showGreeting": bool(prefs.get("showGreeting", True)),
+        "expressiveShapes": bool(prefs.get("expressiveShapes", True)),
+        "showSecondaryClock": bool(prefs.get("showSecondaryClock", True)),
+        "fonts": fonts,
+        "kbLayouts": kb_codes,
+        "users": users,
+        "sessions": sessions,
+    }
+    atomic_write_text(CACHE_DIR / "theme.json", json.dumps(theme, indent=2) + "\n", mode=0o644)
+    atomic_write_text(CACHE_DIR / "monitors.lua", build_greeter_monitors_lua(), mode=0o644)
+
+    bg_rgba = hex_to_hypr_rgba(palette.get("background", "#141314"))
+    primary_mon = str(prefs.get("primaryMonitor", "")).replace('"', "")
+    meta_lua = (
+        "-- Auto-generated by ii-greeter-sync.\n"
+        "return {\n"
+        f'    kb_layout = "{kb_layout}",\n'
+        f'    kb_options = "{kb_options}",\n'
+        f'    primary_monitor = "{primary_mon}",\n'
+        f'    background_rgba = "{bg_rgba}",\n'
+        "}\n"
+    )
+    atomic_write_text(CACHE_DIR / "compositor-meta.lua", meta_lua, mode=0o644)
+    return {
+        "synced": True,
+        "wallpaper": wall_dst_str,
+        "paletteKeys": len(palette),
+        "users": [u["username"] for u in users],
+        "sessions": [s["id"] for s in sessions],
+        "primaryMonitor": primary_mon,
+        "kbLayouts": kb_codes,
+    }
+
+
+def get_status() -> dict[str, Any]:
+    prefs = load_prefs()
+    return {
+        "installed": Path("/usr/share/ii-greeter/shell.qml").is_file(),
+        "cacheWritable": CACHE_DIR.is_dir() and os.access(CACHE_DIR, os.W_OK),
+        "greetdActive": unit_state("system", "greetd.service"),
+        "greetdEnabled": unit_enabled("system", "greetd.service"),
+        "sddmActive": unit_state("system", "sddm.service"),
+        "sddmEnabled": unit_enabled("system", "sddm.service"),
+        "syncWatcherActive": unit_state("user", "ii-greeter-sync.path"),
+        "syncWatcherEnabled": unit_enabled("user", "ii-greeter-sync.path"),
+        "prefs": prefs,
+    }
+
+
+def parse_value(key: str, raw: str) -> Any:
+    if key not in DEFAULT_PREFS:
+        raise SystemExit(f"unknown key: {key}")
+    cur = DEFAULT_PREFS[key]
+    if isinstance(cur, bool):
+        return raw.lower() in {"1", "true", "yes", "on"}
+    if isinstance(cur, float):
+        return float(raw)
+    if isinstance(cur, int):
+        return int(raw)
+    if isinstance(cur, list):
+        return [tok.strip() for tok in raw.split(",") if tok.strip()]
+    return raw
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Manage and sync ii-greeter (Wayland Material 3 greetd login screen).")
+    ap.add_argument("--status", action="store_true", help="Print JSON status of greetd/sddm and greeter prefs.")
+    ap.add_argument("--set", dest="sets", action="append", default=[], metavar="KEY=VALUE", help="Update a preference in greeter.json and resync.")
+    ap.add_argument("--enable-sync", action="store_true", help="Enable auto-sync user path unit and sync now.")
+    ap.add_argument("--disable-sync", action="store_true", help="Disable auto-sync user path unit.")
+    ap.add_argument("--no-sync", action="store_true", help="Do not write /var/cache/ii-greeter after updating prefs.")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = ap.parse_args()
+
+    if args.status:
+        print(json.dumps(get_status(), indent=2))
+        return 0
+
+    prefs = load_prefs()
+    changed = False
+    for pair in args.sets:
+        if "=" not in pair:
+            raise SystemExit(f"invalid --set argument (expected KEY=VALUE): {pair}")
+        k, v = pair.split("=", 1)
+        prefs[k] = parse_value(k, v)
+        changed = True
+
+    if args.enable_sync:
+        prefs["autoSync"] = True
+        changed = True
+        subprocess.run(["systemctl", "--user", "enable", "--now", "ii-greeter-sync.path"], check=False)
+    elif args.disable_sync:
+        prefs["autoSync"] = False
+        changed = True
+        subprocess.run(["systemctl", "--user", "disable", "--now", "ii-greeter-sync.path"], check=False)
+
+    if changed or not GREETER_PREFS.exists():
+        save_prefs(prefs)
+
+    if args.no_sync or (args.disable_sync and not args.sets):
+        res = get_status()
+        print(json.dumps(res, indent=2) if args.json else f"ii-greeter: autoSync={prefs['autoSync']}")
+        return 0
+
+    summary = do_sync(prefs)
+    if args.json:
+        print(json.dumps({"sync": summary, "status": get_status()}, indent=2))
+    else:
+        print(
+            f"ii-greeter synced: primary={summary['primaryMonitor']} "
+            f"palette={summary['paletteKeys']} sessions={','.join(summary['sessions'])} "
+            f"wallpaper={summary['wallpaper'] or 'fallback-gradient'}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

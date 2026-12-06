@@ -8,6 +8,8 @@ Singleton {
     property var state: ({})
     property var profile: ({})
     property bool hardwareLeased: false
+    property bool panelLeased: false
+    readonly property bool needsRestore: !enabled && (hardwareLeased || panelLeased || state.leased === true || state.reason === "restore-pending")
     readonly property bool hardwareEnabled: typeof profile.hardware === "boolean" ? profile.hardware : hardwareLeased
     property string error: ""
     property string request: ""
@@ -15,20 +17,27 @@ Singleton {
     property string runtimePath: "/run/cryod"
     property string performancePath: "/run/focus-mode"
     property string preferencesPath: "/var/lib/cryod-desktop"
-    property double now: Date.now()
-    property double timestamp: 0
-    readonly property bool fresh: now >= timestamp && now - timestamp < 15000
+    property bool fresh: false
     readonly property bool enabled: state.enabled === true
     readonly property bool active: fresh && state.active === true
     readonly property bool available: fresh && state.available === true
     readonly property bool busy: control.running
     readonly property string statusText: busy ? "Applying…" : !fresh ? "Waiting for CryoD"
-        : !enabled ? (hardwareLeased ? "Restore pending" : "Off")
+        : !enabled ? (needsRestore ? "Restore pending" : "Off")
         : active ? "CPU priority active" : state.reason === "external-setting-preserved" ? "Custom CPU settings"
         : state.reason === "no-isolated-focused-workload" ? "On · app not eligible"
         : state.reason === "native-policy-paused" ? "On · effects paused"
+        : state.reason === "selected-scope-shared" ? "On · shared scope"
+        : state.reason === "selected-window-gone" ? "On · selected window exited"
+        : state.reason === "selected-scope-ineligible" ? "On · selected scope ineligible"
+        : state.reason === "cpu-controller-unavailable" ? "CPU controller unavailable"
         : state.reason === "restore-pending" ? "Restore pending" : "On · waiting for focus"
 
+    function clearStatus() {
+        expiry.stop();
+        fresh = false;
+        state = {};
+    }
     function setEnabled(value) { submit(value ? "on" : "off"); }
     function setHardwareEnabled(value) { submit(value ? "hardware-on" : "hardware-off"); }
     function submit(value) {
@@ -62,12 +71,20 @@ Singleton {
         onLoaded: {
             try {
                 const value = JSON.parse(text());
-                root.state = value.native?.focus_performance ?? {};
-                root.timestamp = (value.timestamp ?? 0) * 1000;
-                root.now = Date.now();
-            } catch (_) { root.state = {}; }
+                const state = value.native?.focus_performance;
+                if (state?.schema !== 1 || typeof state.enabled !== "boolean") throw new Error("Incomplete focus status");
+                root.state = state;
+                // Publish freshness once per sample. A transient false disables an
+                // open ComboBox and Qt dismisses it before the next binding update.
+                const age = Date.now() - value.timestamp * 1000;
+                root.fresh = Number.isFinite(age) && age >= 0 && age < 15000;
+                if (root.fresh) {
+                    expiry.interval = Math.max(1, Math.ceil(15000 - age));
+                    expiry.restart();
+                } else expiry.stop();
+            } catch (_) { root.clearStatus(); }
         }
-        onLoadFailed: root.state = ({})
+        onLoadFailed: root.clearStatus()
     }
     FileView {
         id: hardwareFile
@@ -102,5 +119,20 @@ Singleton {
         }
         onLoadFailed: root.profile = ({})
     }
-    Timer { interval: 2000; running: root.enabled; repeat: true; onTriggered: root.now = Date.now() }
+    FileView {
+        path: root.state.uid == null ? "" : root.performancePath + "/panel-hardware-" + root.state.uid + ".json"
+        printErrors: false
+        watchChanges: true
+        onPathChanged: root.panelLeased = false
+        onFileChanged: reload()
+        onLoaded: {
+            try { root.panelLeased = Object.keys(JSON.parse(text())).length > 0; }
+            catch (_) { root.panelLeased = true; }
+        }
+        onLoadFailed: root.panelLeased = false
+    }
+    Timer {
+        id: expiry
+        onTriggered: root.fresh = false
+    }
 }

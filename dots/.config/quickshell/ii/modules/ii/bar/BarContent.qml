@@ -1,5 +1,6 @@
 import qs.modules.ii.bar.weather
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Services.UPower
@@ -18,6 +19,22 @@ Item { // Bar content region
     readonly property int centerSideModuleWidth: (useShortenedForm == 2) ? Appearance.sizes.barCenterSideModuleWidthHellaShortened : (useShortenedForm == 1) ? Appearance.sizes.barCenterSideModuleWidthShortened : Appearance.sizes.barCenterSideModuleWidth
 
     readonly property real barContentMinScale: 0.5
+    readonly property bool framelessGlassPills: !Config.options.bar.showBackground
+        && Config.options.bar.borderless
+        && Appearance.liquidGlass.enabled
+    readonly property bool islandVisible: !Config.options.bar.showBackground
+        && (!Config.options.bar.borderless || Appearance.liquidGlass.enabled)
+    readonly property bool legibilityShadow: GraphicsInfo.api !== GraphicsInfo.Software
+        && Appearance.liquidGlass.enabled
+        && Appearance.liquidGlass.adaptiveContrast
+    readonly property Item barSurface: Config.options.bar.showBackground ? barBackground : null
+    readonly property Item leftIslandSurface: leftIslandBg.visible ? leftIslandBg : null
+    readonly property Item leftCenterSurface: leftCenterGroup.glassSurface
+    readonly property Item middleCenterSurface: middleCenterGroup.glassSurface
+    readonly property Item rightCenterSurface: rightCenterGroupContent.glassSurface
+    readonly property Item weatherSurface: weatherLoader.item?.glassSurface ?? null
+    readonly property Item rightIslandSurface: rightIslandBg.visible ? rightIslandBg : null
+
     function fitScale(available, needed) {
         return Math.max(barContentMinScale, Math.min(1, available / Math.max(1, needed)));
     }
@@ -37,19 +54,25 @@ Item { // Bar content region
         sourceComponent: StyledRectangularShadow {
             anchors.fill: undefined // The loader's anchors act on this, and this should not have any anchor
             target: barBackground
+            radius: barBackground.radius
         }
     }
-    // Background
-    Rectangle {
+    // Background (completely hidden when showBackground is off — no orphaned outer floating border)
+    GlassSurface {
         id: barBackground
+        visible: Config.options.bar.showBackground
         anchors {
             fill: parent
-            margins: Config.options.bar.cornerStyle === 1 ? (Appearance.sizes.hyprlandGapsOut) : 0 // idk why but +1 is needed
+            margins: Config.options.bar.cornerStyle === 1 ? (Appearance.sizes.hyprlandGapsOut) : 0
         }
-        color: Config.options.bar.showBackground ? Appearance.colors.colLayer0 : "transparent"
-        radius: Config.options.bar.cornerStyle === 1 ? Appearance.rounding.windowRounding : 0
-        border.width: Config.options.bar.cornerStyle === 1 ? 1 : 0
-        border.color: Appearance.colors.colLayer0Border
+        standalone: true
+        baseColor: Appearance.liquidGlass.barGlassBaseColor
+        surfaceOpacity: Appearance.liquidGlass.barBaseOpacity
+        radius: Config.options.bar.cornerStyle === 1
+            ? (Appearance.liquidGlass.enabled ? Math.round(height / 2) : Appearance.rounding.windowRounding)
+            : 0
+        bevelWidth: 14
+        border.width: (!useLiquidShader && Config.options.bar.cornerStyle === 1) ? 1 : 0
     }
 
     FocusedScrollMouseArea { // Left side | scroll to change brightness
@@ -86,24 +109,100 @@ Item { // Bar content region
         RowLayout {
             id: leftSectionRowLayout
             anchors.fill: parent
-            spacing: 4
+            spacing: 6
             transformOrigin: Item.Left
             scale: root.fitScale(width, implicitWidth)
 
-            LeftSidebarButton { // Left sidebar button
-                id: leftSidebarButton
+            Item {
+                id: leftIslandWrapper
                 Layout.alignment: Qt.AlignVCenter
-                Layout.leftMargin: Appearance.rounding.screenRounding
-                colBackground: barLeftSideMouseArea.hovered ? Appearance.colors.colLayer1Hover : ColorUtils.transparentize(Appearance.colors.colLayer1Hover, 1)
+                Layout.leftMargin: Config.options.bar.cornerStyle === 1
+                    ? Appearance.sizes.hyprlandGapsOut + 2
+                    : Appearance.rounding.screenRounding - 4
+                Layout.fillWidth: false
+                Layout.maximumWidth: Math.max(140, barLeftSideMouseArea.width - leftCenterGroup.implicitWidth - 32)
+                implicitHeight: Appearance.sizes.baseBarHeight
+                implicitWidth: Math.min(Layout.maximumWidth,
+                    leftSidebarButton.implicitWidth
+                    + (activeWindowWidget.visible ? (leftIslandRow.spacing + activeWindowWidget.implicitWidth) : 0)
+                    + (leftIslandBg.visible ? 28 : 10))
+
+                Loader {
+                    active: leftIslandBg.visible && Config.options.bar.floatStyleShadow
+                    anchors.fill: leftIslandBg
+                    sourceComponent: StyledRectangularShadow {
+                        anchors.fill: undefined
+                        target: leftIslandBg
+                        radius: leftIslandBg.radius
+                        color: Appearance.liquidGlass.enabled ? Qt.rgba(0, 0, 0, 0.22) : Appearance.colors.colShadow
+                        blur: Appearance.liquidGlass.enabled ? 1.1 * Appearance.sizes.elevationMargin : 0.9 * Appearance.sizes.elevationMargin
+                        spread: Appearance.liquidGlass.enabled ? 0 : 1
+                        offset: Appearance.liquidGlass.enabled ? Qt.vector2d(0.0, 2.0) : Qt.vector2d(0.0, 1.0)
+                    }
+                }
+
+                GlassSurface {
+                    id: leftIslandBg
+                    visible: root.islandVisible
+                    anchors {
+                        fill: parent
+                        topMargin: 3
+                        bottomMargin: 3
+                    }
+                    standalone: true
+                    liquid: Appearance.liquidGlass.enabled
+                    intensityScale: root.framelessGlassPills ? 0.92 : 1.0
+                    baseColor: Appearance.liquidGlass.barGlassBaseColor
+                    surfaceOpacity: root.framelessGlassPills
+                        ? Appearance.liquidGlass.barFramelessOpacity
+                        : Appearance.liquidGlass.barBaseOpacity
+                    radius: Appearance.liquidGlass.enabled
+                        ? Math.max(Appearance.rounding.small, Math.round(height / 2))
+                        : Appearance.rounding.small
+                    bevelWidth: 12
+                }
+
+                RowLayout {
+                    id: leftIslandRow
+                    anchors {
+                        fill: parent
+                        topMargin: 4
+                        bottomMargin: 4
+                        leftMargin: leftIslandBg.visible ? 10 : 2
+                        rightMargin: leftIslandBg.visible ? 14 : 4
+                    }
+                    spacing: 6
+                    layer.enabled: root.legibilityShadow
+                    layer.effect: MultiEffect {
+                        autoPaddingEnabled: true
+                        shadowEnabled: true
+                        shadowBlur: 0.42
+                        shadowVerticalOffset: 1
+                        shadowHorizontalOffset: 0
+                        shadowOpacity: Appearance.liquidGlass.adaptiveShadowOpacity
+                        shadowColor: Appearance.liquidGlass.adaptiveShadowColor
+                    }
+
+                    LeftSidebarButton { // Left sidebar button
+                        id: leftSidebarButton
+                        Layout.alignment: Qt.AlignVCenter
+                        colBackground: barLeftSideMouseArea.hovered ? Appearance.colors.colLayer1Hover : ColorUtils.transparentize(Appearance.colors.colLayer1Hover, 1)
+                    }
+
+                    ActiveWindow {
+                        id: activeWindowWidget
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.maximumWidth: 280
+                        Layout.minimumWidth: 0
+                        visible: root.useShortenedForm === 0
+                    }
+                }
             }
 
-            ActiveWindow {
-                Layout.leftMargin: 6 + (leftSidebarButton.visible ? 0 : Appearance.rounding.screenRounding)
+            Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredWidth: 0
-                Layout.minimumWidth: 0
-                visible: root.useShortenedForm === 0
             }
 
             BarGroup {
@@ -192,113 +291,184 @@ Item { // Bar content region
         RowLayout {
             id: rightSectionRowLayout
             anchors.fill: parent
-            spacing: 5
+            spacing: 6
             layoutDirection: Qt.RightToLeft
             transformOrigin: Item.Right
             scale: root.fitScale(width, implicitWidth)
 
-            RippleButton { // Right sidebar button
-                id: rightSidebarButton
-
+            Item {
+                id: rightIslandWrapper
                 Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-                Layout.rightMargin: Appearance.rounding.screenRounding
+                Layout.rightMargin: Config.options.bar.cornerStyle === 1
+                    ? Appearance.sizes.hyprlandGapsOut + 2
+                    : Appearance.rounding.screenRounding - 4
                 Layout.fillWidth: false
+                implicitHeight: Appearance.sizes.baseBarHeight
+                implicitWidth: rightIslandRow.implicitWidth + (rightIslandBg.visible ? 18 : 6)
 
-                implicitWidth: indicatorsRowLayout.implicitWidth + 10 * 2
-                implicitHeight: indicatorsRowLayout.implicitHeight + 5 * 2
-
-                buttonRadius: Appearance.rounding.full
-                colBackground: barRightSideMouseArea.hovered ? Appearance.colors.colLayer1Hover : ColorUtils.transparentize(Appearance.colors.colLayer1Hover, 1)
-                colBackgroundHover: Appearance.colors.colLayer1Hover
-                colRipple: Appearance.colors.colLayer1Active
-                colBackgroundToggled: Appearance.colors.colSecondaryContainer
-                colBackgroundToggledHover: Appearance.colors.colSecondaryContainerHover
-                colRippleToggled: Appearance.colors.colSecondaryContainerActive
-                toggled: GlobalStates.sidebarRightOpen
-                property color colText: toggled ? Appearance.m3colors.m3onSecondaryContainer : Appearance.colors.colOnLayer0
-
-                Behavior on colText {
-                    animation: Appearance.animation.elementMoveFast.colorAnimation.createObject(this)
+                Loader {
+                    active: rightIslandBg.visible && Config.options.bar.floatStyleShadow
+                    anchors.fill: rightIslandBg
+                    sourceComponent: StyledRectangularShadow {
+                        anchors.fill: undefined
+                        target: rightIslandBg
+                        radius: rightIslandBg.radius
+                        color: Appearance.liquidGlass.enabled ? Qt.rgba(0, 0, 0, 0.22) : Appearance.colors.colShadow
+                        blur: Appearance.liquidGlass.enabled ? 1.1 * Appearance.sizes.elevationMargin : 0.9 * Appearance.sizes.elevationMargin
+                        spread: Appearance.liquidGlass.enabled ? 0 : 1
+                        offset: Appearance.liquidGlass.enabled ? Qt.vector2d(0.0, 2.0) : Qt.vector2d(0.0, 1.0)
+                    }
                 }
 
-                onPressed: {
-                    GlobalStates.sidebarRightOpen = !GlobalStates.sidebarRightOpen;
+                GlassSurface {
+                    id: rightIslandBg
+                    visible: root.islandVisible
+                    anchors {
+                        fill: parent
+                        topMargin: 3
+                        bottomMargin: 3
+                    }
+                    standalone: true
+                    liquid: Appearance.liquidGlass.enabled
+                    intensityScale: root.framelessGlassPills ? 0.92 : 1.0
+                    baseColor: Appearance.liquidGlass.barGlassBaseColor
+                    surfaceOpacity: root.framelessGlassPills
+                        ? Appearance.liquidGlass.barFramelessOpacity
+                        : Appearance.liquidGlass.barBaseOpacity
+                    radius: Appearance.liquidGlass.enabled
+                        ? Math.max(Appearance.rounding.small, Math.round(height / 2))
+                        : Appearance.rounding.small
+                    bevelWidth: 12
                 }
 
                 RowLayout {
-                    id: indicatorsRowLayout
-                    anchors.centerIn: parent
-                    property real realSpacing: 15
-                    spacing: 0
+                    id: rightIslandRow
+                    anchors {
+                        fill: parent
+                        topMargin: 4
+                        bottomMargin: 4
+                        leftMargin: rightIslandBg.visible ? 10 : 2
+                        rightMargin: rightIslandBg.visible ? 8 : 2
+                    }
+                    spacing: 5
+                    layoutDirection: Qt.RightToLeft
+                    layer.enabled: root.legibilityShadow
+                    layer.effect: MultiEffect {
+                        autoPaddingEnabled: true
+                        shadowEnabled: true
+                        shadowBlur: 0.42
+                        shadowVerticalOffset: 1
+                        shadowHorizontalOffset: 0
+                        shadowOpacity: Appearance.liquidGlass.adaptiveShadowOpacity
+                        shadowColor: Appearance.liquidGlass.adaptiveShadowColor
+                    }
 
-                    Revealer {
-                        reveal: Audio.sink?.audio?.muted ?? false
+                    RippleButton { // Right sidebar button
+                        id: rightSidebarButton
+
+                        Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                        Layout.fillWidth: false
+
+                        implicitWidth: indicatorsRowLayout.implicitWidth + 10 * 2
+                        implicitHeight: indicatorsRowLayout.implicitHeight + 5 * 2
+
+                        buttonRadius: Appearance.rounding.full
+                        colBackground: barRightSideMouseArea.hovered ? Appearance.colors.colLayer1Hover : ColorUtils.transparentize(Appearance.colors.colLayer1Hover, 1)
+                        colBackgroundHover: Appearance.colors.colLayer1Hover
+                        colRipple: Appearance.colors.colLayer1Active
+                        colBackgroundToggled: Appearance.colors.colSecondaryContainer
+                        colBackgroundToggledHover: Appearance.colors.colSecondaryContainerHover
+                        colRippleToggled: Appearance.colors.colSecondaryContainerActive
+                        toggled: GlobalStates.sidebarRightOpen
+                        property color colText: toggled
+                            ? Appearance.m3colors.m3onSecondaryContainer
+                            : (Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer0)
+
+                        Behavior on colText {
+                            animation: Appearance.animation.elementMoveFast.colorAnimation.createObject(this)
+                        }
+
+                        onPressed: {
+                            GlobalStates.sidebarRightOpen = !GlobalStates.sidebarRightOpen;
+                        }
+
+                        RowLayout {
+                            id: indicatorsRowLayout
+                            anchors.centerIn: parent
+                            property real realSpacing: 15
+                            spacing: 0
+
+                            Revealer {
+                                reveal: Audio.sink?.audio?.muted ?? false
+                                Layout.fillHeight: true
+                                Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
+                                Behavior on Layout.rightMargin {
+                                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
+                                }
+                                MaterialSymbol {
+                                    text: "volume_off"
+                                    iconSize: Appearance.font.pixelSize.larger
+                                    color: rightSidebarButton.colText
+                                }
+                            }
+                            Revealer {
+                                reveal: Audio.source?.audio?.muted ?? false
+                                Layout.fillHeight: true
+                                Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
+                                Behavior on Layout.rightMargin {
+                                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
+                                }
+                                MaterialSymbol {
+                                    text: "mic_off"
+                                    iconSize: Appearance.font.pixelSize.larger
+                                    color: rightSidebarButton.colText
+                                }
+                            }
+                            HyprlandXkbIndicator {
+                                Layout.alignment: Qt.AlignVCenter
+                                Layout.rightMargin: indicatorsRowLayout.realSpacing
+                                color: rightSidebarButton.colText
+                            }
+                            Revealer {
+                                reveal: Notifications.silent || Notifications.unread > 0
+                                Layout.fillHeight: true
+                                Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
+                                implicitHeight: reveal ? notificationUnreadCount.implicitHeight : 0
+                                implicitWidth: reveal ? notificationUnreadCount.implicitWidth : 0
+                                Behavior on Layout.rightMargin {
+                                    animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
+                                }
+                                NotificationUnreadCount {
+                                    id: notificationUnreadCount
+                                }
+                            }
+                            MaterialSymbol {
+                                text: Network.materialSymbol
+                                iconSize: Appearance.font.pixelSize.larger
+                                color: rightSidebarButton.colText
+                            }
+                            MaterialSymbol {
+                                Layout.leftMargin: indicatorsRowLayout.realSpacing
+                                visible: BluetoothStatus.available
+                                text: BluetoothStatus.connected ? "bluetooth_connected" : BluetoothStatus.enabled ? "bluetooth" : "bluetooth_disabled"
+                                iconSize: Appearance.font.pixelSize.larger
+                                color: rightSidebarButton.colText
+                            }
+                        }
+                    }
+
+                    SysTray {
+                        visible: root.useShortenedForm === 0
+                        Layout.fillWidth: false
                         Layout.fillHeight: true
-                        Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
-                        Behavior on Layout.rightMargin {
-                            animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                        }
-                        MaterialSymbol {
-                            text: "volume_off"
-                            iconSize: Appearance.font.pixelSize.larger
-                            color: rightSidebarButton.colText
-                        }
-                    }
-                    Revealer {
-                        reveal: Audio.source?.audio?.muted ?? false
-                        Layout.fillHeight: true
-                        Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
-                        Behavior on Layout.rightMargin {
-                            animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                        }
-                        MaterialSymbol {
-                            text: "mic_off"
-                            iconSize: Appearance.font.pixelSize.larger
-                            color: rightSidebarButton.colText
-                        }
-                    }
-                    HyprlandXkbIndicator {
-                        Layout.alignment: Qt.AlignVCenter
-                        Layout.rightMargin: indicatorsRowLayout.realSpacing
-                        color: rightSidebarButton.colText
-                    }
-                    Revealer {
-                        reveal: Notifications.silent || Notifications.unread > 0
-                        Layout.fillHeight: true
-                        Layout.rightMargin: reveal ? indicatorsRowLayout.realSpacing : 0
-                        implicitHeight: reveal ? notificationUnreadCount.implicitHeight : 0
-                        implicitWidth: reveal ? notificationUnreadCount.implicitWidth : 0
-                        Behavior on Layout.rightMargin {
-                            animation: Appearance.animation.elementMoveFast.numberAnimation.createObject(this)
-                        }
-                        NotificationUnreadCount {
-                            id: notificationUnreadCount
-                        }
-                    }
-                    MaterialSymbol {
-                        text: Network.materialSymbol
-                        iconSize: Appearance.font.pixelSize.larger
-                        color: rightSidebarButton.colText
-                    }
-                    MaterialSymbol {
-                        Layout.leftMargin: indicatorsRowLayout.realSpacing
-                        visible: BluetoothStatus.available
-                        text: BluetoothStatus.connected ? "bluetooth_connected" : BluetoothStatus.enabled ? "bluetooth" : "bluetooth_disabled"
-                        iconSize: Appearance.font.pixelSize.larger
-                        color: rightSidebarButton.colText
+                        invertSide: BarPlacement.anchorFor(root.screen) === "bottom"
                     }
                 }
-            }
-
-            SysTray {
-                visible: root.useShortenedForm === 0
-                Layout.fillWidth: false
-                Layout.fillHeight: true
-                invertSide: Config?.options.bar.bottom
             }
 
             // Weather
             Loader {
+                id: weatherLoader
                 Layout.leftMargin: 4
                 active: Config.options.bar.weather.enable
 

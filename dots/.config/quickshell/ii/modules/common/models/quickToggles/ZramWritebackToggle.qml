@@ -19,12 +19,12 @@ QuickToggleModel {
     altHoldLabel: Translation.tr("Writeback all")
 
     mainAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh writeback-cold"])
+        MemoryTools.run("writeback-selected")
         refreshDelay.restart()
     }
 
     altAction: () => {
-        Quickshell.execDetached(["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh writeback-all"])
+        MemoryTools.run("writeback-all")
         refreshDelay.restart()
     }
 
@@ -55,5 +55,5 @@ QuickToggleModel {
         onTriggered: fetchBudget.running = true
     }
 
-    tooltipText: Translation.tr("Left: guarded writeback using the configured idle age and budget. Hold right-click: emergency writeback all.")
+    tooltipText: Translation.tr("Left: guarded writeback using the selected page type and budget. Hold right-click: emergency writeback all.")
 }

@@ -36,6 +36,8 @@ def main():
     preserved = json.loads(re.search(r'var paths = (.*?);', (SHELL / 'modules/common/ConfigKeys.js').read_text(), re.S)[1])
     assert set(preserved) == set(fields) and len(preserved) == len(fields), 'Config writer schema is stale'
     entries = data['entries']
+    bar_rows = [entry for entry in entries if entry['page'] == 'bar']
+    assert all(entry.get('description', '').strip() for entry in bar_rows), 'Every bar control needs an explanation'
     keys = [e['path'] for e in entries]
     assert len(keys) == len(set(keys)), 'Duplicate settings rows'
     classified = set(keys) | data['retired'].keys() | data['managed'].keys()

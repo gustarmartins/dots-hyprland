@@ -2,10 +2,13 @@ import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
 import QtQuick
+import Quickshell
 import QtQuick.Layouts
 
 Item {
     id: root
+    readonly property string edge: BarPlacement.anchorFor(root.QsWindow.window?.screen ?? null)
+    readonly property bool onBottom: edge === "bottom" || edge === "right"
     property alias glassSurface: card
 
     implicitWidth: Math.max(240, Math.min(380, row.implicitWidth + 32)) + 2 * Appearance.sizes.elevationMargin
@@ -22,10 +25,10 @@ Item {
             margins: Appearance.sizes.elevationMargin
         }
         radius: 24
-        topLeftRadius: !Config.options.bar.bottom ? 12 : 24
-        topRightRadius: !Config.options.bar.bottom ? 12 : 24
-        bottomLeftRadius: Config.options.bar.bottom ? 12 : 24
-        bottomRightRadius: Config.options.bar.bottom ? 12 : 24
+        topLeftRadius: !root.onBottom ? 12 : 24
+        topRightRadius: !root.onBottom ? 12 : 24
+        bottomLeftRadius: root.onBottom ? 12 : 24
+        bottomRightRadius: root.onBottom ? 12 : 24
 
         implicitWidth: row.implicitWidth + 28
         implicitHeight: row.implicitHeight + 18

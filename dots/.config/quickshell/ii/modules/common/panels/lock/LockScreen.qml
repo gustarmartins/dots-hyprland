@@ -92,6 +92,30 @@ Scope {
         surface: root.sessionLockSurface
     }
 
+    // Honor root/polkit-authorized `loginctl unlock-session` signals from systemd-logind.
+    // Runs only while locked (zero idle background process; `exec` avoids orphan gdbus).
+    Process {
+        id: logindUnlockWatch
+        running: GlobalStates.screenLocked
+        command: [
+            "/bin/sh", "-c",
+            "sid=\"${XDG_SESSION_ID:-}\"; " +
+            "[ -n \"$sid\" ] || sid=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u=\"$(id -un)\" '$3==u && $4==\"seat0\" {print $1; exit}'); " +
+            "[ -n \"$sid\" ] || exit 0; " +
+            "sp=$(busctl --system call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s \"$sid\" 2>/dev/null | sed -n 's/.*\"\\([^\"]*\\)\".*/\\1/p'); " +
+            "[ -n \"$sp\" ] || exit 0; " +
+            "exec gdbus monitor --system --dest org.freedesktop.login1 --object-path \"$sp\""
+        ]
+        stdout: SplitParser {
+            onRead: data => {
+                if (GlobalStates.screenLocked && data.indexOf("org.freedesktop.login1.Session.Unlock") !== -1) {
+                    GlobalStates.screenLocked = false;
+                    lockContext.reset();
+                }
+            }
+        }
+    }
+
     function lock() {
         if (Config.options.lock.useHyprlock) {
             Quickshell.execDetached(["bash", "-c", "pidof hyprlock || hyprlock"]);
@@ -108,6 +132,9 @@ Scope {
         }
         function focus(): void {
             lockContext.shouldReFocus();
+        }
+        function isLocked(): bool {
+            return GlobalStates.screenLocked;
         }
     }
 

@@ -17,6 +17,9 @@ Local patches:
 - `0003`: reconnect the Hyprland event socket with bounded backoff. Reconcile
   monitors, workspaces, windows and focus after reconnecting, including missed
   destruction events, and discard partial data from the previous connection.
+  If a window opens or closes while a client-list request is in flight,
+  request a fresh list before publishing the reply. A reconnect during an
+  outstanding request still reconciles windows that closed offline.
 
 The build rejects stale or unpatched trees when the maintenance helper tries
 `--noextract`, allowing its normal fresh-source fallback to adopt the new pin.

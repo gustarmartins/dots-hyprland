@@ -53,11 +53,19 @@ class StreamEvents:
         return None
 
 
-def identity(pid):
+def identity(pid, *, service_identity=False):
     proc = Path('/proc') / str(pid)
     # The command name in /proc/stat may contain spaces and parentheses.
     start = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()[19]
-    return {'pid': pid, 'start': start, 'executable': str(proc.joinpath('exe').resolve(strict=True))}
+    if not service_identity:
+        try:
+            executable = str(proc.joinpath('exe').resolve(strict=True))
+            return {'pid': pid, 'start': start, 'executable': executable}
+        except PermissionError:
+            # File capabilities can make a direct child's exe link unreadable.
+            pass
+    return {'pid': pid, 'start': start, 'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'cgroup': proc.joinpath('cgroup').read_text(), 'comm': proc.joinpath('comm').read_text().strip()}
 
 
 def save_child(record, value):
@@ -76,7 +84,7 @@ def cleanup_child(record=CHILD_RECORD):
     fd = None
     try:
         fd = os.pidfd_open(saved['pid'])
-        if identity(saved['pid']) != saved:
+        if identity(saved['pid'], service_identity='executable' not in saved) != saved:
             record.unlink(missing_ok=True)
             return  # PID was reused; it is no longer our process.
         signal.pidfd_send_signal(fd, signal.SIGTERM)

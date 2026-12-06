@@ -4,11 +4,11 @@
 It requires Bash, Hyprland with Lua IPC, Lua, jq, Python 3, flock, timeout, and
 the installed `vrrctl` helper, and `hyprsunsetctl` when color IPC is available.
 
-The AOC uses its saved per-display VRR policy; `-1` selects the global default.
+Each monitor uses its saved per-display VRR policy; `-1` selects the global default.
 The larger QS VRR panel selects a display or the global default, then Off (`0`),
 Always (`1`), Fullscreen (`2`), or fullscreen games/video (`3`). Displays may
-follow the global default (`-1`). The default is fullscreen-only; ARZOPA stays
-Off unless explicitly changed. Settings use `vrrctl`, `~/.config/hypr/vrr.json`,
+follow the global default (`-1`). The default global policy is fullscreen-only,
+and any individual display can be pinned Off unless explicitly changed. Settings use `vrrctl`, `~/.config/hypr/vrr.json`,
 and its generated `vrr-policies.lua`. `custom/vrr.lua` loads after shell overrides,
 so older toggle values cannot shadow this policy. Sunshine's canonical restore
 profiles use the same saved per-display policy.
@@ -110,7 +110,7 @@ selected for this run instead of per-input debug logging, without rewriting
 The supervisor and its recovery record identify the exact Sunshine child by
 PID, process start time and executable; detached games are not killed with it.
 
-`sunshine-display prepare {aoc|arzopa|virtual|auto} [60|120|auto]` temporarily
+`sunshine-display prepare {primary|secondary|virtual|auto} [60|120|auto]` temporarily
 selects a streaming layout. Before making changes it records the current
 Hyprland instance in `$XDG_RUNTIME_DIR/sunshine-display.pending`, under the
 existing display-helper lock. `sunshine-display restore` restores the canonical

@@ -19,6 +19,7 @@ Scope {
 
         sourceComponent: PanelWindow {
             id: panelWindow
+            readonly property string edge: BarPlacement.anchorFor(screen)
             readonly property HyprlandMonitor monitor: Hyprland.monitorFor(panelWindow.screen)
             property bool monitorIsFocused: (Hyprland.focusedMonitor?.id == monitor?.id)
 
@@ -30,7 +31,7 @@ Scope {
 
             anchors.top: true
             margins {
-                top: Config?.options.bar.vertical ? Appearance.sizes.hyprlandGapsOut : Appearance.sizes.barHeight + Appearance.sizes.hyprlandGapsOut
+                top: (panelWindow.edge === "left" || panelWindow.edge === "right") ? Appearance.sizes.hyprlandGapsOut : Appearance.sizes.barHeight + Appearance.sizes.hyprlandGapsOut
             }
 
             mask: Region {

@@ -29,11 +29,20 @@ def current():
     return json.loads(run(['hyprctl', '-j', 'monitors']))
 
 
+def clean_description(desc):
+    if not desc or not isinstance(desc, str):
+        return False
+    if '\\x' in desc or '`' in desc or '\n' in desc:
+        return False
+    return all(32 <= ord(ch) <= 126 for ch in desc)
+
+
 def selector(monitor):
-    # The canonical ARZOPA profile uses its connector (its EDID serial is noisy).
-    if monitor.get('model') == 'ARZOPA' and monitor['name'] == 'HDMI-A-1':
-        return monitor['name']
-    return 'desc:' + monitor['description'] if monitor.get('description') else monitor['name']
+    # Noisy EDID serial descriptions fall back to connector name.
+    desc = monitor.get('description') or ''
+    if clean_description(desc):
+        return 'desc:' + desc
+    return monitor['name']
 
 
 def snapshot(monitor):
@@ -42,9 +51,6 @@ def snapshot(monitor):
              bitdepth=10 if '2101010' in monitor.get('currentFormat', '') else 8,
              cm=monitor.get('colorManagementPreset', 'srgb'), sdrbrightness=monitor.get('sdrBrightness', 1),
              sdrsaturation=monitor.get('sdrSaturation', 1))
-    if monitor.get('model') == 'ARZOPA' and monitor['name'] == 'HDMI-A-1' and p['bitdepth'] == 8 and p['cm'] == 'srgb':
-        p['supports_hdr'] = -1
-        p['supports_wide_color'] = -1
     if monitor.get('mirrorOf') not in (None, '', 'none'):
         p['mirror'] = monitor['mirrorOf']
     return p
@@ -114,7 +120,7 @@ def status():
     live_global = json.loads(run(['hyprctl', '-j', 'getoption', 'misc:vrr']))['int']
     outputs = []
     for m in monitors:
-        policy = data['monitors'].get(selector(m), {}).get('policy', 0 if m.get('model') == 'ARZOPA' else -1)
+        policy = data['monitors'].get(selector(m), {}).get('policy', -1)
         effective = data['global'] if policy == -1 else policy
         outputs.append(dict(name=m['name'], description=m.get('description', m['name']),
                             label=(m.get('make', '') + ' ' + m.get('model', '')).strip() + ' · ' + m['name'],
@@ -136,7 +142,7 @@ def apply(data, monitors):
     profiles = []
     for m in monitors:
         p = snapshot(m)
-        p['vrr'] = data['monitors'].get(selector(m), {}).get('policy', 0 if m.get('model') == 'ARZOPA' else -1)
+        p['vrr'] = data['monitors'].get(selector(m), {}).get('policy', -1)
         profiles.append(p)
     # Hyprland 0.57's monitor-rule comparison omits VRR. A tiny temporary soft
     # property change forces the new policy into the active rule. Restore the
@@ -175,8 +181,7 @@ def set_policy(target, value):
     else:
         data['monitors'][selector(selected)] = {'policy': value, 'profile': snapshot(selected)}
     affected = ([selected] if selected is not None else
-                [m for m in monitors if data['monitors'].get(selector(m), {}).get('policy',
-                    0 if m.get('model') == 'ARZOPA' else -1) == -1])
+                [m for m in monitors if data['monitors'].get(selector(m), {}).get('policy', -1) == -1])
     save(data)
     try:
         apply(data, affected)

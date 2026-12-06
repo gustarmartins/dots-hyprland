@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMAND = ROOT / 'dots/.local/bin/sunshine-session'
@@ -131,6 +132,22 @@ class OnDemand(unittest.TestCase):
         finally:
             child.terminate()
             child.wait(timeout=3)
+
+    def test_capable_child_without_readable_exe_keeps_its_identity(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        try:
+            with patch.object(Path, 'resolve', side_effect=PermissionError):
+                saved = session.identity(child.pid)
+            self.assertIn('boot', saved)
+            self.assertIn('cgroup', saved)
+            session.save_child(self.record, saved)
+            session.cleanup_child(self.record)
+            child.wait(timeout=3)
+            self.assertFalse(self.record.exists())
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=3)
 
     def test_cleanup_stops_verified_orphan(self):
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])

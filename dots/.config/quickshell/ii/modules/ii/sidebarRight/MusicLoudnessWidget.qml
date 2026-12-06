@@ -252,7 +252,7 @@ Rectangle {
                     Accessible.name: "Auto match loudness"
                     onToggled: MusicLoudness.setAutoMatch(checked)
                     ToolTip.visible: hovered
-                    ToolTip.text: "Check every " + MusicLoudness.autoInterval + " seconds. Small corrections toward " + MusicLoudness.targetLufs + " LUFS. Manual − / + or Reset turns this off."
+                    ToolTip.text: "Checks shortly after a new song starts and every " + MusicLoudness.autoInterval + " s toward " + MusicLoudness.effectiveTargetLufs + " LUFS" + (MusicLoudness.outputDeviceName ? " (" + MusicLoudness.outputDeviceName + ")" : "") + ". Turns loud songs down up to −3 dB and quiet ones up by +1 dB. Manual − / + or Reset turns this off."
                     indicator: Rectangle {
                         implicitWidth: 16
                         implicitHeight: 16
@@ -305,7 +305,7 @@ Rectangle {
                     Accessible.name: "Measure this song and match its loudness"
                     onClicked: MusicLoudness.match()
                     ToolTip.visible: hovered
-                    ToolTip.text: MusicLoudness.matchMessage + ". Target: " + MusicLoudness.targetLufs + " LUFS."
+                    ToolTip.text: MusicLoudness.matchMessage + ". Target: " + MusicLoudness.effectiveTargetLufs + " LUFS" + (MusicLoudness.ceilingCapped ? " (capped by preset ceiling)" : "") + "."
                 }
                 LoudnessButton {
                     objectName: "musicLoudnessReset"

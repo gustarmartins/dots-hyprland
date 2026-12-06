@@ -15,16 +15,47 @@ Singleton {
     property QtObject sizes
     property string syntaxHighlightingTheme
 
-    // Transparency. The quadratic functions were derived from analysis of hand-picked transparency values.
+    // Multi-swatch wallpaper sampling catches both average tone and bright highlights on mixed wallpapers.
     ColorQuantizer {
         id: wallColorQuant
         property string wallpaperPath: Config.options.background.wallpaperPath
         property bool wallpaperIsVideo: wallpaperPath.endsWith(".mp4") || wallpaperPath.endsWith(".webm") || wallpaperPath.endsWith(".mkv") || wallpaperPath.endsWith(".avi") || wallpaperPath.endsWith(".mov")
         source: Qt.resolvedUrl(wallpaperIsVideo ? Config.options.background.thumbnailPath : Config.options.background.wallpaperPath)
-        depth: 0 // 2^0 = 1 color
-        rescaleSize: 10
+        depth: 3 // up to 8 dominant swatches so bright wallpaper patches are detected
+        rescaleSize: 24
     }
-    property real wallpaperVibrancy: (wallColorQuant.colors[0]?.hslSaturation + wallColorQuant.colors[0]?.hslLightness) / 2
+    property real wallpaperVibrancy: {
+        const list = wallColorQuant.colors;
+        if (!list || list.length === 0) return 0.35;
+        let sum = 0;
+        for (let i = 0; i < list.length; ++i)
+            sum += (list[i].hslSaturation + list[i].hslLightness) / 2;
+        return sum / list.length;
+    }
+    property real wallpaperMeanLuminance: {
+        const list = wallColorQuant.colors;
+        if (!list || list.length === 0) return m3colors.darkmode ? 0.16 : 0.84;
+        let sum = 0;
+        for (let i = 0; i < list.length; ++i) {
+            const c = list[i];
+            sum += 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        }
+        return Math.max(0, Math.min(1, sum / list.length));
+    }
+    property real wallpaperPeakLuminance: {
+        const list = wallColorQuant.colors;
+        if (!list || list.length === 0) return wallpaperMeanLuminance;
+        let extremum = m3colors.darkmode ? 0.0 : 1.0;
+        for (let i = 0; i < list.length; ++i) {
+            const c = list[i];
+            const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+            extremum = m3colors.darkmode ? Math.max(extremum, l) : Math.min(extremum, l);
+        }
+        return Math.max(0, Math.min(1, extremum));
+    }
+    // Contrast-aware luminance: blends global average with the brightest (dark mode) or darkest (light mode)
+    // wallpaper patch so dark text/icons never wash out over bright yellow/white hotspots.
+    property real wallpaperLuminance: Math.max(0, Math.min(1, 0.55 * wallpaperMeanLuminance + 0.45 * wallpaperPeakLuminance))
     property real autoBackgroundTransparency: { // y = 0.5768x^2 - 0.759x + 0.2896
         let x = wallpaperVibrancy
         let y = 0.5768 * (x * x) - 0.759 * (x) + 0.2896
@@ -33,6 +64,100 @@ Singleton {
     property real autoContentTransparency: 0.9
     property real backgroundTransparency: Config?.options.appearance.transparency.enable ? Config?.options.appearance.transparency.automatic ? autoBackgroundTransparency : Config?.options.appearance.transparency.backgroundTransparency : 0
     property real contentTransparency: Config?.options.appearance.transparency.automatic ? autoContentTransparency : Config?.options.appearance.transparency.contentTransparency
+
+    property QtObject liquidGlass: QtObject {
+        readonly property bool enabled: (Config?.options?.appearance?.transparency?.enable ?? false)
+            && (Config?.options?.appearance?.liquidGlass?.enable ?? false)
+        readonly property string style: Config?.options?.appearance?.liquidGlass?.style ?? "balanced"
+        readonly property real tintOpacity: Math.max(0.0, Math.min(0.90, Config?.options?.appearance?.liquidGlass?.tintOpacity ?? 0.28))
+        readonly property real intensity: Math.max(0, Math.min(1, Config?.options?.appearance?.liquidGlass?.intensity ?? 0.75))
+        readonly property real dispersion: Math.max(0, Math.min(1, Config?.options?.appearance?.liquidGlass?.dispersion ?? 0.55))
+        readonly property bool pointerGlint: Config?.options?.appearance?.liquidGlass?.pointerGlint ?? true
+        readonly property bool adaptiveContrast: Config?.options?.appearance?.liquidGlass?.adaptiveContrast ?? true
+        readonly property real backdropLuma: root.wallpaperLuminance
+        readonly property real backdropMismatch: root.m3colors.darkmode
+            ? Math.max(0, Math.min(1, (Math.max(backdropLuma, root.wallpaperPeakLuminance * 0.88) - 0.26) / 0.54))
+            : Math.max(0, Math.min(1, (0.64 - Math.min(backdropLuma, root.wallpaperPeakLuminance + 0.12)) / 0.54))
+
+        // Single-pass opacity calibration (never applied twice!):
+        // preserves genuine crystal glass clarity all the way down to 0% tintOpacity.
+        function calibratedOpacity(baseOpacity: real, standalone: bool): real {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            const clamped = Math.max(0.02, Math.min(1.0, baseOpacity));
+            if (!enabled)
+                return clamped;
+            const styled = style === "clear"
+                ? clamped * 0.62
+                : (style === "frosted" ? Math.min(0.86, clamped * 1.45 + 0.12) : clamped);
+            // Respect explicit ultra-clear user choices (tintOpacity <= 0.12) without forcing milky tint;
+            // adaptive foreground switching + optical text shadow guarantee legibility instead.
+            const boost = (standalone && adaptiveContrast && style !== "clear" && clamped > 0.12)
+                ? (0.06 * backdropMismatch)
+                : 0.0;
+            return Math.max(0.04, Math.min(0.88, styled + boost));
+        }
+
+        // Raw target opacities passed into GlassSurface (GlassSurface runs calibratedOpacity ONCE).
+        readonly property real barBaseOpacity: {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            if (!enabled) {
+                const raw = 1.0 - root.backgroundTransparency;
+                return (!Config.options.bar.showBackground && raw < 0.56) ? 0.62 : raw;
+            }
+            return tintOpacity;
+        }
+        // Crystal-clear frameless Liquid Glass pill opacity when showBackground is off AND borderless is on.
+        readonly property real barFramelessOpacity: {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            if (!enabled)
+                return 0.0;
+            return Math.max(0.04, tintOpacity * 0.85);
+        }
+        readonly property real barInnerPillOpacity: {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            return enabled ? Math.max(0.05, Math.min(0.32, tintOpacity * 0.45)) : 0.24;
+        }
+        readonly property color barGlassBaseColor: root.m3colors.darkmode
+            ? ColorUtils.mix(root.m3colors.m3surfaceContainer, "#12151d", 0.45)
+            : ColorUtils.mix(root.m3colors.m3surfaceContainerLowest, "#ffffff", 0.72)
+
+        // Apple WWDC25 adaptive foreground: estimate actual composited pill brightness (glass tint over wallpaper)
+        // so clear glass in Light mode over a dark wallpaper uses crisp light ink instead of black-on-dark-gray!
+        readonly property real barEffectiveLuma: {
+            const rawTarget = Config.options.bar.showBackground
+                ? barBaseOpacity
+                : (Config.options.bar.borderless ? barFramelessOpacity : barBaseOpacity);
+            const alpha = calibratedOpacity(rawTarget, true);
+            const bodyLuma = root.m3colors.darkmode ? 0.05 : 0.96;
+            return alpha * bodyLuma + (1.0 - alpha) * root.wallpaperMeanLuminance;
+        }
+        readonly property bool barUseLightInk: {
+            if (!enabled || !adaptiveContrast)
+                return root.m3colors.darkmode;
+            return barEffectiveLuma < 0.46;
+        }
+        readonly property color barForegroundColor: {
+            if (!enabled)
+                return root.colors.colOnLayer1;
+            if (!adaptiveContrast)
+                return root.colors.colOnLayer0;
+            return barUseLightInk ? "#f4f3f7" : "#15161a";
+        }
+        readonly property color barSubtleForegroundColor: Qt.alpha(barForegroundColor, 0.82)
+        readonly property color adaptiveShadowColor: barUseLightInk ? "#000000" : "#ffffff"
+        // Optical legibility drop-shadow opacity behind bar labels & icons when Liquid Glass is active.
+        readonly property real adaptiveShadowOpacity: {
+            if (!enabled || !adaptiveContrast)
+                return 0.0;
+            return barUseLightInk
+                ? Math.min(0.88, 0.68 + 0.20 * backdropMismatch)
+                : Math.min(0.55, 0.28 + 0.20 * backdropMismatch);
+        }
+    }
 
     m3colors: QtObject {
         property bool darkmode: true

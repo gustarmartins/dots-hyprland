@@ -1,0 +1,7 @@
+#!/bin/sh
+panel="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/ii/scripts/memory-panel.py"
+[ -f "$panel" ] || panel="$HOME/.local/libexec/memory-panel/memory-panel.py"
+case "${0##*/}" in
+    memory-cancel) exec /usr/bin/python3 -B "$panel" stop "$@" ;;
+    *) exec /usr/bin/python3 -B "$panel" list "$@" ;;
+esac

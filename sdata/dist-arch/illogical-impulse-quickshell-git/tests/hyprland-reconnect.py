@@ -23,6 +23,9 @@ env.update(XDG_RUNTIME_DIR=str(runtime), HYPRLAND_INSTANCE_SIGNATURE="test",
 state = {"workspace": 1, "address": "0x100"}
 requests = []
 stopping = threading.Event()
+hold_clients = threading.Event()
+captured_clients = threading.Event()
+release_clients = threading.Event()
 
 
 def listen(name):
@@ -56,7 +59,13 @@ def serve_requests(server):
                 "j/clients": [window] if state["address"] else [],
                 "j/activewindow": window if state["address"] else {},
             }
-            client.sendall(json.dumps(responses.get(request, {})).encode())
+            answer = json.dumps(responses.get(request, {})).encode()
+            if request == "j/clients" and hold_clients.is_set():
+                hold_clients.clear()
+                captured_clients.set()
+                if not release_clients.wait(5):
+                    raise RuntimeError("Fixture did not release the old client list")
+            client.sendall(answer)
 
 
 fixture = output / "shell.qml"
@@ -68,6 +77,7 @@ ShellRoot {
  property var monitors: Hyprland.monitors.values
  IpcHandler {
   target: "test"
+  function refresh(): void { Hyprland.refreshToplevels(); }
   function state(): string { return JSON.stringify({
    workspace: Hyprland.focusedWorkspace?.id ?? -1,
    workspaces: Hyprland.workspaces.values.map(w=>w.id),
@@ -134,12 +144,53 @@ try:
             until(lambda: read_state()["workspace"] == workspace)
             until(lambda: read_state()["clients"] == [] and read_state()["active"] == "")
         checks.append("repeated reconnect and empty active window recover")
+        def refresh():
+            subprocess.run([binary, "-p", str(fixture), "ipc", "call", "test", "refresh"],
+                           env=env, capture_output=True, check=True, timeout=2)
+
+        def hold_refresh():
+            captured_clients.clear()
+            release_clients.clear()
+            hold_clients.set()
+            refresh()
+            assert captured_clients.wait(2)
+            return requests.count("j/clients")
+
+        state["address"] = "0x300"
+        refresh()
+        until(lambda: read_state()["clients"] == ["0x300"])
+        previous = hold_refresh()
+        state["address"] = ""
+        event_client.sendall(b"closewindow>>300\n")
+        until(lambda: read_state()["clients"] == [])
+        release_clients.set()
+        until(lambda: requests.count("j/clients") > previous)
+        until(lambda: read_state()["clients"] == [])
+        checks.append("a late client list cannot resurrect a closed window")
+
+        # On reconnect a new full reconciliation may arrive while an ordinary
+        # request is in flight. It must still remove windows closed offline.
+        state["address"] = "0x400"
+        refresh()
+        until(lambda: read_state()["clients"] == ["0x400"])
+        previous = hold_refresh()
+        state["address"] = ""
+        event_client.close()
+        event_client, _ = until(lambda: event_server.accept())
+        # A raw event round trip establishes that the reconnect was processed.
+        event_client.sendall(b"workspacev2>>8,8\n")
+        until(lambda: read_state()["workspace"] == 8)
+        release_clients.set()
+        until(lambda: requests.count("j/clients") > previous)
+        until(lambda: read_state()["clients"] == [])
+        checks.append("reconnect reconciliation survives an outstanding ordinary refresh")
         count = len(requests)
         time.sleep(.6)
         assert len(requests) == count, "unexpected periodic snapshot polling"
         checks.append("healthy connection does not poll snapshots")
         print(json.dumps({"checks": checks, "output": str(output)}, indent=2))
 finally:
+    release_clients.set()
     if process:
         process.terminate()
         process.wait(timeout=5)

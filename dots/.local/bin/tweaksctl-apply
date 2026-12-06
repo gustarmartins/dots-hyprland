@@ -1,0 +1,431 @@
+#!/usr/bin/python3 -I
+"""tweaksctl-apply - Strictly allowlisted privileged actuator for Super+I -> System tuning.
+
+Invoked explicitly via pkexec or sudo. Supports applying or reverting multiple
+system-level Arch Linux gaming/audio/CachyOS tweaks in ONE polkit authorization,
+with automatic timestamped backups in /var/lib/dots-tweaks/backups.
+"""
+import argparse
+import datetime
+import glob
+import grp
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import syslog
+from pathlib import Path
+
+BACKUP_DIR = Path("/var/lib/dots-tweaks/backups")
+
+SYSCTL_GAMING = Path("/etc/sysctl.d/90-dots-gaming.conf")
+SYSCTL_NETWORK = Path("/etc/sysctl.d/90-dots-network.conf")
+SYSCTL_VM = Path("/etc/sysctl.d/90-dots-vm.conf")
+MODULES_NTSYNC = Path("/etc/modules-load.d/ntsync.conf")
+MODULES_NETWORK = Path("/etc/modules-load.d/90-dots-network.conf")
+LIMITS_REALTIME = Path("/etc/security/limits.d/99-realtime-privileges.conf")
+LIMITS_PIPEWIRE = Path("/etc/security/limits.d/95-pipewire.conf")
+LIMITS_GAMEMODE = Path("/etc/security/limits.d/10-gamemode.conf")
+LIMITS_NOFILE = Path("/etc/security/limits.d/90-dots-nofile.conf")
+UDEV_AUDIO_POWER = Path("/etc/udev/rules.d/90-dots-audio-power.rules")
+UDEV_HPET = Path("/etc/udev/rules.d/40-dots-hpet-permissions.rules")
+UDEV_IOSCHED = Path("/etc/udev/rules.d/60-dots-ioscheduler.rules")
+TMPFILES_THP = Path("/etc/tmpfiles.d/90-dots-thp.conf")
+MODPROBE_HDA = Path("/etc/modprobe.d/90-dots-hda-power.conf")
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise RuntimeError("This operation requires root privileges (run via pkexec or sudo).")
+
+
+def validate_user(username: str) -> str:
+    if not username or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username):
+        raise ValueError(f"Invalid username: {username!r}")
+    pwd.getpwnam(username)
+    return username
+
+
+def backup_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    safe = str(path).lstrip("/").replace("/", "__")
+    dest = BACKUP_DIR / f"{safe}.{stamp}.bak"
+    shutil.copy2(path, dest)
+    return str(dest)
+
+
+def write_file(path: Path, content: str) -> str | None:
+    bak = backup_file(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return bak
+
+
+def run_cmd(args: list[str], timeout: int = 60, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=check)
+
+
+def ensure_group(name: str) -> None:
+    try:
+        grp.getgrnam(name)
+    except KeyError:
+        run_cmd(["groupadd", "-r", name])
+
+
+def add_user_to_group(user: str, group: str) -> None:
+    ensure_group(group)
+    run_cmd(["usermod", "-aG", group, user])
+
+
+def upsert_sysctl_kv(path: Path, key: str, value: str) -> str | None:
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else [
+        "# Managed by dots-hyprland System tuning"
+    ]
+    out = []
+    replaced = False
+    for line in lines:
+        if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+            out.append(f"{key} = {value}")
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.append(f"{key} = {value}")
+    bak = write_file(path, "\n".join(out) + "\n")
+    run_cmd(["sysctl", "-w", f"{key}={value}"])
+    return bak
+
+
+def remove_sysctl_kv(path: Path, key: str) -> str | None:
+    if not path.is_file():
+        return None
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept = [l for l in lines if not re.match(rf"^\s*{re.escape(key)}\s*=", l)]
+    bak = backup_file(path)
+    if all(not l.strip() or l.strip().startswith("#") for l in kept):
+        path.unlink()
+    else:
+        path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return bak
+
+
+def update_bootloader_param(key: str, value: str | None) -> dict:
+    """Add or remove a kernel parameter cleanly in GRUB or systemd-boot."""
+    grub = Path("/etc/default/grub")
+    if grub.is_file():
+        bak = backup_file(grub)
+        text = grub.read_text(encoding="utf-8")
+        m = re.search(r'^GRUB_CMDLINE_LINUX_DEFAULT="(.*)"$', text, re.M)
+        if not m:
+            raise RuntimeError("Could not find GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub")
+        tokens = [t for t in m.group(1).split() if t != key and not t.startswith(f"{key}=")]
+        if value is not None:
+            tokens.append(f"{key}={value}" if value != "" else key)
+        new_line = f'GRUB_CMDLINE_LINUX_DEFAULT="{" ".join(tokens)}"'
+        grub_cfg = Path("/boot/grub/grub.cfg")
+        if not grub_cfg.exists() and Path("/boot/grub2/grub.cfg").exists():
+            grub_cfg = Path("/boot/grub2/grub.cfg")
+        mkcfg = shutil.which("grub-mkconfig") or shutil.which("grub2-mkconfig")
+        if not mkcfg:
+            raise RuntimeError("GRUB configuration generator unavailable")
+        grub.write_text(re.sub(r'^GRUB_CMDLINE_LINUX_DEFAULT=".*"$', new_line, text, count=1, flags=re.M),
+                        encoding="utf-8")
+        run_cmd([mkcfg, "-o", str(grub_cfg)], timeout=90)
+        return {"bootloader": "grub", "backup": bak, "rebootRequired": True}
+
+    for entries_dir in (Path("/boot/loader/entries"), Path("/efi/loader/entries")):
+        if entries_dir.is_dir():
+            updated = []
+            for entry in sorted(entries_dir.glob("*.conf")):
+                txt = entry.read_text(encoding="utf-8")
+                m = re.search(r"^options\s+(.*)$", txt, re.M)
+                if not m:
+                    continue
+                backup_file(entry)
+                tokens = [t for t in m.group(1).split() if t != key and not t.startswith(f"{key}=")]
+                if value is not None:
+                    tokens.append(f"{key}={value}" if value != "" else key)
+                entry.write_text(re.sub(r"^options\s+.*$", "options " + " ".join(tokens), txt, count=1, flags=re.M),
+                                 encoding="utf-8")
+                updated.append(entry.name)
+            if updated:
+                return {"bootloader": "systemd-boot", "entries": updated, "rebootRequired": True}
+    raise RuntimeError("Unsupported bootloader (neither GRUB nor systemd-boot entries found).")
+
+
+def reload_udev(*matches: str) -> None:
+    run_cmd(["udevadm", "control", "--reload-rules"])
+    for match in matches:
+        run_cmd(["udevadm", "trigger", "--action=change", "--settle", match])
+
+
+def apply_tweak(tid: str, user: str) -> dict:
+    if tid == "realtime_audio_privileges":
+        add_user_to_group(user, "realtime")
+        add_user_to_group(user, "audio")
+        b1 = write_file(
+            LIMITS_REALTIME,
+            "@realtime - rtprio 98\n@realtime - memlock unlimited\n@realtime - nice -11\n"
+            "@audio    - rtprio 95\n@audio    - memlock unlimited\n@audio    - nice -11\n",
+        )
+        b2 = write_file(LIMITS_PIPEWIRE, "@pipewire - rtprio 95\n@pipewire - memlock unlimited\n")
+        return {"ok": True, "reloginRequired": True, "backups": [b for b in (b1, b2) if b]}
+
+    if tid == "usb_audio_no_autosuspend":
+        b1 = write_file(
+            UDEV_AUDIO_POWER,
+            "# dots-hyprland System tuning: keep USB Audio DACs & HID mice/tablets awake\n"
+            'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="01", TEST=="../power/control", ATTR{../power/control}="on"\n'
+            'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="01", TEST=="../power/autosuspend_delay_ms", ATTR{../power/autosuspend_delay_ms}="-1"\n'
+            'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="03", TEST=="../power/control", ATTR{../power/control}="on"\n'
+            'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="03", TEST=="../power/autosuspend_delay_ms", ATTR{../power/autosuspend_delay_ms}="-1"\n',
+        )
+        b2 = write_file(
+            MODPROBE_HDA,
+            "# Disable snd_hda_intel power-save popping on analog audio\n"
+            "options snd_hda_intel power_save=0 power_save_controller=N\n",
+        )
+        ps = Path("/sys/module/snd_hda_intel/parameters/power_save")
+        if ps.is_file():
+            ps.write_text("0\n", encoding="utf-8")
+        reload_udev("--subsystem-match=usb")
+        return {"ok": True, "backups": [b for b in (b1, b2) if b]}
+
+    if tid == "ntsync_module":
+        bak = write_file(MODULES_NTSYNC, "ntsync\n")
+        run_cmd(["modprobe", "ntsync"], check=True)
+        return {"ok": True, "backup": bak}
+
+    if tid == "split_lock_mitigate":
+        bak = upsert_sysctl_kv(SYSCTL_GAMING, "kernel.split_lock_mitigate", "0")
+        return {"ok": True, "backup": bak}
+
+    if tid == "vm_max_map_count":
+        bak = upsert_sysctl_kv(SYSCTL_GAMING, "vm.max_map_count", "1048576")
+        return {"ok": True, "backup": bak}
+
+    if tid == "gaming_limits_nofile":
+        bak = write_file(LIMITS_NOFILE, "* soft nofile 524288\n* hard nofile 1048576\n")
+        return {"ok": True, "backup": bak, "reloginRequired": True}
+
+    if tid == "gamemode_ready":
+        add_user_to_group(user, "gamemode")
+        bak = write_file(LIMITS_GAMEMODE, "@gamemode - nice -10\n")
+        return {"ok": True, "backup": bak, "reloginRequired": True}
+
+    if tid == "timer_permissions":
+        ensure_group("realtime")
+        bak = write_file(
+            UDEV_HPET,
+            '# CachyOS / Pro-Audio high-resolution timer & DMA latency permissions\n'
+            'KERNEL=="rtc0", GROUP="realtime", MODE="0660"\n'
+            'KERNEL=="hpet", GROUP="realtime", MODE="0660"\n'
+            'DEVPATH=="/devices/virtual/misc/cpu_dma_latency", OWNER="root", GROUP="realtime", MODE="0660"\n',
+        )
+        reload_udev("--sysname-match=hpet", "--sysname-match=rtc0", "--sysname-match=cpu_dma_latency")
+        return {"ok": True, "backup": bak}
+
+    if tid == "nmi_watchdog_off":
+        bak = upsert_sysctl_kv(SYSCTL_GAMING, "kernel.nmi_watchdog", "0")
+        return {"ok": True, "backup": bak}
+
+    if tid == "thp_madvise":
+        bak = write_file(
+            TMPFILES_THP,
+            "w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\n"
+            "w /sys/kernel/mm/transparent_hugepage/defrag  - - - - defer+madvise\n",
+        )
+        for p, val in (
+            ("/sys/kernel/mm/transparent_hugepage/enabled", "madvise\n"),
+            ("/sys/kernel/mm/transparent_hugepage/defrag", "defer+madvise\n"),
+        ):
+            if Path(p).is_file():
+                Path(p).write_text(val, encoding="utf-8")
+        return {"ok": True, "backup": bak}
+
+    if tid == "kernel_preemption":
+        info = update_bootloader_param("preempt", "full")
+        return {"ok": True, **info}
+
+    if tid == "process_priority_manager":
+        run_cmd(["systemctl", "enable", "--now", "ananicy-cpp.service"])
+        return {"ok": True}
+
+    if tid == "tcp_bbr_cake":
+        mod_dep = Path(f"/lib/modules/{platform.release()}/modules.dep")
+        dep_txt = mod_dep.read_text(encoding="utf-8", errors="ignore") if mod_dep.is_file() else ""
+        cake_avail = "/sch_cake.ko" in dep_txt or Path("/sys/module/sch_cake").is_dir()
+        qdisc = "cake" if cake_avail else "fq"
+        mods = "tcp_bbr\n" + ("sch_cake\n" if cake_avail else "sch_fq\n")
+        b1 = write_file(MODULES_NETWORK, mods)
+        run_cmd(["modprobe", "tcp_bbr"])
+        run_cmd(["modprobe", "sch_cake" if cake_avail else "sch_fq"])
+        b2 = write_file(
+            SYSCTL_NETWORK,
+            "# dots-hyprland System tuning: TCP and default queue profile\n"
+            f"net.core.default_qdisc = {qdisc}\n"
+            "net.ipv4.tcp_congestion_control = bbr\n"
+            "net.ipv4.tcp_fastopen = 3\n",
+        )
+        run_cmd(["sysctl", "-p", str(SYSCTL_NETWORK)])
+        return {"ok": True, "qdisc": qdisc, "backups": [b for b in (b1, b2) if b]}
+
+    if tid == "io_schedulers_udev":
+        bak = write_file(
+            UDEV_IOSCHED,
+            "# dots-hyprland System tuning: per-drive I/O scheduler profile\n"
+            'ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"\n'
+            'ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"\n'
+            'ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"\n',
+        )
+        reload_udev("--subsystem-match=block")
+        return {"ok": True, "backup": bak}
+
+    if tid == "fstrim_timer":
+        run_cmd(["systemctl", "enable", "--now", "fstrim.timer"])
+        return {"ok": True}
+
+    if tid == "paccache_timer":
+        run_cmd(["systemctl", "enable", "--now", "paccache.timer"])
+        return {"ok": True}
+
+    if tid == "vm_zram_responsiveness":
+        bak = write_file(
+            SYSCTL_VM,
+            "# dots-hyprland System tuning: ZRAM & bounded dirty writeback\n"
+            "vm.page-cluster = 0\n"
+            "vm.dirty_ratio = 0\n"
+            "vm.dirty_background_ratio = 0\n"
+            "vm.dirty_bytes = 268435456\n"
+            "vm.dirty_background_bytes = 33554432\n",
+        )
+        run_cmd(["sysctl", "-p", str(SYSCTL_VM)])
+        return {"ok": True, "backup": bak}
+
+    raise ValueError(f"Unknown or non-system tweak id: {tid}")
+
+
+def revert_tweak(tid: str) -> dict:
+    if tid == "usb_audio_no_autosuspend":
+        for p in (UDEV_AUDIO_POWER, MODPROBE_HDA):
+            if p.is_file():
+                backup_file(p)
+                p.unlink()
+        reload_udev("--subsystem-match=usb")
+        return {"ok": True}
+    if tid == "ntsync_module":
+        if MODULES_NTSYNC.is_file():
+            backup_file(MODULES_NTSYNC)
+            MODULES_NTSYNC.unlink()
+        return {"ok": True}
+    if tid == "split_lock_mitigate":
+        remove_sysctl_kv(SYSCTL_GAMING, "kernel.split_lock_mitigate")
+        run_cmd(["sysctl", "-w", "kernel.split_lock_mitigate=1"])
+        return {"ok": True}
+    if tid == "nmi_watchdog_off":
+        remove_sysctl_kv(SYSCTL_GAMING, "kernel.nmi_watchdog")
+        run_cmd(["sysctl", "-w", "kernel.nmi_watchdog=1"])
+        return {"ok": True}
+    if tid == "gaming_limits_nofile":
+        if LIMITS_NOFILE.is_file():
+            backup_file(LIMITS_NOFILE)
+            LIMITS_NOFILE.unlink()
+        return {"ok": True, "reloginRequired": True}
+    if tid == "timer_permissions":
+        if UDEV_HPET.is_file():
+            backup_file(UDEV_HPET)
+            UDEV_HPET.unlink()
+            reload_udev("--sysname-match=hpet", "--sysname-match=rtc0", "--sysname-match=cpu_dma_latency")
+        return {"ok": True}
+    if tid == "thp_madvise":
+        if TMPFILES_THP.is_file():
+            backup_file(TMPFILES_THP)
+            TMPFILES_THP.unlink()
+        return {"ok": True}
+    if tid == "kernel_preemption":
+        info = update_bootloader_param("preempt", None)
+        return {"ok": True, **info}
+    if tid == "process_priority_manager":
+        run_cmd(["systemctl", "disable", "--now", "ananicy-cpp.service"])
+        return {"ok": True}
+    if tid == "tcp_bbr_cake":
+        for p in (SYSCTL_NETWORK, MODULES_NETWORK):
+            if p.is_file():
+                backup_file(p)
+                p.unlink()
+        return {"ok": True}
+    if tid == "io_schedulers_udev":
+        if UDEV_IOSCHED.is_file():
+            backup_file(UDEV_IOSCHED)
+            UDEV_IOSCHED.unlink()
+            reload_udev("--subsystem-match=block")
+        return {"ok": True}
+    if tid == "fstrim_timer":
+        run_cmd(["systemctl", "disable", "--now", "fstrim.timer"])
+        return {"ok": True}
+    if tid == "paccache_timer":
+        run_cmd(["systemctl", "disable", "--now", "paccache.timer"])
+        return {"ok": True}
+    if tid == "vm_zram_responsiveness":
+        if SYSCTL_VM.is_file():
+            backup_file(SYSCTL_VM)
+            SYSCTL_VM.unlink()
+        return {"ok": True}
+    raise ValueError(f"Tweak is not revertible: {tid}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Privileged actuator for dots-hyprland System tuning")
+    ap.add_argument("--user", required=True, help="Target desktop username for group membership tweaks")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--apply", nargs="+", metavar="ID", help="Apply one or more system tweak IDs")
+    group.add_argument("--revert", nargs="+", metavar="ID", help="Revert one or more system tweak IDs")
+    args = ap.parse_args()
+
+    try:
+        require_root()
+        user = validate_user(args.user)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        raise SystemExit(1)
+
+    results = {}
+    relogin = False
+    reboot = False
+    all_ok = True
+    ids = args.apply or args.revert
+    action = "apply" if args.apply else "revert"
+
+    syslog.openlog("dots-tweaks")
+    for tid in ids:
+        try:
+            r = apply_tweak(tid, user) if action == "apply" else revert_tweak(tid)
+            results[tid] = r
+            relogin = relogin or bool(r.get("reloginRequired"))
+            reboot = reboot or bool(r.get("rebootRequired"))
+        except Exception as exc:
+            all_ok = False
+            results[tid] = {"ok": False, "error": str(exc)}
+        outcome = "finished" if results[tid]["ok"] else "failed"
+        syslog.syslog(json.dumps({"action": action, "profile": tid, "result": outcome}))
+
+    print(json.dumps({
+        "ok": all_ok,
+        "action": action,
+        "reloginRequired": relogin,
+        "rebootRequired": reboot,
+        "results": results,
+    }))
+    if not all_ok:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

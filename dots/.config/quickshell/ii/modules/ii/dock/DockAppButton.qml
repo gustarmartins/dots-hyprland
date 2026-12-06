@@ -1,138 +1,73 @@
-import qs.services
-import qs.modules.common
-import qs.modules.common.functions
-import Qt5Compat.GraphicalEffects
+pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Widgets
+import qs.services
+import qs.modules.common
+import qs.modules.common.widgets
 
 DockButton {
     id: root
-    property var appToplevel
-    property var appListRoot
-    property int lastFocused: -1
-    property real iconSize: 35
-    property real countDotWidth: 10
-    property real countDotHeight: 4
-    property bool appIsActive: appToplevel.toplevels.find(t => (t.activated == true)) !== undefined
-
-    readonly property bool isSeparator: appToplevel.appId === "SEPARATOR"
-    property var desktopEntry: DesktopEntries.heuristicLookup(appToplevel.appId)
-    enabled: !isSeparator
-    implicitWidth: isSeparator ? 1 : implicitHeight - topInset - bottomInset
-
-    Connections {
-        target: DesktopEntries
-
-        function onApplicationsChanged() {
-            root.desktopEntry = DesktopEntries.heuristicLookup(appToplevel.appId);
-        }
+    objectName: "dock-app-" + app.appId
+    required property var app
+    required property var appList
+    readonly property var entry: {
+        const entries = DesktopEntries.applications.values;
+        return DesktopEntries.heuristicLookup(app.appId);
     }
-
-    Loader {
-        active: isSeparator
-        anchors {
-            fill: parent
-            topMargin: dockVisualBackground.margin + dockRow.padding + Appearance.rounding.normal
-            bottomMargin: dockVisualBackground.margin + dockRow.padding + Appearance.rounding.normal
-        }
-        sourceComponent: DockSeparator {}
+    readonly property bool activeApp: app.toplevels.some(win => win?.activated)
+    readonly property int count: app.toplevels.length
+    label: entry?.name || app.appId
+    showLabel: count === 0
+    onHoveredChanged: if (appList) appList.hover(root, hovered)
+    function launch() {
+        if (entry && !CryoDAppLaunch.launch(entry)) entry.execute();
     }
-
-    Loader {
-        anchors.fill: parent
-        active: appToplevel.toplevels.length > 0
-        sourceComponent: MouseArea {
-            id: mouseArea
-            anchors.fill: parent
-            hoverEnabled: true
-            acceptedButtons: Qt.NoButton
-            onEntered: {
-                appListRoot.lastHoveredButton = root
-                appListRoot.buttonHovered = true
-                lastFocused = appToplevel.toplevels.length - 1
-            }
-            onExited: {
-                if (appListRoot.lastHoveredButton === root) {
-                    appListRoot.buttonHovered = false
-                }
-            }
-        }
-    }
-
     onClicked: {
-        if (appToplevel.toplevels.length === 0) {
-            root.desktopEntry?.execute();
-            return;
-        }
-        lastFocused = (lastFocused + 1) % appToplevel.toplevels.length
-        appToplevel.toplevels[lastFocused].activate()
+        appList.dismiss();
+        if (!count) { launch(); return; }
+        const active = app.toplevels.findIndex(win => win?.activated);
+        app.toplevels[(active + 1) % count]?.activate();
     }
+    middleClickAction: () => launch()
+    altAction: () => TaskbarApps.togglePin(app.appId, appList.placement.output)
 
-    middleClickAction: () => {
-        root.desktopEntry?.execute();
-    }
-
-    altAction: () => {
-        TaskbarApps.togglePin(appToplevel.appId);
-    }
-
-    contentItem: Loader {
-        active: !isSeparator
-        sourceComponent: Item {
+    contentItem: Item {
+        IconImage {
+            id: icon
             anchors.centerIn: parent
-
-            Loader {
-                id: iconImageLoader
-                anchors {
-                    left: parent.left
-                    right: parent.right
-                    verticalCenter: parent.verticalCenter
-                }
-                active: !root.isSeparator
-                sourceComponent: IconImage {
-                    source: Quickshell.iconPath(AppSearch.guessIcon(appToplevel.appId), "image-missing")
-                    implicitSize: root.iconSize
-                }
+            implicitSize: Math.round(root.size * 0.72)
+            readonly property string themeIcon: root.entry?.icon || AppSearch.guessIcon(root.app.appId)
+            source: themeIcon === "image-missing" ? "" : Quickshell.iconPath(themeIcon, true)
+            visible: source.toString().length > 0
+            layer.enabled: Config.options.dock.monochromeIcons
+            layer.effect: MultiEffect {
+                saturation: -1
+                colorization: 0.65
+                colorizationColor: Appearance.liquidGlass.barForegroundColor
             }
-
-            Loader {
-                active: Config.options.dock.monochromeIcons
-                anchors.fill: iconImageLoader
-                sourceComponent: Item {
-                    Desaturate {
-                        id: desaturatedIcon
-                        visible: false // There's already color overlay
-                        anchors.fill: parent
-                        source: iconImageLoader
-                        desaturation: 0.8
-                    }
-                    ColorOverlay {
-                        anchors.fill: desaturatedIcon
-                        source: desaturatedIcon
-                        color: ColorUtils.transparentize(Appearance.colors.colPrimary, 0.9)
-                    }
-                }
-            }
-
-            RowLayout {
-                spacing: 3
-                anchors {
-                    top: iconImageLoader.bottom
-                    topMargin: 2
-                    horizontalCenter: parent.horizontalCenter
-                }
-                Repeater {
-                    model: Math.min(appToplevel.toplevels.length, 3)
-                    delegate: Rectangle {
-                        required property int index
-                        radius: Appearance.rounding.full
-                        implicitWidth: (appToplevel.toplevels.length <= 3) ? 
-                            root.countDotWidth : root.countDotHeight // Circles when too many
-                        implicitHeight: root.countDotHeight
-                        color: appIsActive ? Appearance.colors.colPrimary : ColorUtils.transparentize(Appearance.colors.colOnLayer0, 0.4)
-                    }
+        }
+        MaterialSymbol {
+            anchors.centerIn: parent
+            visible: !icon.visible
+            text: "apps"
+            iconSize: Math.round(root.size * 0.62)
+            color: Appearance.liquidGlass.barForegroundColor
+        }
+        Row {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            spacing: 2
+            Repeater {
+                model: Math.min(3, root.count)
+                Rectangle {
+                    required property int index
+                    width: index === 0 && root.activeApp ? 10 : 3
+                    height: 3
+                    radius: 2
+                    color: root.activeApp ? Appearance.m3colors.m3primary : Appearance.liquidGlass.barSubtleForegroundColor
+                    Behavior on width { NumberAnimation { duration: WorkspaceMotion.duration } }
                 }
             }
         }

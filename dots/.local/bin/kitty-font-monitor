@@ -200,10 +200,8 @@ def clean_description(desc):
 
 
 def monitor_selector(monitor):
-    # Match vrrctl's convention: ARZOPA and noisy EDID serials use connector name.
+    # Match vrrctl's convention: noisy EDID serial descriptions fall back to connector name.
     name = monitor.get('name') or ''
-    if monitor.get('model') == 'ARZOPA' and name == 'HDMI-A-1':
-        return name
     desc = monitor.get('description') or ''
     if clean_description(desc):
         return 'desc:' + desc
@@ -378,27 +376,30 @@ def apply_live(cfg, target_pid=None, reload_config=False, on_event=False, wait_s
     if reload_config and not force and not cfg['reload_on_fontctl']:
         return {'applied': 0, 'skipped': 'reload_on_fontctl_off', 'errors': []}
 
-    conf_size = read_kitty_conf_size()
-    raw_monitors = hyprctl_json('monitors') or []
-    monitors_by_id = {m.get('id'): m for m in raw_monitors if 'id' in m}
-    raw_clients = hyprctl_json('clients') or []
-
-    # Map Kitty PID -> list of monitor dicts (focus order: focused first)
-    pid_monitors = {}
-    for client in raw_clients:
-        if client.get('class') != 'kitty':
-            continue
-        pid = client.get('pid')
-        mon = monitors_by_id.get(client.get('monitor'))
-        if pid is None:
-            continue
-        pid_monitors.setdefault(pid, []).append((bool(client.get('focused')), mon))
-
     if target_pid is not None:
         addr = wait_for_kitty_socket(target_pid) if wait_socket else kitty_sockets().get(target_pid)
         socks = {target_pid: addr} if addr else {}
     else:
         socks = kitty_sockets()
+
+    if not socks:
+        return {'applied': 0, 'total': 0, 'errors': []}
+
+    conf_size = read_kitty_conf_size()
+    raw_monitors = hyprctl_json('monitors') or []
+    monitors_by_id = {m.get('id'): m for m in raw_monitors if 'id' in m}
+    raw_clients = hyprctl_json('clients') or []
+
+    # Map verified live Kitty PID -> list of monitor dicts (focus order: focused first).
+    # Matching by verified Kitty PID (not class == 'kitty') ensures custom --class
+    # Kitty windows (e.g. codex-clean-*, vmscope-float) inherit per-monitor sizing.
+    pid_monitors = {}
+    for client in raw_clients:
+        pid = client.get('pid')
+        if pid not in socks:
+            continue
+        mon = monitors_by_id.get(client.get('monitor'))
+        pid_monitors.setdefault(pid, []).append((bool(client.get('focused')), mon))
 
     jobs = []
     for pid, address in sorted(socks.items()):

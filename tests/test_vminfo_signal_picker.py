@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the manager's real X handler and pidfd signalling on disposable children."""
+"""Exercise quick and reviewed signal bindings on disposable children."""
 import contextlib
 import io
 import os
@@ -15,40 +15,48 @@ SOURCE = Path(__file__).resolve().parents[1] / 'dots/.local/bin/vminfo'
 
 
 class SignalPicker(unittest.TestCase):
-    def test_x_remembers_the_signal_and_needs_one_confirmation(self):
-        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home):
+    def test_review_remembers_only_confirmed_signal_and_quick_default_is_independent(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, XDG_STATE_HOME=home,
+                                                               XDG_CONFIG_HOME=home):
             lib = runpy.run_path(str(SOURCE))
-            send = lib['run_signal_action']
-            scope = send.__globals__
+            scope = lib['process_command'].__globals__
             manager = lib['ProcessManager']()
             term = Mock()
-            def press_x(child, choice, expected):
-                pid = str(child.pid)
-                identity = lib['read_process_identity'](pid)
-                row = {'pid':pid, 'comm':'sleep', 'rss':4096, 'swap':0, 'uid':os.getuid()}
-                manager.enter([row], False)
-                manager.selected.add(pid)
-                manager.identities[pid] = identity
-                with patch.dict(scope, keyboard_input=Mock(return_value=choice), get_enriched_processes=lambda: []), contextlib.redirect_stdout(io.StringIO()):
-                    manager.handle_key('x',term,0,0,10)
-                    scope['keyboard_input'].assert_called_once()
-                    self.assertIn('Signal [' + expected + ']', scope['keyboard_input'].call_args.args[0])
-                self.assertFalse(manager.selected)
-            for choice,default,expected in [('STOP','TERM','STOP'),('CONT','STOP','CONT'),('KILL','CONT','KILL'),('','KILL','KILL')]:
-                child = subprocess.Popen(['/usr/bin/sleep','30'])
+            with subprocess.Popen(['/usr/bin/sleep', '30']) as child:
                 try:
-                    press_x(child,choice,default)
-                    self.assertEqual(manager.notice, 'SIG' + expected + ' sent to 1 selected.')
-                    if expected == 'KILL':
-                        self.assertEqual(child.wait(3), -signal.SIGKILL)
-                    if expected == 'STOP':
-                        _, status = os.waitpid(child.pid, os.WUNTRACED)
-                        self.assertTrue(os.WIFSTOPPED(status))
+                    pid = str(child.pid)
+                    ident = lib['read_process_identity'](pid)
+                    row = dict(pid=pid, comm='sleep', rss=4096, swap=0, **ident)
+                    manager.enter([row], False)
+                    self.assertTrue(manager.select(row))
+                    def press(key, answers):
+                        prompt = Mock(side_effect=answers)
+                        with patch.dict(scope, keyboard_input=prompt), contextlib.redirect_stdout(io.StringIO()):
+                            manager.handle_key(key, term, 0, 0, 10)
+                        self.assertEqual(len(answers), prompt.call_count)
+                        if manager.action.child:
+                            self.assertEqual(manager.action.child.wait(4), 0)
+                            self.assertTrue(manager.action.poll())
+                        self.assertTrue(manager.active)
+                        self.assertIn(pid, manager.selected)
+                    press('X', ['STOP', 'n'])
+                    self.assertEqual(lib['preferred_signal'](), 'TERM')
+                    press('X', ['STOP', 'y'])
+                    self.assertTrue(os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1]))
+                    self.assertEqual(lib['preferred_signal'](), 'STOP')
+                    press('X', ['CONT', 'yes'])
+                    term.reset_mock()
+                    press('x', [])
+                    self.assertEqual(child.wait(3), -signal.SIGTERM)
+                    term.suspend.assert_not_called()
+                    manager.refresh([])
+                    self.assertFalse(manager.selected)
+                    self.assertEqual(lib['preferred_signal'](), 'CONT')
                 finally:
                     if child.poll() is None:
                         child.kill()
-                        child.wait(3)
-            self.assertEqual(runpy.run_path(str(SOURCE))['preferred_signal'](),'KILL')
+                    if manager.action.log:
+                        manager.action.log.close()
 
 
 if __name__ == '__main__':

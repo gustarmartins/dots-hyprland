@@ -25,13 +25,20 @@ class AndroidDemandTest(unittest.TestCase):
         self.states = self.base / "states.json"
         self.states.write_text("{}")
         self.known = self.base / "endpoints"
-        self.known.write_text("100.64.0.10:7777|SM-S711B|36\n100.64.0.11:6666|SM-S918B|37\n")
+        self.known.write_text("100.64.0.10:7777|TEST-MODEL-B|36\n100.64.0.11:6666|TEST-MODEL-A|37\n")
+        self.devices_cfg = self.base / "devices.json"
+        self.devices_cfg.write_text(json.dumps({
+            "phoneb": {"models": ["TEST-MODEL-B"], "aliases": ["phoneb", "devb"]},
+            "phonea": {"models": ["TEST-MODEL-A"], "aliases": ["phonea", "deva"]},
+        }))
         fake = self.base / "adb"
         fake.write_bytes((ROOT / "tests/fixtures/fake_adb_on_demand.py").read_bytes())
         fake.chmod(0o755)
         self.env = {**os.environ, "PATH": str(self.base) + os.pathsep + os.environ["PATH"],
                     "ANDROID_ADB_BINARY": str(fake), "ANDROID_ADB_DEMAND_TOOL": str(TOOL),
-                    "ADB_KNOWN_ENDPOINTS_FILE": str(self.known), "XDG_RUNTIME_DIR": str(self.base),
+                    "ADB_KNOWN_ENDPOINTS_FILE": str(self.known),
+                    "ADBC_DEVICES_FILE": str(self.devices_cfg),
+                    "XDG_RUNTIME_DIR": str(self.base),
                     "FAKE_ADB_LOG": str(self.log), "FAKE_ADB_STATES": str(self.states)}
 
     def tearDown(self):
@@ -76,60 +83,51 @@ class AndroidDemandTest(unittest.TestCase):
 
     def test_explicit_device_selects_only_requested_phone_once(self):
         self.env["FAKE_ADB_CONNECT"] = "success"
-        self.assertEqual(self.invoke(TOOL, "connect", "--now", "--device", "fe").returncode, 0)
+        self.assertEqual(self.invoke(TOOL, "connect", "--now", "--device", "phoneb").returncode, 0)
         self.assertEqual(self.calls(), [{"args": ["connect", "100.64.0.10:7777"], "mdns": "0"}])
 
     def test_named_phone_prefers_lan_and_exports_actual_route(self):
-        self.known.write_text("100.64.0.10:7777|SM-S711B|36\n192.168.0.22:7777|SM-S711B|36\n")
+        self.known.write_text("100.64.0.10:7777|TEST-MODEL-B|36\n192.168.50.22:7777|TEST-MODEL-B|36\n")
         self.env["FAKE_ADB_CONNECT"] = "success"
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--",
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--",
                              "python3", "-c", "import os; print(os.environ['ANDROID_SERIAL'])")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "192.168.0.22:7777")
-        self.assertEqual([row["args"] for row in self.calls()], [["connect", "192.168.0.22:7777"]])
+        self.assertEqual(result.stdout.strip(), "192.168.50.22:7777")
+        self.assertEqual([row["args"] for row in self.calls()], [["connect", "192.168.50.22:7777"]])
 
     def test_named_phone_falls_back_once_and_runs_body_once(self):
-        self.known.write_text("100.64.0.10:7777|SM-S711B|36\n192.168.0.22:7777|SM-S711B|36\n")
+        self.known.write_text("100.64.0.10:7777|TEST-MODEL-B|36\n192.168.50.22:7777|TEST-MODEL-B|36\n")
         self.env["FAKE_ADB_CONNECT_RESULTS"] = json.dumps({"100.64.0.10:7777": "success"})
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--",
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--",
                              "python3", "-c", "import os; print(os.environ['ANDROID_SERIAL'])")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "100.64.0.10:7777")
         self.assertEqual([row["args"] for row in self.calls()],
-                         [["connect", "192.168.0.22:7777"], ["connect", "100.64.0.10:7777"]])
+                         [["connect", "192.168.50.22:7777"], ["connect", "100.64.0.10:7777"]])
 
     def test_lan_timeout_retires_client_then_uses_fallback(self):
-        self.known.write_text("192.168.0.22:7777|SM-S711B|36\n100.64.0.10:7777|SM-S711B|36\n")
-        self.env["FAKE_ADB_CONNECT_RESULTS"] = json.dumps({"192.168.0.22:7777": "timeout", "100.64.0.10:7777": "success"})
-        result = self.invoke(TOOL, "connect", "--now", "--device", "fe", "--timeout", "0.2")
+        self.known.write_text("192.168.50.22:7777|TEST-MODEL-B|36\n100.64.0.10:7777|TEST-MODEL-B|36\n")
+        self.env["FAKE_ADB_CONNECT_RESULTS"] = json.dumps({"192.168.50.22:7777": "timeout", "100.64.0.10:7777": "success"})
+        result = self.invoke(TOOL, "connect", "--now", "--device", "phoneb", "--timeout", "0.2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row["args"] for row in self.calls()],
-                         [["connect", "192.168.0.22:7777"], ["connect", "100.64.0.10:7777"]])
+                         [["connect", "192.168.50.22:7777"], ["connect", "100.64.0.10:7777"]])
 
     def test_no_available_phone_route_does_not_start_body(self):
-        self.known.write_text("192.168.0.22:7777|SM-S711B|36\n100.64.0.10:7777|SM-S711B|36\n")
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "python3", "-c", "print('BODY_STARTED')")
+        self.known.write_text("192.168.50.22:7777|TEST-MODEL-B|36\n100.64.0.10:7777|TEST-MODEL-B|36\n")
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "python3", "-c", "print('BODY_STARTED')")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("BODY_STARTED", result.stdout)
         self.assertEqual(len(self.calls()), 2)
 
-    def test_adbc_without_arguments_only_lists_local_records(self):
-        self.assertEqual(self.invoke(BIN / "adbc").returncode, 0)
+    def test_on_demand_tool_list_is_local_only(self):
+        self.assertEqual(self.invoke(TOOL, "list").returncode, 0)
         self.assertEqual(self.calls(), [])
 
-    def test_adbc_named_target_is_explicit_one_shot(self):
+    def test_on_demand_all_flag_connects_all_saved_without_restarting_server(self):
         self.env["FAKE_ADB_CONNECT"] = "success"
-        self.assertEqual(self.invoke(BIN / "adbc", "fe").returncode, 0)
-        self.assertEqual([row["args"] for row in self.calls()], [["connect", "100.64.0.10:7777"]])
-
-    def test_connect_all_never_restarts_server(self):
-        self.env["FAKE_ADB_CONNECT"] = "success"
-        self.assertEqual(self.invoke(BIN / "adb-connect-all").returncode, 0)
+        self.assertEqual(self.invoke(TOOL, "connect", "--now", "--all").returncode, 0)
         self.assertEqual([row["args"] for row in self.calls()], [["connect", "100.64.0.10:7777"], ["connect", "100.64.0.11:6666"]])
-
-    def test_background_batch_refused_before_network(self):
-        self.assertNotEqual(self.invoke(BIN / "adb-connect-all", "--async").returncode, 0)
-        self.assertEqual(self.calls(), [])
 
     def test_reconnect_without_now_is_silent(self):
         self.assertNotEqual(self.invoke(RECONNECT, "--endpoint", "100.64.0.10:7777").returncode, 0)
@@ -166,7 +164,7 @@ class AndroidDemandTest(unittest.TestCase):
 
     def test_run_inherits_private_socket_and_all_discovery_is_off(self):
         self.env["FAKE_ADB_CONNECT"] = "success"
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "adb", "-s", "100.64.0.10:7777", "shell", "id")
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "adb", "-s", "100.64.0.10:7777", "shell", "id")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fake shell id", result.stdout)
         self.assertIn('"owned_transport_retired": true', result.stderr)
@@ -187,13 +185,13 @@ class AndroidDemandTest(unittest.TestCase):
                          ["connect", "100.64.0.11:6666"], ["kill-server"]):
                 cases.append([prefix, *tail])
         for args in cases:
-            result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "adb", *args)
+            result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "adb", *args)
             self.assertNotEqual(result.returncode, 0, args)
         self.assertTrue(all(row["args"] == ["connect", "100.64.0.10:7777"] for row in self.calls()))
 
     def test_wait_prefix_validates_command_but_preserves_remote_shell_arguments(self):
         self.env["FAKE_ADB_CONNECT"] = "success"
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "adb", "wait-for-device", "shell", "echo", "-P5037")
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "adb", "wait-for-device", "shell", "echo", "-P5037")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "fake shell echo -P5037")
 
@@ -201,12 +199,12 @@ class AndroidDemandTest(unittest.TestCase):
         self.env["FAKE_ADB_CONNECT"] = "success"
         marker = self.base / "first-ready"
         code = "import time;from pathlib import Path;Path(" + repr(str(marker)) + ").touch();time.sleep(30)"
-        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "fe", "--max-seconds", "30", "--", "python3", "-c", code],
+        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "phoneb", "--max-seconds", "30", "--", "python3", "-c", code],
                                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.wait_for_body(marker, process)
         first = next(row for row in self.all_calls() if row['event']=='server')
         try:
-            result = self.invoke(TOOL, "connect", "--now", "--device", "ultra")
+            result = self.invoke(TOOL, "connect", "--now", "--device", "phonea")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIsNone(process.poll())
             self.assertTrue(Path(f"/proc/{first['pid']}").exists())
@@ -217,7 +215,7 @@ class AndroidDemandTest(unittest.TestCase):
 
     def test_operation_exit_code_is_preserved(self):
         self.env["FAKE_ADB_CONNECT"] = "success"
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "python3", "-c", "raise SystemExit(7)")
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "python3", "-c", "raise SystemExit(7)")
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertIn('"owned_transport_retired": true', result.stderr)
 
@@ -228,7 +226,7 @@ class AndroidDemandTest(unittest.TestCase):
         code = "import os,signal,time;from pathlib import Path;signal.signal(signal.SIGTERM,signal.SIG_IGN);Path(" + repr(str(pidfile)) + ").write_text(str(os.getpid()));time.sleep(30)"
         try:
             started = time.monotonic()
-            result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--max-seconds", "1", "--", "python3", "-c", code)
+            result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--max-seconds", "1", "--", "python3", "-c", code)
             self.assertEqual(result.returncode, 124, result.stderr)
             self.assertLess(time.monotonic() - started, 6)
             self.assertIsNone(survivor.poll())
@@ -248,7 +246,7 @@ class AndroidDemandTest(unittest.TestCase):
         self.env["FAKE_ADB_CONNECT"] = "success"
         marker = self.base / "ready"
         code = "import time;from pathlib import Path;Path(" + repr(str(marker)) + ").touch();time.sleep(30)"
-        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "fe", "--max-seconds", "30", "--", "python3", "-c", code],
+        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "phoneb", "--max-seconds", "30", "--", "python3", "-c", code],
                                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.wait_for_body(marker, process)
         process.send_signal(signal.SIGINT)
@@ -260,7 +258,7 @@ class AndroidDemandTest(unittest.TestCase):
         self.env["FAKE_ADB_CONNECT"] = "success"
         marker = self.base / "ready"
         code = "import os,time;from pathlib import Path;os.setsid();Path(" + repr(str(marker)) + ").write_text(str(os.getpid()));time.sleep(30)"
-        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "fe", "--max-seconds", "30", "--", "python3", "-c", code],
+        process = subprocess.Popen([str(TOOL), "run", "--now", "--device", "phoneb", "--max-seconds", "30", "--", "python3", "-c", code],
                                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.wait_for_body(marker, process)
         process.kill()
@@ -282,7 +280,7 @@ for _ in range(100):
     time.sleep(.01)
 raise SystemExit(subprocess.call(['adb','devices']))
 """
-        result = self.invoke(TOOL, "run", "--now", "--device", "fe", "--", "python3", "-c", code)
+        result = self.invoke(TOOL, "run", "--now", "--device", "phoneb", "--", "python3", "-c", code)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len([row for row in self.all_calls() if row["event"] == "server"]), 2)
         self.assertIn('"owned_transport_retired": true', result.stderr)
@@ -318,7 +316,7 @@ raise SystemExit(subprocess.call(['adb','devices']))
 
     def test_startup_failure_cleans_operation(self):
         self.env["FAKE_ADB_START_FAILURE"] = "1"
-        result = self.invoke(TOOL, "connect", "--now", "--device", "fe")
+        result = self.invoke(TOOL, "connect", "--now", "--device", "phoneb")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('"owned_transport_retired": true', result.stderr)
         self.assertEqual(self.calls(), [])

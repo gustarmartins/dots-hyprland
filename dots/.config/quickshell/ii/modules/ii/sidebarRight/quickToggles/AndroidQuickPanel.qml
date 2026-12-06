@@ -13,6 +13,9 @@ AbstractQuickPanel {
     id: root
     objectName: "controlTilePanel"
     property bool editMode: false
+    signal openVrrDialog()
+    signal openSleepDialog()
+    signal openPolicyDialog(string page)
     Layout.fillWidth: true
     Layout.fillHeight: true
     Layout.minimumHeight: 140
@@ -22,7 +25,7 @@ AbstractQuickPanel {
     readonly property int columns: Math.max(1, Math.min(12, Config.options.sidebar.quickToggles.android.columns))
     readonly property real baseCellWidth: Math.max(1, (togglesFlickable.width - spacing * (columns - 1)) / columns)
     readonly property real baseCellHeight: 72
-    readonly property list<string> availableToggleTypes: ["network", "bluetooth", "idleInhibitor", "easyEffects", "nightLight", "darkMode", "gameMode", "tearing", "vrr", "lsfg", "directScanout", "tripleBuffer", "screenSnip", "colorPicker", "onScreenKeyboard", "mic", "audio", "notifications", "powerProfile", "musicRecognition", "antiFlashbang", "memoryMode", "focusMode", "buildCache", "zramAlgo", "zramRecompress", "zramWriteback", "dropCaches", "memoryCompact", "gpuMemory"]
+    readonly property list<string> availableToggleTypes: ["network", "bluetooth", "idleInhibitor", "easyEffects", "nightLight", "darkMode", "gameMode", "tearing", "vrr", "lsfg", "directScanout", "tripleBuffer", "screenSnip", "colorPicker", "onScreenKeyboard", "mic", "audio", "notifications", "powerProfile", "musicRecognition", "antiFlashbang", "memoryMode", "focusMode", "buildQuota", "memoryTools", "buildCache", "zramAlgo", "zramRecompress", "zramWriteback", "dropCaches", "memoryCompact", "gpuMemory"]
     readonly property list<var> toggles: Config.ready ? Config.options.sidebar.quickToggles.android.toggles : []
     readonly property var placement: TileGrid.layout(toggles, columns, 7)
     readonly property var unusedToggles: availableToggleTypes.filter(type => !toggles.some(tile => tile?.type === type))
@@ -151,6 +154,9 @@ AbstractQuickPanel {
                         onOpenAudioInputDialog: root.openAudioInputDialog()
                         onOpenBluetoothDialog: root.openBluetoothDialog()
                         onOpenNightLightDialog: root.openNightLightDialog()
+                        onOpenVrrDialog: root.openVrrDialog()
+                        onOpenSleepDialog: root.openSleepDialog()
+                        onOpenPolicyDialog: page => root.openPolicyDialog(page)
                         onOpenWifiDialog: root.openWifiDialog()
                     }
                 }
@@ -174,6 +180,8 @@ AbstractQuickPanel {
                         contentItem: StyledText {
                             id: label
                             text: "+ " + (modelData === "focusMode" ? "Performance"
+                                : modelData === "buildQuota" ? "Build Quota"
+                                : modelData === "memoryTools" ? "Memory Tools"
                                 : modelData === "gameMode" ? "Reduced effects"
                                 : modelData.replace(/([a-z])([A-Z])/g, "$1 $2"))
                             font.pixelSize: 12
