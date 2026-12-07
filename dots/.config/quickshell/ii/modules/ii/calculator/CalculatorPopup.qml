@@ -68,6 +68,7 @@ Scope {
             GlassSurface {
                 id: card
                 anchors.centerIn: parent
+                surfaceRole: "panel"
                 surfaceOpacity: (DesktopEffects.settings.panel_opacity ?? 94) / 100
                 radius: Appearance.rounding.windowRounding
                 implicitWidth: col.implicitWidth + 24

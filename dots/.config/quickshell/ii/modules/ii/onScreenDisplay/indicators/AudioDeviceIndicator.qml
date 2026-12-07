@@ -20,6 +20,7 @@ Item {
 
     GlassSurface {
         id: card
+        surfaceRole: "popup"
         anchors {
             fill: parent
             margins: Appearance.sizes.elevationMargin

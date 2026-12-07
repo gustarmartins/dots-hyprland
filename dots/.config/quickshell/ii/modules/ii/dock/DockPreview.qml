@@ -28,7 +28,8 @@ PopupWindow {
     GlassSurface {
         anchors.fill: parent
         radius: Appearance.rounding.normal
-        baseColor: Appearance.liquidGlass.barGlassBaseColor
+        surfaceRole: "popup"
+        baseColor: Appearance.liquidGlass.panelGlassBaseColor
         surfaceOpacity: Math.max(0.68, Appearance.liquidGlass.barBaseOpacity)
     }
     HoverHandler { id: pointer; blocking: false }

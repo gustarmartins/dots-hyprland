@@ -172,6 +172,7 @@ Scope { // Scope
                 anchors.leftMargin: Appearance.sizes.hyprlandGapsOut
                 width: panelWindow.sidebarWidth - Appearance.sizes.hyprlandGapsOut - Appearance.sizes.elevationMargin
                 height: parent.height - Appearance.sizes.hyprlandGapsOut * 2
+                surfaceRole: "panel"
                 surfaceOpacity: (DesktopEffects.settings.panel_opacity ?? 94) / 100
                 radius: 28
                 topLeftRadius: 12

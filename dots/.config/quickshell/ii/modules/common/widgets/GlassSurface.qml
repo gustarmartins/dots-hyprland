@@ -8,8 +8,13 @@ import qs.services
 // dual-axis specular/caustic highlights, prismatic edge dispersion and pointer-reactive glint.
 Rectangle {
     id: root
-    property color baseColor: Appearance.m3colors.m3surfaceContainerLow
-    property real surfaceOpacity: (DesktopEffects.settings.popup_opacity ?? 82) / 100
+    property string surfaceRole: "default" // "default", "bar", "panel", "popup"
+    property color baseColor: (surfaceRole === "panel" || surfaceRole === "popup")
+        ? Appearance.liquidGlass.panelGlassBaseColor
+        : Appearance.m3colors.m3surfaceContainerLow
+    property real surfaceOpacity: surfaceRole === "panel"
+        ? (DesktopEffects.settings.panel_opacity ?? 88) / 100
+        : (DesktopEffects.settings.popup_opacity ?? 82) / 100
     property bool standalone: true
     property bool liquid: Appearance.liquidGlass.enabled
     property bool interactiveGlint: true
@@ -25,9 +30,10 @@ Rectangle {
     readonly property bool shaderReady: root.useLiquidShader
         && liquidShaderLoader.item !== null
         && liquidShaderLoader.item.status !== ShaderEffect.Error
-    readonly property real materialOpacity: glassEnabled
-        ? Appearance.liquidGlass.calibratedOpacity(surfaceOpacity, standalone)
-        : 1.0
+    readonly property real materialOpacity: !glassEnabled ? 1.0
+        : surfaceRole === "panel" ? Appearance.liquidGlass.panelOpacity(surfaceOpacity)
+        : surfaceRole === "popup" ? Appearance.liquidGlass.popupOpacity(surfaceOpacity)
+        : Appearance.liquidGlass.calibratedOpacity(surfaceOpacity, standalone)
 
     radius: 24
     antialiasing: true

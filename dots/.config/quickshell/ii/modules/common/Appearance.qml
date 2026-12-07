@@ -88,15 +88,61 @@ Singleton {
             if (!enabled)
                 return clamped;
             const styled = style === "clear"
-                ? clamped * 0.62
-                : (style === "frosted" ? Math.min(0.86, clamped * 1.45 + 0.12) : clamped);
-            // Respect explicit ultra-clear user choices (tintOpacity <= 0.12) without forcing milky tint;
+                ? (clamped <= 0.12 ? clamped * 0.62 : clamped * 0.78)
+                : (style === "frosted" ? Math.min(0.88, clamped * 1.45 + 0.12) : clamped);
+            // Respect explicit ultra-clear user choices (<= 0.12) without forcing milky tint;
             // adaptive foreground switching + optical text shadow guarantee legibility instead.
-            const boost = (standalone && adaptiveContrast && style !== "clear" && clamped > 0.12)
-                ? (0.06 * backdropMismatch)
+            const boost = (standalone && adaptiveContrast && clamped > 0.12)
+                ? ((style === "clear" ? 0.05 : 0.08) * backdropMismatch)
                 : 0.0;
-            return Math.max(0.04, Math.min(0.88, styled + boost));
+            return Math.max(0.04, Math.min(0.92, styled + boost));
         }
+
+        // Reading panels (Overview, Sidebars, Calculator): honor BOTH Liquid Glass body opacity
+        // and Desktop Effects panel opacity, keeping high contrast when adaptiveContrast is active.
+        function panelOpacity(rawPanelOpacity: real): real {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            const panelRaw = Math.max(0.04, Math.min(1.0, rawPanelOpacity));
+            if (!enabled)
+                return panelRaw;
+            const blended = Math.max(tintOpacity, panelRaw);
+            let alpha = calibratedOpacity(blended, true);
+            if (adaptiveContrast) {
+                const floor = style === "clear" ? 0.58 : (style === "frosted" ? 0.78 : 0.68);
+                alpha = Math.max(floor, alpha);
+            }
+            return Math.max(0.04, Math.min(0.92, alpha));
+        }
+
+        // Floating popups (Notifications, OSD, Tooltips, Dock Previews): crisp legibility over any app.
+        function popupOpacity(rawPopupOpacity: real): real {
+            if (!(Config?.options?.appearance?.transparency?.enable ?? false))
+                return 1.0;
+            const popupRaw = Math.max(0.04, Math.min(1.0, rawPopupOpacity));
+            if (!enabled)
+                return popupRaw;
+            const blended = Math.max(tintOpacity, popupRaw);
+            let alpha = calibratedOpacity(blended, true);
+            if (adaptiveContrast) {
+                const floor = style === "clear" ? 0.60 : (style === "frosted" ? 0.80 : 0.70);
+                alpha = Math.max(floor, alpha);
+            }
+            return Math.max(0.04, Math.min(0.92, alpha));
+        }
+
+        readonly property color panelGlassBaseColor: root.m3colors.darkmode
+            ? ColorUtils.mix(root.m3colors.m3surfaceContainerLow, "#0c0e14", 0.55)
+            : ColorUtils.mix(root.m3colors.m3surfaceContainerLowest, "#fafaff", 0.65)
+        readonly property color panelChipColor: root.m3colors.darkmode
+            ? Qt.alpha(ColorUtils.mix(root.m3colors.m3surfaceContainerHighest, "#161923", 0.55), 0.86)
+            : Qt.alpha(ColorUtils.mix(root.m3colors.m3surfaceContainerLowest, "#ffffff", 0.75), 0.90)
+        readonly property color panelChipBorderColor: root.m3colors.darkmode
+            ? Qt.rgba(1, 1, 1, 0.16)
+            : Qt.rgba(0, 0, 0, 0.12)
+        readonly property real panelTextShadowOpacity: (enabled && adaptiveContrast)
+            ? (root.m3colors.darkmode ? 0.58 : 0.22)
+            : 0.0
 
         // Raw target opacities passed into GlassSurface (GlassSurface runs calibratedOpacity ONCE).
         readonly property real barBaseOpacity: {

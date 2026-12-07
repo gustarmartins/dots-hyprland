@@ -514,6 +514,22 @@ Singleton {
                 property real scale: 0.18 // Relative to screen size
                 property real rows: 2
                 property real columns: 5
+                property int workspaceCount: 0 // 0 = automatic (rows * columns), 1..40 = exact count
+                property string workspaceMode: "fixed" // "fixed", "occupied", "range", "monitor"
+                property bool showNewWorkspaceSlot: true
+                property int tileWidth: 0 // 0 = use scale %, >0 = exact workspace tile width in px
+                property string tileAspect: "monitor" // "monitor", "16:9", "16:10", "4:3"
+                property int tileSpacing: 12
+                property bool showWallpaper: false
+                property bool showWindowTitles: true
+                property bool showQuickClose: true
+                property bool showInlineControls: true
+                property bool draggable: true
+                property bool rememberPosition: true
+                property bool lockPosition: false
+                property real backdropDim: 0.28
+                property real offsetX: 0
+                property real offsetY: 0
                 property bool orderRightLeft: false
                 property bool orderBottomUp: false
                 property bool centerIcons: true

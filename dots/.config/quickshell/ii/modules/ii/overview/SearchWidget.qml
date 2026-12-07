@@ -25,6 +25,7 @@ Item { // Wrapper
 
     property string searchingText: LauncherSearch.query
     property bool showResults: searchingText != ""
+    readonly property alias glassSurface: searchWidgetContent
     implicitWidth: searchWidgetContent.implicitWidth + Appearance.sizes.elevationMargin * 2
     implicitHeight: searchWidgetContent.implicitHeight + searchBar.verticalPadding * 2 + Appearance.sizes.elevationMargin * 2
 
@@ -103,8 +104,9 @@ Item { // Wrapper
 
     StyledRectangularShadow {
         target: searchWidgetContent
+        radius: searchWidgetContent.radius
     }
-    Rectangle { // Background
+    GlassSurface { // Background
         id: searchWidgetContent
         anchors {
             top: parent.top
@@ -112,10 +114,11 @@ Item { // Wrapper
             topMargin: Appearance.sizes.elevationMargin
         }
         clip: true
+        surfaceRole: "popup"
+        bevelWidth: 16
         implicitWidth: columnLayout.implicitWidth
         implicitHeight: columnLayout.implicitHeight
-        radius: searchBar.height / 2 + searchBar.verticalPadding
-        color: Appearance.colors.colBackgroundSurfaceContainer
+        radius: Math.min(28, searchBar.height / 2 + searchBar.verticalPadding)
 
         Behavior on implicitHeight {
             id: searchHeightBehavior
@@ -136,7 +139,7 @@ Item { // Wrapper
             layer.effect: OpacityMask {
                 maskSource: Rectangle {
                     width: searchWidgetContent.width
-                    height: searchWidgetContent.width
+                    height: searchWidgetContent.height
                     radius: searchWidgetContent.radius
                 }
             }

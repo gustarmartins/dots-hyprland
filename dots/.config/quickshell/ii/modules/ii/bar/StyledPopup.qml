@@ -98,7 +98,7 @@ LazyLoader {
             }
             implicitWidth: root.contentItem.implicitWidth + margin * 2
             implicitHeight: root.contentItem.implicitHeight + margin * 2
-            baseColor: Appearance.m3colors.m3surfaceContainer
+            surfaceRole: "popup"
             radius: 24
             topLeftRadius: popupWindow.edge === "top" || popupWindow.edge === "left" ? 12 : 24
             topRightRadius: popupWindow.edge === "top" || popupWindow.edge === "right" ? 12 : 24

@@ -30,6 +30,7 @@ Item {
     }
     GlassSurface {
         id: valueIndicator
+        surfaceRole: "popup"
         anchors {
             fill: parent
             margins: Appearance.sizes.elevationMargin

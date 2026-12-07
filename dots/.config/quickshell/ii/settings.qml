@@ -26,7 +26,7 @@ ApplicationWindow {
     readonly property color railColor: isLight ? Appearance.m3colors.m3surfaceContainer : Appearance.m3colors.m3surfaceContainerLowest
     readonly property bool glassBackdrop: Appearance.liquidGlass.enabled
         && DesktopEffects.settings.blur === true && DesktopEffects.settings.blur_variant === "acrylic"
-    readonly property real readingSurfaceOpacity: glassBackdrop ? (isLight ? 0.65 : 0.57) : 1
+    readonly property real readingSurfaceOpacity: glassBackdrop ? (isLight ? 0.72 : 0.64) : 1
     property bool aboutVisited: false
 
     visible: true

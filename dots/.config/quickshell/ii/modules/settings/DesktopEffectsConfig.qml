@@ -499,14 +499,14 @@ ColumnLayout {
                             label: "Chromatic dispersion"
                             description: "RGB wavelength split along the refracting glass bezel."
                             from: 0; to: 25; stepSize: 1; suffix: "%"
-                            value: root.draft.acrylic_aberration ?? 2
+                            value: root.draft.acrylic_aberration ?? 3
                             onValueEdited: v => root.edit("acrylic_aberration", v)
                         }
                         SliderNumberRow {
                             label: "Optical absorption"
                             description: "Subtle Beer-Lambert tint depth across the curved acrylic slab."
                             from: 0; to: 45; stepSize: 1; suffix: "%"
-                            value: root.draft.acrylic_tint_alpha ?? 2
+                            value: root.draft.acrylic_tint_alpha ?? 4
                             onValueEdited: v => root.edit("acrylic_tint_alpha", v)
                         }
                     }

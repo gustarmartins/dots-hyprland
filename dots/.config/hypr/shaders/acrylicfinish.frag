@@ -111,10 +111,14 @@ vec4 glass(vec4 plain, vec2 uvDx, vec2 uvDy) {
 
     // Blur and detail follow the same ray. Mixing a stationary copy here
     // leaves a second outline on moving text. Both endpoints cover the rim.
+    // On large reading panels, keep vivid curved refraction across the face
+    // while gently smoothing micro-text chatter inside the flat reading core.
     float clarity = clamp(acrylicClarity, 0.0, 1.0);
     float clarity2 = clarity * clarity;
-    float detail = acrylicStrength * clarity2 * clarity2;
-    float aperture = min(1.5, 9.0 * (1.0 - clarity)) * (1.0 + 0.08 * shoulder);
+    float panelFactor = smoothstep(56.0, 140.0, shortAxis);
+    float interiorSoften = (1.0 - shoulder) * panelFactor * smoothstep(0.0, 0.14, 1.0 - clarity);
+    float detail = acrylicStrength * clarity2 * clarity2 * mix(1.0, 0.88, interiorSoften);
+    float aperture = min(1.65, 9.0 * (1.0 - clarity)) * (1.0 + 0.08 * shoulder + 0.08 * interiorSoften);
     vec2 tapA = aperture * uvDx;
     vec2 tapB = aperture * uvDy;
     vec4 light = vec4(0);
@@ -131,13 +135,14 @@ vec4 glass(vec4 plain, vec2 uvDx, vec2 uvDy) {
         light = mix(light, toLinear(sharp, acrylicTransferFunction), detail);
     }
 
-    float transmission = exp(-acrylicTint.a * (0.35 + 0.65 * shoulder) * acrylicStrength);
+    float transmission = exp(-acrylicTint.a * (0.45 + 0.55 * shoulder) * acrylicStrength);
     light.rgb = mix(acrylicTint.rgb * light.a, light.rgb, transmission);
     float rim = 1.0 - smoothstep(0.0, 2.5, -sd);
+    float outerEdge = 1.0 - smoothstep(0.0, 1.25, -sd);
     float key = dot(normal, vec2(-0.50, 0.866));
-    float reflection = rim * (0.032 + 0.15 * max(key, 0.0));
-    reflection += 0.075 * shoulder * pow(max(dot(surface, normalize(vec3(-0.4, 0.65, 1.0))), 0.0), 16.0);
-    light.rgb *= 1.0 - 0.12 * rim * max(-key, 0.0) * acrylicStrength;
+    float reflection = rim * (0.036 + 0.17 * max(key, 0.0));
+    reflection += 0.085 * shoulder * pow(max(dot(surface, normalize(vec3(-0.4, 0.65, 1.0))), 0.0), 16.0);
+    light.rgb *= 1.0 - (0.14 * rim * max(-key, 0.0) + 0.06 * outerEdge) * acrylicStrength;
     light.rgb += vec3(acrylicLuminanceScale * light.a * reflection * acrylicStrength);
     return mix(plain, fromLinear(light, acrylicTransferFunction), coverage);
 }

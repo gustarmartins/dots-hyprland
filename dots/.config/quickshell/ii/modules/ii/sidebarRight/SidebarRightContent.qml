@@ -62,6 +62,7 @@ Item {
         anchors.fill: parent
         implicitHeight: parent.height - Appearance.sizes.hyprlandGapsOut * 2
         implicitWidth: sidebarWidth - Appearance.sizes.hyprlandGapsOut * 2
+        surfaceRole: "panel"
         surfaceOpacity: (DesktopEffects.settings.panel_opacity ?? 94) / 100
         radius: 28
         topRightRadius: 12

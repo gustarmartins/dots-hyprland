@@ -138,7 +138,8 @@ MouseArea { // Notification group area
         id: background
         anchors.left: parent.left
         width: parent.width
-        baseColor: root.popup ? Appearance.m3colors.m3surfaceContainer : Appearance.m3colors.m3surfaceContainerHigh
+        surfaceRole: root.popup ? "popup" : "default"
+        baseColor: root.popup ? Appearance.liquidGlass.panelGlassBaseColor : Appearance.m3colors.m3surfaceContainerHigh
         surfaceOpacity: root.popup ? (DesktopEffects.settings.popup_opacity ?? 82) / 100 : 1
         border.width: 1
         border.color: Qt.alpha(Appearance.m3colors.m3outlineVariant, 0.35)

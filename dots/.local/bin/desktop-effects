@@ -11,14 +11,14 @@ ANIM_DIR=HOME/'.config/hypr/custom/animations'
 ACTIVE=ANIM_DIR/'active/active.lua'
 ANIM_STATE=ANIM_DIR/'state'
 ACRYLIC = dict(acrylic_bulb=72, acrylic_refraction=42, acrylic_clarity=84,
-               acrylic_aberration=2, acrylic_tint_alpha=2)
+               acrylic_aberration=3, acrylic_tint_alpha=4)
 DEFAULT=dict(preset='cinematic',blur=True,blur_variant='kawase',passes=4,blur_size=8,live_blur=True,**ACRYLIC,motion=True,samples=12,wobble=False,wobble_strength=8,glow=True,glow_strength=20,shadow=True,rotate=True,border=2,rounding=18,gaps=6,tempo=100,travel=40,workspace_style='slidefade',window_style='popin',bounce=22,palette='aurora',aurora=False,stars=False,ambient_strength=35,ambient_speed=100,parallax=True,popup_opacity=82,panel_opacity=94)
 DEFAULT.update(motion_source='custom',animation_profile='',profile_tempo=100,profile_travel=-1,profile_bounce=0,profile_workspace_style='preset',profile_window_style='preset')
 PRESETS={
  'light':dict(blur=False,blur_variant='kawase',motion=False,wobble=False,glow=False,shadow=False,rotate=False,aurora=False,stars=False,parallax=False,popup_opacity=100,panel_opacity=100,tempo=75,travel=15,gaps=6),
  'balanced':dict(blur_variant='kawase',passes=2,live_blur=False,motion=False,wobble=False,rotate=False,glow_strength=10,aurora=False,stars=False,tempo=85,travel=25,gaps=8),
  'cinematic':dict(blur_variant='kawase',wobble=False),
- 'liquid_glass':dict(blur=True,blur_variant='acrylic',passes=2,blur_size=5,live_blur=True,motion=False,samples=12,wobble=False,wobble_strength=8,glow=True,glow_strength=16,shadow=True,rotate=False,border=2,rounding=18,gaps=6,aurora=False,stars=False,popup_opacity=32,panel_opacity=42),
+ 'liquid_glass':dict(blur=True,blur_variant='acrylic',passes=2,blur_size=6,live_blur=True,motion=False,samples=12,wobble=False,wobble_strength=8,glow=True,glow_strength=18,shadow=True,rotate=False,border=2,rounding=18,gaps=6,aurora=False,stars=False,popup_opacity=64,panel_opacity=72),
  'aurora':dict(blur_variant='kawase',wobble=False,aurora=True,stars=True,ambient_strength=48,passes=4,samples=12,glow_strength=28,travel=65,gaps=6,border=3,tempo=110,workspace_style='slidefadevert',bounce=20),
 }
 RANGES={'passes':(1,5),'blur_size':(2,16),'acrylic_bulb':(4,128),'acrylic_refraction':(0,48),'acrylic_clarity':(0,100),'acrylic_aberration':(0,25),'acrylic_tint_alpha':(0,45),'samples':(3,24),'wobble_strength':(2,35),'glow_strength':(0,60),'border':(1,5),'rounding':(0,20),'gaps':(0,30),'tempo':(50,160),'travel':(0,100),'bounce':(16,32),'ambient_strength':(0,80),'ambient_speed':(40,200),'popup_opacity':(4,100),'panel_opacity':(4,100)}

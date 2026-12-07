@@ -92,45 +92,68 @@ void main() {
     float intensity = clamp(ubuf.uIntensity, 0.0, 1.0);
     float dispersion = clamp(ubuf.uDispersion, 0.0, 1.0);
     float darkMode = clamp(ubuf.uDarkMode, 0.0, 1.0);
+    float backdropLuma = clamp(ubuf.uBackdropLuma, 0.0, 1.0);
 
-    // Sleek, subtle Apple Liquid Glass optics:
-    // Crystal-clear glass core + ONE razor-fine 1.0px directional specular edge (no thick milky bevel halo).
+    // Refined Apple-inspired Liquid Glass optics:
+    // - Clear refractive lens shoulder along the curved bevel
+    // - Calm, high-contrast reading core on substantive surfaces (while preserving 4% ultra-clear bars)
+    // - Dual-tone chamfered edge (outer contrast hairline + inner luminous specular rim) so glass
+    //   never vanishes against pure white windows or pure black terminals.
     float depth = max(-sdf, 0.0);
     vec2 outward = sdGlassGradient(p, halfSize - vec2(0.75), ubuf.uRadii);
+    float bevelPx = clamp(ubuf.uBevelWidth, 6.0, max(6.0, min(halfSize.x, halfSize.y) * 0.45));
+    float shoulderBand = 1.0 - smootherstep(0.0, bevelPx, depth);
+    float coreMask = 1.0 - shoulderBand;
 
-    // --- 1. Crystal-Clear Glass Body ---
-    float baseAlpha = clamp(ubuf.uBaseColor.a, 0.0, 0.92);
-    float bodyAlpha = baseAlpha;
+    // --- 1. Depth-Graded Optical Glass Body ---
+    float baseAlpha = clamp(ubuf.uBaseColor.a, 0.0, 0.94);
+    float panelBodyFactor = smoothstep(0.10, 0.34, baseAlpha);
+    // Keep outer lens shoulder airy for live refraction; gently anchor the reading core for legibility.
+    float shoulderClear = mix(1.0, 0.90, shoulderBand * intensity * 0.55 * panelBodyFactor);
+    float coreLegibilityBoost = 0.065 * coreMask * panelBodyFactor * mix(0.65, 1.0, darkMode)
+                              * mix(0.85, 1.15, darkMode > 0.5 ? backdropLuma : (1.0 - backdropLuma));
+    float bodyAlpha = clamp(baseAlpha * shoulderClear + coreLegibilityBoost, 0.0, 0.95);
+
     float verticalGrad = clamp(1.0 - qt_TexCoord0.y, 0.0, 1.0);
-    vec3 bodyRGB = mix(ubuf.uBaseColor.rgb, ubuf.uAccentColor.rgb, (0.02 + 0.03 * verticalGrad) * intensity);
+    // Subtle top sky-sheen + grounded bottom absorption for natural three-dimensional slab depth.
+    vec3 coolHighlight = mix(ubuf.uRimColor.rgb, ubuf.uAccentColor.rgb, 0.32);
+    vec3 bodyRGB = mix(ubuf.uBaseColor.rgb, ubuf.uAccentColor.rgb, (0.025 + 0.045 * verticalGrad) * intensity);
+    bodyRGB = mix(bodyRGB, coolHighlight, pow(verticalGrad, 2.2) * 0.06 * intensity * panelBodyFactor);
+    // Gentle darkening at the lower inner edge creates crisp depth separation.
+    bodyRGB *= mix(1.0, 0.94, (1.0 - verticalGrad) * 0.65 * darkMode * panelBodyFactor);
 
-    // --- 2. Razor-Fine 1px Directional Specular Glass Rim ---
-    // Catches ambient light softly on the top-left curve and reflects a fainter opposite bounce on bottom-right.
-    float keyDir = dot(outward, normalize(vec2(-0.32, -0.94)));
-    float rim1px = (1.0 - smoothstep(0.0, 1.05, depth)) * smoothstep(-0.65, 0.25, -sdf);
-    float rimSubtle = (1.0 - smoothstep(0.0, 2.2, depth)) * 0.16;
+    // --- 2. Dual-Tone Chamfered Edge: Outer Contrast Hairline + Inner Specular Rim ---
+    float keyDir = dot(outward, normalize(vec2(-0.34, -0.94)));
+    // Outer 1.1px dark edge groove prevents luminous rim from washing out over bright white windows.
+    float outerGroove = (1.0 - smoothstep(0.0, 1.15, depth)) * smoothstep(-0.70, 0.15, -sdf);
+    float outerDarkStrength = mix(0.14, 0.36, darkMode) * mix(0.85, 1.25, backdropLuma)
+                            * smoothstep(0.02, 0.16, baseAlpha + 0.06);
 
-    float topCatch    = pow(max(keyDir, 0.0), 1.45);
-    float bottomCatch = pow(max(-keyDir, 0.0), 1.65);
+    // Inset 1.15px directional luminous specular lip right inside the outer hairline.
+    float rim1px = (1.0 - smoothstep(0.0, 1.35, abs(depth - 0.85))) * smoothstep(-0.40, 0.35, -sdf);
+    float rimShoulder = (1.0 - smoothstep(0.0, max(3.0, bevelPx * 0.24), depth)) * 0.18;
 
-    float rimStrength = mix(0.68, 0.80, darkMode) * pow(intensity, 0.92);
+    float topCatch    = pow(max(keyDir, 0.0), 1.38);
+    float bottomCatch = pow(max(-keyDir, 0.0), 1.60);
+
+    float rimStrength = mix(0.72, 0.88, darkMode) * pow(intensity, 0.90);
     vec3 primarySpecular = ubuf.uRimColor.rgb * (
-        rim1px    * (0.10 + 0.44 * topCatch) +
-        rimSubtle * (0.04 + 0.14 * topCatch)
+        rim1px      * (0.14 + 0.52 * topCatch) +
+        rimShoulder * (0.03 + 0.16 * topCatch)
     ) * rimStrength;
 
-    vec3 causticColor = mix(ubuf.uRimColor.rgb, ubuf.uAccentColor.rgb, 0.35);
+    vec3 causticColor = mix(ubuf.uRimColor.rgb, ubuf.uAccentColor.rgb, 0.38);
     vec3 secondaryCaustic = causticColor * (
-        rim1px    * (0.04 + 0.22 * bottomCatch) +
-        rimSubtle * (0.02 + 0.07 * bottomCatch)
+        rim1px      * (0.06 + 0.26 * bottomCatch) +
+        rimShoulder * (0.02 + 0.08 * bottomCatch)
     ) * rimStrength;
 
-    // --- 3. Whisper-Fine Prismatic Edge Glint (confined strictly to the 1px rim) ---
+    // --- 3. Whisper-Fine Prismatic Edge Dispersion (confined strictly to the chamfered rim) ---
     float angle = atan(outward.y, outward.x);
     vec3 spectrum = 0.56 + 0.44 * cos(6.2831853 * (angle * 0.31831 + vec3(0.04, 0.35, 0.68)));
-    vec3 prismTint = mix(vec3(1.0), spectrum, 0.78);
-    float prismMask = rim1px * (0.25 + 0.75 * abs(keyDir));
-    vec3 prismaticRim = prismTint * prismMask * 0.22 * dispersion * rimStrength;
+    vec3 prismTint = mix(vec3(1.0), spectrum, 0.80);
+    float prismMask = rim1px * (0.28 + 0.72 * abs(keyDir));
+    vec3 prismaticRim = prismTint * prismMask * 0.25 * dispersion * rimStrength;
 
     // --- 4. Interactive Pointer-Reactive Specular Glint ---
     vec3 pointerGlint = vec3(0.0);
@@ -138,24 +161,31 @@ void main() {
         vec2 ptrPx = ubuf.uPointer * size;
         vec2 toPtr = ptrPx - fragPx;
         float distPx = length(toPtr);
-        float radiusPx = clamp(max(size.x, size.y) * 0.30, 56.0, 180.0);
+        float radiusPx = clamp(max(size.x, size.y) * 0.30, 56.0, 200.0);
         float falloff = exp(-(distPx * distPx) / (radiusPx * radiusPx * 0.32));
 
-        float pRim = (rim1px * 0.72 + rimSubtle * 0.30) * falloff;
-        float pCore = falloff * 0.04;
-        vec3 glintTint = mix(ubuf.uRimColor.rgb, ubuf.uAccentColor.rgb, 0.20);
-        pointerGlint = glintTint * (pRim * 0.60 + pCore) * ubuf.uPointerActive * rimStrength;
+        float pRim = (rim1px * 0.78 + rimShoulder * 0.34) * falloff;
+        float pCore = falloff * 0.045;
+        vec3 glintTint = mix(ubuf.uRimColor.rgb, ubuf.uAccentColor.rgb, 0.22);
+        pointerGlint = glintTint * (pRim * 0.64 + pCore) * ubuf.uPointerActive * rimStrength;
     }
 
-    // Subtle micro-dither to prevent 8-bit banding
-    float dither = (hash12(fragPx) - 0.5) * (1.0 / 255.0);
+    // Subtle micro-dither + delicate frosted grain (zero flicker, eliminates 8-bit banding)
+    float grain = (hash12(fragPx) - 0.5);
+    float dither = grain * (1.0 / 255.0 + 0.008 * panelBodyFactor * (1.0 - shoulderBand));
+
+    // Apply outer contrast hairline onto the body before adding luminous edge highlights
+    vec3 edgeAnchorColor = darkMode > 0.5 ? vec3(0.02, 0.02, 0.03) : vec3(0.08, 0.09, 0.12);
+    float grooveAlpha = outerGroove * outerDarkStrength;
+    vec3 anchoredRGB = mix(bodyRGB, edgeAnchorColor, grooveAlpha * 0.72);
+    float anchoredAlpha = clamp(bodyAlpha + grooveAlpha * (1.0 - bodyAlpha) * 0.65, 0.0, 0.96);
 
     vec3 opticalLight = primarySpecular + secondaryCaustic + prismaticRim + pointerGlint;
 
-    // Premultiplied compositing output: clean crystal transmission + razor-thin luminous rim
-    vec3 premulBody = bodyRGB * bodyAlpha;
+    // Premultiplied compositing output: clean depth-graded glass + razor-sharp dual-tone optical rim
+    vec3 premulBody = anchoredRGB * anchoredAlpha;
     float specAlpha = clamp(max(max(opticalLight.r, opticalLight.g), opticalLight.b), 0.0, 1.0);
-    float outAlpha = specAlpha + bodyAlpha * (1.0 - specAlpha);
+    float outAlpha = specAlpha + anchoredAlpha * (1.0 - specAlpha);
     vec3 outRGB = clamp(opticalLight + (1.0 - specAlpha) * premulBody + vec3(dither * outAlpha), vec3(0.0), vec3(outAlpha));
 
     fragColor = vec4(outRGB * mask, outAlpha * mask) * ubuf.qt_Opacity;
