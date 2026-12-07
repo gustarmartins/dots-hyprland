@@ -13,6 +13,7 @@ import argparse
 import datetime
 import glob
 import grp
+import gzip
 import json
 import os
 import platform
@@ -227,14 +228,14 @@ def check_all_tweaks() -> dict:
     # 1.1 Realtime audio group & limits
     limits_rt = Path("/etc/security/limits.d/99-realtime-privileges.conf")
     limits_pw = Path("/etc/security/limits.d/95-pipewire.conf")
-    in_rt_cfg = "realtime" in configured_groups and "audio" in configured_groups
+    in_rt_cfg = "realtime" in configured_groups
     in_rt_now = "realtime" in active_groups
     has_rt_limits = limits_rt.is_file() or limits_pw.is_file()
-    if in_rt_cfg and in_rt_now and has_rt_limits and pw_rt["limit_rtprio"] >= 98 and pw_rt["limit_memlock"] == -1:
+    if in_rt_cfg and in_rt_now and has_rt_limits and pw_rt["limit_rtprio"] >= 95 and pw_rt["limit_memlock"] == -1:
         rt_status = "applied"
     elif in_rt_cfg and has_rt_limits and not in_rt_now:
         rt_status = "partial"
-    elif pw_rt["policy"] in ("FF", "RR") and pw_rt["prio"] >= 20 and in_rt_cfg and has_rt_limits:
+    elif pw_rt["policy"] in ("FF", "RR") and pw_rt["prio"] >= 20 and (in_rt_cfg or has_rt_limits):
         rt_status = "partial"
     else:
         rt_status = "missing"
@@ -245,19 +246,17 @@ def check_all_tweaks() -> dict:
         grp_note.append("realtime group absent")
     elif "realtime" not in active_groups:
         grp_note.append("realtime in /etc/group — relogin to activate")
-    if "audio" not in configured_groups:
-        grp_note.append("audio group absent")
     add({
         "id": "realtime_audio_privileges",
         "category": "audio",
-        "title": "Audio group privileges",
-        "summary": "Grant the audio and realtime groups high scheduling priorities and unlimited locked memory.",
-        "why": "Check the PipeWire data thread and xruns first. RTKit or the realtime portal can already provide realtime scheduling. Group limits apply to other processes in these groups after login.",
+        "title": "Realtime group privileges",
+        "summary": "Grant the realtime group high scheduling priorities and unlimited locked memory (without legacy audio group ACL conflicts).",
+        "why": "Check the PipeWire data thread and xruns first. RTKit or the realtime portal can already provide realtime scheduling. Uses only the realtime group (matching Arch realtime-privileges) so systemd-logind audio ACLs remain intact.",
         "source": "PAM limits",
         "scope": "system",
         "status": rt_status,
         "current": f"PW {pw_rt['label']} · rtprio={pw_rt['limit_rtprio']} · memlock={mlock_str}{swap_str}" + (f" ({', '.join(grp_note)})" if grp_note else ""),
-        "target": "Groups realtime and audio · rtprio 98 · unlimited memlock",
+        "target": "Group realtime · rtprio >= 95 · unlimited memlock",
         "canApply": rt_status != "applied",
         "canRevert": False,
         "rebootRequired": False,
@@ -458,21 +457,21 @@ def check_all_tweaks() -> dict:
         "reloginRequired": False,
     })
 
-    # 2.4 Open file descriptors (nofile >= 524288 for Esync/Wine/builds)
+    # 2.4 Open file descriptors (hard nofile >= 524288; keep soft low for select() safety)
     soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
     nofile_conf = Path("/etc/security/limits.d/90-dots-nofile.conf")
-    nofile_ok = soft_nofile >= 524288 and hard_nofile >= 1048576
+    nofile_ok = hard_nofile >= 524288
     add({
         "id": "gaming_limits_nofile",
         "category": "gaming",
-        "title": "Open file limits for login sessions",
-        "summary": "Set a soft limit of 524,288 and a hard limit of 1,048,576 for new logins.",
-        "why": "Check the failing process’s actual limits after a file-descriptor error. Raising the soft limit for every login can break older programs that use select().",
+        "title": "Hard open-file limit for login sessions",
+        "summary": "Ensure a hard limit of at least 524,288 (profile sets 1,048,576) while keeping the soft limit safe for select().",
+        "why": "Modern Arch/systemd already sets hard=524,288 with soft=1,024 so apps that need many descriptors (Wine/Esync/builds) raise their own soft limit without breaking older select()-based programs.",
         "source": "PAM limits",
         "scope": "system",
-        "status": "applied" if nofile_ok else ("partial" if hard_nofile >= 524288 else "missing"),
+        "status": "applied" if nofile_ok else "missing",
         "current": f"soft={soft_nofile:,} · hard={hard_nofile:,}",
-        "target": "soft 524,288 · hard 1,048,576",
+        "target": "hard >= 524,288 (soft kept at distro default)",
         "canApply": not nofile_ok,
         "canRevert": nofile_conf.is_file(),
         "rebootRequired": False,
@@ -613,23 +612,48 @@ def check_all_tweaks() -> dict:
         "reloginRequired": False,
     })
 
-    # 3.3 Kernel preemption (preempt=full on linux-zen / linux-cachyos)
+    # 3.3 Kernel preemption (detect live/compiled default as well as cmdline override)
     krel = platform.release()
-    preempt_full_cmd = "preempt=full" in cmdline.split()
-    pre_status = "applied" if preempt_full_cmd else "missing"
+    cmd_preempts = [tok.split("=", 1)[1] for tok in cmdline.split() if tok.startswith("preempt=")]
+    cmd_preempt = cmd_preempts[-1] if cmd_preempts else None
+    preempt_full_cmd = cmd_preempt == "full"
+    live_preempt = None
+    debug_preempt = read_text("/sys/kernel/debug/sched/preempt")
+    if debug_preempt:
+        m = re.search(r"\((\w+)\)", debug_preempt)
+        if m:
+            live_preempt = m.group(1)
+    if live_preempt is None and cmd_preempt:
+        live_preempt = cmd_preempt
+    if live_preempt is None and Path("/proc/config.gz").is_file():
+        try:
+            with gzip.open("/proc/config.gz", "rt", encoding="utf-8", errors="ignore") as gz:
+                cfg = gz.read()
+            if re.search(r"^CONFIG_PREEMPT=y$", cfg, re.M) or re.search(r"^CONFIG_PREEMPT_RT=y$", cfg, re.M):
+                live_preempt = "full (kernel default)"
+            elif re.search(r"^CONFIG_PREEMPT_LAZY=y$", cfg, re.M):
+                live_preempt = "lazy (kernel default)"
+            elif re.search(r"^CONFIG_PREEMPT_VOLUNTARY=y$", cfg, re.M):
+                live_preempt = "voluntary (kernel default)"
+            elif re.search(r"^CONFIG_PREEMPT_NONE=y$", cfg, re.M):
+                live_preempt = "none (kernel default)"
+        except OSError:
+            pass
+    preempt_is_full = bool(live_preempt and live_preempt.startswith("full"))
+    pre_status = "applied" if preempt_is_full else "missing"
     add({
         "id": "kernel_preemption",
         "removeLabel": "Remove boot option",
         "category": "kernel",
-        "title": "Full preemption at boot",
-        "summary": "Request full kernel preemption through the bootloader. Takes effect on reboot.",
-        "why": "Support depends on the kernel build. Compare latency and throughput. The helper edits GRUB defaults or matching systemd-boot entries.",
+        "title": "Full kernel preemption",
+        "summary": "Check active preemption mode and optionally request preempt=full in the bootloader. Takes effect on reboot.",
+        "why": "Kernels such as linux-zen already compile full preemption as the default, so a boot parameter is unnecessary unless overriding a voluntary-preemption kernel.",
         "source": "Linux kernel",
         "scope": "system",
         "status": pre_status,
-        "current": f"kernel={krel} · cmdline preempt=full={'yes' if preempt_full_cmd else 'no'}",
-        "target": "preempt=full in bootloader cmdline",
-        "canApply": not preempt_full_cmd,
+        "current": f"kernel={krel} · active={live_preempt or 'unknown'} · cmdline preempt=full={'yes' if preempt_full_cmd else 'no'}",
+        "target": "Full preemption active (kernel default or preempt=full)",
+        "canApply": not preempt_is_full,
         "canRevert": preempt_full_cmd,
         "rebootRequired": True,
         "reloginRequired": False,
@@ -672,16 +696,14 @@ def check_all_tweaks() -> dict:
 
     # ── 4. NETWORKING & BUFFERBLOAT ─────────────────────────────────────
 
-    # 4.1 TCP BBR + CAKE qdisc (CachyOS default!)
+    # 4.1 TCP BBR + fq pacing qdisc
     cc = read_text("/proc/sys/net/ipv4/tcp_congestion_control") or "?"
     qdisc = read_text("/proc/sys/net/core/default_qdisc") or "?"
-    tfo = read_int("/proc/sys/net/ipv4/tcp_fastopen")
     net_conf = Path("/etc/sysctl.d/90-dots-network.conf")
     bbr_avail = kmod_exists("tcp_bbr") or ("bbr" in (read_text("/proc/sys/net/ipv4/tcp_available_congestion_control") or ""))
-    cake_avail = kmod_exists("sch_cake")
-    if cc == "bbr" and qdisc == ("cake" if cake_avail else "fq") and tfo == 3:
+    if cc == "bbr" and qdisc in ("fq", "cake"):
         net_status = "applied"
-    elif cc == "bbr" or qdisc == "cake":
+    elif cc == "bbr" or qdisc == "fq":
         net_status = "partial"
     else:
         net_status = "missing"
@@ -689,14 +711,14 @@ def check_all_tweaks() -> dict:
         "id": "tcp_bbr_cake",
         "removeLabel": "Remove boot settings",
         "category": "network",
-        "title": "TCP congestion control and default queue",
-        "summary": "Select BBR, a default queue discipline and client/server TCP Fast Open together.",
-        "why": "BBR concerns TCP senders. The effective queue depends on the interface and bottleneck. This profile sets a default and does not configure a CAKE bandwidth limit. Measure latency under load before changing it.",
+        "title": "TCP BBR congestion control and fq pacing",
+        "summary": "Select TCP BBR with sch_fq pacing as the default queue discipline.",
+        "why": "BBR pairs with fq packet pacing on TCP senders without assuming an ISP bandwidth cap (unlike CAKE, which needs a per-interface rate limit to shape uplink bufferbloat). Measure latency under load before changing it.",
         "source": "Linux networking",
         "scope": "system",
         "status": net_status,
-        "current": f"tcp={cc} · qdisc={qdisc} · fastopen={tfo if tfo is not None else '?'}",
-        "target": f"tcp=bbr · qdisc={'cake' if cake_avail else 'fq'} · fastopen=3",
+        "current": f"tcp={cc} · qdisc={qdisc}",
+        "target": "tcp=bbr · qdisc=fq",
         "canApply": bbr_avail and net_status != "applied",
         "canRevert": net_conf.is_file(),
         "rebootRequired": False,
@@ -802,11 +824,10 @@ def check_all_tweaks() -> dict:
     swappiness = read_int("/proc/sys/vm/swappiness")
     dirty_bytes = read_int("/proc/sys/vm/dirty_bytes") or 0
     dirty_ratio = read_int("/proc/sys/vm/dirty_ratio") or 0
-    vm_tuned = (pc == 0) and (dirty_bytes > 0 or dirty_ratio <= 10)
-    dirty_bg = read_int("/proc/sys/vm/dirty_background_bytes")
-    if pc == 0 and dirty_bytes == 256 * 1024**2 and dirty_bg == 32 * 1024**2:
+    vm_tuned = (pc == 0) and ((0 < dirty_bytes <= 256 * 1024**2) or (0 < dirty_ratio <= 10))
+    if vm_tuned:
         vm_status = "applied"
-    elif has_zram or vm_tuned:
+    elif has_zram or pc == 0:
         vm_status = "partial"
     else:
         vm_status = "missing"
@@ -816,12 +837,12 @@ def check_all_tweaks() -> dict:
         "category": "maintenance",
         "title": "Swap readahead and dirty-page limits",
         "summary": "Set swap readahead to zero and bound dirty memory across the system.",
-        "why": "Fixed byte limits affect write throughput and latency. Check existing memory policy owners and measure swap, storage stalls and foreground latency under load.",
+        "why": "Fixed byte limits affect write throughput and latency. Existing memory tuners such as vmatlas or vmscope that set page-cluster=0 with bounded dirty limits are respected automatically.",
         "source": "Linux VM",
         "scope": "system",
         "status": vm_status,
         "current": f"zram={'on' if has_zram else 'off'} · page-cluster={pc} · swappiness={swappiness} · {dirty_str}",
-        "target": "page-cluster=0 · bounded dirty_bytes (256 MiB / 32 MiB bg)",
+        "target": "page-cluster=0 · bounded dirty memory (<= 256 MiB or <= 10%)",
         "canApply": not vm_tuned,
         "canRevert": Path("/etc/sysctl.d/90-dots-vm.conf").is_file(),
         "rebootRequired": False,

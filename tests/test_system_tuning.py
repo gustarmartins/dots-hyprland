@@ -42,6 +42,32 @@ class SystemTuningTest(unittest.TestCase):
             self.assertFalse(json.loads(stdout.getvalue())["ok"])
             self.assertEqual(json.loads(record.call_args.args[0])["result"], "failed")
 
+    def test_nofile_profile_keeps_soft_limit_untouched(self):
+        mod = runpy.run_path(str(BIN / "tweaksctl-apply"))
+        with tempfile.TemporaryDirectory() as tmp:
+            limits = Path(tmp) / "90-dots-nofile.conf"
+            with patch.dict(mod["apply_tweak"].__globals__, LIMITS_NOFILE=limits):
+                res = mod["apply_tweak"]("gaming_limits_nofile", "fixture")
+            self.assertTrue(res["ok"])
+            txt = limits.read_text(encoding="utf-8")
+            self.assertIn("* hard nofile 1048576", txt)
+            self.assertNotIn("soft nofile", txt)
+
+    def test_realtime_profile_does_not_add_legacy_audio_group(self):
+        mod = runpy.run_path(str(BIN / "tweaksctl-apply"))
+        added_groups = []
+        with tempfile.TemporaryDirectory() as tmp:
+            limits = Path(tmp) / "99-realtime-privileges.conf"
+            with patch.dict(
+                mod["apply_tweak"].__globals__,
+                LIMITS_REALTIME=limits,
+                add_user_to_group=lambda u, g: added_groups.append(g),
+            ):
+                res = mod["apply_tweak"]("realtime_audio_privileges", "fixture")
+            self.assertTrue(res["ok"])
+            self.assertEqual(added_groups, ["realtime"])
+            self.assertIn("@realtime - rtprio 95", limits.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

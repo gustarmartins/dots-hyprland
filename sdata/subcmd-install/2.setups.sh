@@ -26,6 +26,7 @@ v install-python-packages
 
 if [[ "${SKIP_QUICKSHELL}" != true && "$OS_GROUP_ID" == arch ]]; then
   v sudo install -D -o root -g root -m 0755 dots/.local/bin/tweaksctl-apply /usr/local/libexec/dots-hyprland/tweaksctl-apply
+  v sudo install -D -o root -g root -m 0755 dots/.local/bin/sleepctl-apply /usr/local/libexec/dots-hyprland/sleepctl-apply
 fi
 
 showfun setup_user_group

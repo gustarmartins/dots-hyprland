@@ -5,7 +5,7 @@ A customized Arch Linux + Hyprland (Lua) + Quickshell (`illogical-impulse`) desk
 ## Highlights
 
 - **Hyprland 0.57+ Lua configuration** with modular rules, animations, liquid-glass / desktop effects presets, VRR policy controls (`vrrctl`, `refresh-displays`, `sunshine-display`), and touchpad gestures.
-- **Quickshell (`illogical-impulse`) UI** with searchable **Super+I** Settings, **Must-Have Tweaks** / System Tuning (`tweaksctl`), Lock & Power / Sleep toolkit (`sleepctl`), Font Profiles (`fontctl` + per-monitor Kitty sizing), Auto-EQ & Music Loudness (`music-eq`, `music-loudness`), DankCalendar integration, Dock & Workspace controls, and Memory / Build Quota panels.
+- **Quickshell (`illogical-impulse`) UI** with searchable **Super+I** Settings, **System Tuning** (`tweaksctl`), Lock & Power / Sleep toolkit (`sleepctl`), Font Profiles (`fontctl` + per-monitor Kitty sizing), Auto-EQ & Music Loudness (`music-eq`, `music-loudness`), DankCalendar integration, Dock & Workspace controls, and Memory / Build Quota panels.
 - **Native Wayland Greeter (`greeter/`)** using `greetd` + `Quickshell.Services.Greetd` (`ii-greeter-sync`, `pc-unlock`).
 - **Arch Linux installer (`./setup`)** supporting both `x86_64` and `aarch64` builds.
 

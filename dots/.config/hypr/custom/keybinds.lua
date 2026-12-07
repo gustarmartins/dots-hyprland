@@ -29,7 +29,6 @@ hl.bind("SUPER + F10", hl.dsp.exec_cmd("~/.config/hypr/custom/scripts/geo-daemon
     { description = "User: Toggle geometry restore" })
 hl.bind("SUPER + F1", hl.dsp.exec_cmd("~/.config/hypr/custom/scripts/toggle-gpu-perf.sh"),
     { description = "User: Toggle AMD GPU power mode" })
-hl.bind("SUPER + F2", hl.dsp.exec_cmd("~/.config/hypr/do.sh"))
 
 local mail = require("custom.mail")
 

@@ -169,14 +169,11 @@ def reload_udev(*matches: str) -> None:
 def apply_tweak(tid: str, user: str) -> dict:
     if tid == "realtime_audio_privileges":
         add_user_to_group(user, "realtime")
-        add_user_to_group(user, "audio")
         b1 = write_file(
             LIMITS_REALTIME,
-            "@realtime - rtprio 98\n@realtime - memlock unlimited\n@realtime - nice -11\n"
-            "@audio    - rtprio 95\n@audio    - memlock unlimited\n@audio    - nice -11\n",
+            "@realtime - rtprio 95\n@realtime - memlock unlimited\n@realtime - nice -11\n",
         )
-        b2 = write_file(LIMITS_PIPEWIRE, "@pipewire - rtprio 95\n@pipewire - memlock unlimited\n")
-        return {"ok": True, "reloginRequired": True, "backups": [b for b in (b1, b2) if b]}
+        return {"ok": True, "reloginRequired": True, "backups": [b1] if b1 else []}
 
     if tid == "usb_audio_no_autosuspend":
         b1 = write_file(
@@ -212,7 +209,7 @@ def apply_tweak(tid: str, user: str) -> dict:
         return {"ok": True, "backup": bak}
 
     if tid == "gaming_limits_nofile":
-        bak = write_file(LIMITS_NOFILE, "* soft nofile 524288\n* hard nofile 1048576\n")
+        bak = write_file(LIMITS_NOFILE, "* hard nofile 1048576\n")
         return {"ok": True, "backup": bak, "reloginRequired": True}
 
     if tid == "gamemode_ready":
@@ -259,23 +256,17 @@ def apply_tweak(tid: str, user: str) -> dict:
         return {"ok": True}
 
     if tid == "tcp_bbr_cake":
-        mod_dep = Path(f"/lib/modules/{platform.release()}/modules.dep")
-        dep_txt = mod_dep.read_text(encoding="utf-8", errors="ignore") if mod_dep.is_file() else ""
-        cake_avail = "/sch_cake.ko" in dep_txt or Path("/sys/module/sch_cake").is_dir()
-        qdisc = "cake" if cake_avail else "fq"
-        mods = "tcp_bbr\n" + ("sch_cake\n" if cake_avail else "sch_fq\n")
-        b1 = write_file(MODULES_NETWORK, mods)
+        b1 = write_file(MODULES_NETWORK, "tcp_bbr\nsch_fq\n")
         run_cmd(["modprobe", "tcp_bbr"])
-        run_cmd(["modprobe", "sch_cake" if cake_avail else "sch_fq"])
+        run_cmd(["modprobe", "sch_fq"])
         b2 = write_file(
             SYSCTL_NETWORK,
-            "# dots-hyprland System tuning: TCP and default queue profile\n"
-            f"net.core.default_qdisc = {qdisc}\n"
-            "net.ipv4.tcp_congestion_control = bbr\n"
-            "net.ipv4.tcp_fastopen = 3\n",
+            "# dots-hyprland System tuning: TCP BBR with fq pacing\n"
+            "net.core.default_qdisc = fq\n"
+            "net.ipv4.tcp_congestion_control = bbr\n",
         )
         run_cmd(["sysctl", "-p", str(SYSCTL_NETWORK)])
-        return {"ok": True, "qdisc": qdisc, "backups": [b for b in (b1, b2) if b]}
+        return {"ok": True, "qdisc": "fq", "backups": [b for b in (b1, b2) if b]}
 
     if tid == "io_schedulers_udev":
         bak = write_file(

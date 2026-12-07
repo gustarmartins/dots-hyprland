@@ -7,13 +7,13 @@ import Quickshell.Services.UPower
 
 /**
  * OS-like sleep, auto-sleep (AC / Battery), lid, Keep awake, and Sleep & Hibernation Doctor
- * service backed by ~/.local/bin/sleepctl and explicit pkexec ~/.local/bin/sleepctl-apply.
+ * service backed by ~/.local/bin/sleepctl and root-owned /usr/local/libexec/dots-hyprland/sleepctl-apply.
  */
 Singleton {
     id: root
 
     readonly property string sleepctlPath: Quickshell.env("HOME") + "/.local/bin/sleepctl"
-    readonly property string sleepctlApplyPath: Quickshell.env("HOME") + "/.local/bin/sleepctl-apply"
+    readonly property string sleepctlApplyPath: "/usr/local/libexec/dots-hyprland/sleepctl-apply"
 
     // User sleep policy & live power state
     property bool inhibit: false
@@ -263,7 +263,7 @@ Singleton {
         root.repairBusy = true;
         root.repairError = "";
         root.repairMessage = "";
-        repairProc.command = ["pkexec", "python3", root.sleepctlApplyPath].concat(commandArgs);
+        repairProc.command = ["/usr/bin/pkexec", root.sleepctlApplyPath].concat(commandArgs);
         repairProc.running = true;
     }
 
@@ -292,7 +292,7 @@ Singleton {
         root.testError = "";
         root.testResult = null;
         testProc.command = [
-            "pkexec", "python3", root.sleepctlApplyPath,
+            "/usr/bin/pkexec", root.sleepctlApplyPath,
             "test", String(kind), "--seconds", String(seconds || 15)
         ];
         testProc.running = true;

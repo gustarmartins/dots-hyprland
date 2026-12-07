@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Privileged sleep/hibernation repair and hardware test actuator for dots-hyprland.
 
 Invoked explicitly via pkexec or sudo from Super+I -> Lock & power or terminal.
@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import syslog
 import time
 
 BACKUP_DIR = Path('/var/lib/dots-sleep/backups')
@@ -65,13 +66,14 @@ def update_bootloader_params(set_params: dict[str, str | None]) -> dict:
             tokens.append(f'{k}={v}' if v != '' else k)
         new_line = f'GRUB_CMDLINE_LINUX_DEFAULT="{" ".join(tokens)}"'
         new_text = re.sub(r'^GRUB_CMDLINE_LINUX_DEFAULT=".*"$', new_line, text, count=1, flags=re.M)
-        grub.write_text(new_text, encoding='utf-8')
         grub_cfg = Path('/boot/grub/grub.cfg')
         if not grub_cfg.exists() and Path('/boot/grub2/grub.cfg').exists():
             grub_cfg = Path('/boot/grub2/grub.cfg')
         mkcfg = shutil.which('grub-mkconfig') or shutil.which('grub2-mkconfig')
-        if mkcfg:
-            run_cmd([mkcfg, '-o', str(grub_cfg)], timeout=90)
+        if not mkcfg:
+            raise RuntimeError('GRUB configuration generator unavailable')
+        grub.write_text(new_text, encoding='utf-8')
+        run_cmd([mkcfg, '-o', str(grub_cfg)], timeout=90)
         return {'bootloader': 'grub', 'backup': bak, 'cmdline': ' '.join(tokens), 'rebootRequired': True}
 
     for entries_dir in (Path('/boot/loader/entries'), Path('/efi/loader/entries')):
@@ -192,12 +194,6 @@ def cmd_sync_system_policy(args) -> dict:
         'SuspendKeyIgnoreInhibited=no',
     ]
     LOGIND_DROPIN.write_text('\n'.join(logind_lines) + '\n', encoding='utf-8')
-
-    # Clean up legacy conflicting drop-in if it carries a conflicting sleep mode/loop
-    legacy = Path('/etc/systemd/sleep.conf.d/60-laptop-storage.conf')
-    if legacy.is_file():
-        backup_file(legacy)
-        legacy.write_text('\n'.join(sleep_lines) + '\n', encoding='utf-8')
 
     run_cmd(['systemctl', 'reload', 'systemd-logind.service'], check=False)
     return {
@@ -691,7 +687,11 @@ def cmd_test(kind: str, seconds: int) -> dict:
     all_dmesg = run_cmd(['dmesg', '-T'], timeout=5, check=False).stdout.splitlines()
     new_dmesg = all_dmesg[dmesg_before:] if dmesg_before < len(all_dmesg) else all_dmesg[-40:]
     pm_lines = [l for l in new_dmesg if any(k in l for k in ('PM:', 'ACPI: PM', 'Freezing', 'amdgpu', 'nvme', 'mt7921', 'hibernat', 'suspend', 'error', 'ERROR', 'fail', 'timeout'))][-20:]
-    kernel_errors = [l for l in new_dmesg if any(k in l for k in ('*ERROR*', 'ib ring test failed', 'bad_op_irq', 'ring .* timeout', 'Freezing of tasks failed', 'failed to suspend', 'failed to resume'))]
+    kernel_errors = [
+        l for l in new_dmesg
+        if any(k in l for k in ('*ERROR*', 'ib ring test failed', 'bad_op_irq', 'Freezing of tasks failed', 'failed to suspend', 'failed to resume'))
+        or re.search(r'ring .* timeout', l)
+    ]
     if rc == 0 and kernel_errors:
         rc = 2
         err = f'Kernel PM/GPU error during test: {kernel_errors[0]}'
@@ -747,27 +747,33 @@ def main() -> int:
     ts.add_argument('--seconds', type=int, default=15)
 
     args = parser.parse_args()
-    if args.cmd == 'disable-zswap':
-        out = cmd_disable_zswap()
-    elif args.cmd == 'set-mem-sleep':
-        out = cmd_set_mem_sleep(args.mode)
-    elif args.cmd == 'sync-system-policy':
-        out = cmd_sync_system_policy(args)
-    elif args.cmd == 'install-zram-hibernate-hook':
-        out = cmd_install_zram_hook()
-    elif args.cmd == 'install-kernel-guard':
-        out = cmd_install_kernel_guard()
-    elif args.cmd == 'install-mt7921-hook':
-        out = cmd_install_mt7921_hook()
-    elif args.cmd == 'setup-hibernate-swap':
-        out = cmd_setup_hibernate_swap(args.path, args.size_gib)
-    elif args.cmd == 'set-wakeup':
-        out = cmd_set_wakeup(args.device, args.state, args.persist)
-    elif args.cmd == 'test':
-        out = cmd_test(args.kind, args.seconds)
-    else:
-        raise ValueError(f'Unknown command: {args.cmd}')
+    syslog.openlog('dots-sleep')
+    try:
+        if args.cmd == 'disable-zswap':
+            out = cmd_disable_zswap()
+        elif args.cmd == 'set-mem-sleep':
+            out = cmd_set_mem_sleep(args.mode)
+        elif args.cmd == 'sync-system-policy':
+            out = cmd_sync_system_policy(args)
+        elif args.cmd == 'install-zram-hibernate-hook':
+            out = cmd_install_zram_hook()
+        elif args.cmd == 'install-kernel-guard':
+            out = cmd_install_kernel_guard()
+        elif args.cmd == 'install-mt7921-hook':
+            out = cmd_install_mt7921_hook()
+        elif args.cmd == 'setup-hibernate-swap':
+            out = cmd_setup_hibernate_swap(args.path, args.size_gib)
+        elif args.cmd == 'set-wakeup':
+            out = cmd_set_wakeup(args.device, args.state, args.persist)
+        elif args.cmd == 'test':
+            out = cmd_test(args.kind, args.seconds)
+        else:
+            raise ValueError(f'Unknown command: {args.cmd}')
+    except Exception:
+        syslog.syslog(json.dumps({'action': args.cmd, 'result': 'failed'}))
+        raise
 
+    syslog.syslog(json.dumps({'action': args.cmd, 'result': 'finished' if out.get('ok', True) else 'failed'}))
     print(json.dumps(out, ensure_ascii=False))
     return 0 if out.get('ok', True) else 1
 
