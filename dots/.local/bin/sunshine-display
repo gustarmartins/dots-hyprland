@@ -250,15 +250,20 @@ restore_monitors() {
             t.disabled = false
             return t
         end
-        local keys = {}
-        for k, v in pairs(monitors) do
-            if type(v) == "table" and type(v.output) == "string" and not tostring(k):match("_recovery$") then
-                table.insert(keys, k)
+        if type(monitors) == "table" then
+            local keys = {}
+            for k, v in pairs(monitors) do
+                if type(v) == "table" and type(v.output) == "string" and not tostring(k):match("_recovery$") then
+                    table.insert(keys, k)
+                end
             end
-        end
-        table.sort(keys)
-        for _, k in ipairs(keys) do
-            hl.monitor(clone_enabled(monitors[k]))
+            table.sort(keys)
+            for _, k in ipairs(keys) do
+                hl.monitor(clone_enabled(monitors[k]))
+            end
+        else
+            package.loaded["monitors"] = nil
+            require("monitors")
         end
     '
 

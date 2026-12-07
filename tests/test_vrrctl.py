@@ -91,6 +91,7 @@ class Policies(unittest.TestCase):
             self.assertIn('1920x1080@60.000000', command)
             self.assertIn('["position"]="0x0"', command)
         self.assertFalse(any('require("monitors")' in c for c in commands))
+        self.assertIn('if type(cached)=="table" then', commands[-1])
 
     def test_restore_runs_when_soft_apply_fails(self):
         commands = []

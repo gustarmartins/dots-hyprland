@@ -162,7 +162,7 @@ def apply(data, monitors):
     modes = {p['output']: p['vrr'] for p in profiles}
     modes.update({m['name']: profiles[i]['vrr'] for i, m in enumerate(monitors)})
     evaluate('local modes=' + lua(modes) + '; local cached=package.loaded["monitors"]; '
-             'if cached then for _,p in pairs(cached) do if type(p)=="table" and modes[p.output]~=nil '
+             'if type(cached)=="table" then for _,p in pairs(cached) do if type(p)=="table" and modes[p.output]~=nil '
              'then p.vrr=modes[p.output] end end end')
 
 
