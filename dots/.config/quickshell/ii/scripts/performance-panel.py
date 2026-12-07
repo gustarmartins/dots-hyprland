@@ -39,12 +39,6 @@ def windows():
     if (focus['uid'] != UID or not focus['fresh'] or
             not focus['received_boottime_ms'] <= now < focus['valid_until_boottime_ms']):
         return []
-    # Shortcuts use this desktop's protected games and current fullscreen apps.
-    try:
-        configured = json.loads((Path.home()/'.config/cryomanager/build-quota.json').read_text()).get('focus_apps')
-        games = {app for app in configured if isinstance(app, str)} if isinstance(configured, list) else set()
-    except (OSError, ValueError, AttributeError):
-        games = set()
     rows = {}
     for w in focus['windows']:
         if w['uid'] != UID or not w['app_id']:
@@ -63,7 +57,6 @@ def windows():
             rows[key] = dict(key=key, window=identity, focused=False, count=0, workspace=w['workspace'])
         row = rows[key]
         row['focused'] |= w['focused']
-        row['shortcut'] = w['app_id'] in games or row.get('shortcut', False) or bool(w.get('fullscreen'))
         if w['focused']:
             row['workspace'] = w['workspace']
         row['count'] += 1

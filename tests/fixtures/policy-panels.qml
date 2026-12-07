@@ -87,21 +87,24 @@ ShellRoot {
             case 1: ok = fixture.click(fixture.named("performanceMaster")); break;
             case 2:
                 if (!FocusMode.enabled) break;
-                if (fixture.legacy || fixture.targetStep === 5) {
+                if (fixture.legacy || fixture.targetStep === 7) {
                     ok = fixture.click(fixture.named("performanceWindow")); break;
                 }
-                if (!fixture.targetStep && fixture.click(fixture.button("Pin game"))) fixture.targetStep++;
-                else if (fixture.targetStep === 1 && fixture.named("performanceTarget")?.text === "Pinned to game") {
+                if (!fixture.targetStep && fixture.click(fixture.named("performanceWindow"))) fixture.targetStep++;
+                else if (fixture.targetStep === 1 && fixture.option("Game · PID 21")) fixture.targetStep++;
+                else if (fixture.targetStep === 2 && fixture.named("performancePriority")?.value === "Active for game") {
                     fixture.page = ""; fixture.targetStep++;
-                } else if (fixture.targetStep === 2 && fixture.click(performance)) fixture.targetStep++;
-                else if (fixture.targetStep === 3 && fixture.named("performanceTarget")?.text === "Pinned to game"
+                } else if (fixture.targetStep === 3 && fixture.click(performance)) fixture.targetStep++;
+                else if (fixture.targetStep === 4 && fixture.named("performanceTarget")?.text === "Selected window · game") {
+                    console.log("VERIFY_EXITED_PIN"); fixture.targetStep++;
+                } else if (fixture.targetStep === 5 && fixture.named("performancePriority")?.value === "Inactive · selected window unavailable"
                         && fixture.click(fixture.button("Follow keyboard focus"))) fixture.targetStep++;
-                else if (fixture.targetStep === 4 && fixture.named("performanceTarget")?.text === "Following keyboard focus") fixture.targetStep++;
+                else if (fixture.targetStep === 6 && fixture.named("performanceTarget")?.text === "Following keyboard focus") fixture.targetStep++;
                 break;
             case 3: ok = fixture.option("Editor · PID 22"); break;
             case 4:
                 if (fixture.legacy) ok = fixture.button("Classify registered app")?.enabled;
-                else ok = fixture.named("performanceTarget")?.text === "Pinned to editor" && fixture.click(fixture.named("performanceDetails"));
+                else ok = fixture.named("performanceTarget")?.text === "Selected window · editor" && fixture.click(fixture.named("performanceDetails"));
                 break;
             case 5: ok = fixture.button("Classify registered app")?.enabled; break;
             case 6: ok = fixture.click(fixture.button("Classify registered app")); break;
@@ -139,8 +142,6 @@ ShellRoot {
                     console.log("VERIFY_OPEN_REFRESH");
                 }
                 if (!FocusMode.state.fixturePulse || fixture.brieflyStale) break;
-                const priority = fixture.legacy ? "Waiting for an isolated app" : "Separate process trees share this scope";
-                if (!fixture.find(win.contentItem, item => item.text === priority)) break;
                 fixture.awaitingRefresh = false;
                 if (fixture.pickerStep === 0 && list.count === 35 && list.model[2].label === "CPU policy 2") {
                     input.mouseWheel(list, list.width/2, list.height/2, Qt.NoButton, Qt.NoModifier, 0, -480, 0);

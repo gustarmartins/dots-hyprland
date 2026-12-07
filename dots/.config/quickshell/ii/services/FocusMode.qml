@@ -28,10 +28,16 @@ Singleton {
         : state.reason === "no-isolated-focused-workload" ? "On · app not eligible"
         : state.reason === "native-policy-paused" ? "On · effects paused"
         : state.reason === "selected-scope-shared" ? "On · shared scope"
-        : state.reason === "selected-window-gone" ? "On · selected window exited"
+        : state.reason === "selected-window-gone" ? "CPU inactive · reselect window"
         : state.reason === "selected-scope-ineligible" ? "On · selected scope ineligible"
         : state.reason === "cpu-controller-unavailable" ? "CPU controller unavailable"
-        : state.reason === "restore-pending" ? "Restore pending" : "On · waiting for focus"
+        : state.reason === "restore-pending" ? "Restore pending"
+        : state.reason === "waiting-for-active-session" ? "Waiting for an active desktop session"
+        : state.reason === "cpu-read-failed" ? "CPU settings could not be read"
+        : state.reason === "cpu-write-failed" ? "CPU settings could not be applied"
+        : state.reason === "receipt-unavailable" ? "CPU settings could not be saved"
+        : state.reason === "recovery-required" ? "CPU settings need recovery"
+        : "CPU priority unconfirmed"
 
     function clearStatus() {
         expiry.stop();

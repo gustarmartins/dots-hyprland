@@ -22,6 +22,7 @@ def helper(path, body):
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--legacy-focus', action='store_true', help='Exercise the legacy focus protocol without pinning')
+parser.add_argument('--window-only', action='store_true', help='Use the window pin protocol without app-instance pins')
 parser.add_argument('--legacy-helper', action='store_true', help='Exercise readback-only hardware discovery')
 args = parser.parse_args()
 legacy = args.legacy_focus
@@ -42,7 +43,9 @@ with tempfile.TemporaryDirectory(prefix='qs-policy-ui-') as name:
     state = dict(schema=1, uid=os.getuid(), enabled=False,available=True,active=False,leased=False,
                  reason='off')
     if not legacy:
-        state.update(window_target_version=1, app_target_version=1)
+        state.update(window_target_version=1, daemon_generation=1)
+        if not args.window_only:
+            state["app_target_version"] = 1
     (home/'governor').write_text('schedutil')
     (home/'status.json').write_text(json.dumps(dict(timestamp=int(time.time()), native={'focus_performance':state})))
     focus = shell/'services/FocusMode.qml'
@@ -57,8 +60,9 @@ t=home/'new';t.write_text(json.dumps(d));t.replace(p)
     helper(shell/'scripts/performance-panel.py', '''
 a=json.loads(sys.stdin.readline()); op=a['action'];state=home/'pin'
 def row(app,pid,focused):
- w=dict(pid=pid,birth="213",slot=pid+100,app=app,generation=1, instance="fixture-"+str(pid))
- return dict(key=app,window=w,focused=focused,shortcut=app=="game",label=f"{app.title()} · PID {pid}")
+ w=dict(pid=pid,birth="213",slot=pid+100,app=app,generation=1,epoch="1",first="1")
+ if os.environ.get("WIDGET_WINDOW_ONLY") != "1": w["instance"]="fixture-"+str(pid)
+ return dict(key=app,window=w,focused=focused,label=f"{app.title()} · PID {pid}")
 rules=home/'rules';leases=home/'leases'
 stored=json.loads(rules.read_text()) if rules.exists() else []
 held=json.loads(leases.read_text()) if leases.exists() else {}
@@ -73,7 +77,8 @@ elif op=='inspect-installed':
 elif op=='follow':
  state.unlink();d={}
  with (home/'actions').open('a') as f:print('follow',file=f)
-elif op=='pin-app':
+elif op in ('pin','pin-app'):
+ assert (op=='pin') == (os.environ.get('WIDGET_WINDOW_ONLY')=='1')
  state.write_text(json.dumps(a['window']));d=dict(message='Pinned')
  with (home/'actions').open('a') as f:print('pin',a['window']['app'],file=f)
 elif op=='rule':
@@ -87,6 +92,11 @@ elif op=='hardware':
  d=dict(message='Applied')
 else: raise ValueError(op)
 status=home/'status.json';raw=json.loads(status.read_text());raw['timestamp']=int(time.time())
+cpu=raw['native']['focus_performance']
+if op in ('pin','pin-app'):
+ cpu.update(active=True,leased=True,pid=a['window']['pid'],reason='selected-window-cpu-boost')
+elif op=='follow':
+ cpu.update(active=False,leased=False,pid=0,reason='no-isolated-focused-workload')
 temp=home/'newstatus';temp.write_text(json.dumps(raw));temp.replace(status)
 print(json.dumps(d))
 ''')
@@ -119,6 +129,8 @@ print(json.dumps(d))
     fixture = shell/'policy-test.qml'
     shutil.copy2(REPO/'tests/fixtures/policy-panels.qml',fixture)
     launch, env = private_shell(root, home, fixture)
+    if args.window_only:
+        env['WIDGET_WINDOW_ONLY'] = '1'
     if args.legacy_helper:
         env['WIDGET_TEST_READONLY'] = '1'
     if legacy:
@@ -130,8 +142,18 @@ print(json.dumps(d))
         deadline = time.monotonic()+55
         changed_governor = False
         refreshed_open_list = False
+        exited_pin = False
         while proc.poll() is None and time.monotonic()<deadline:
             text=log.read_text()
+            if not exited_pin and 'VERIFY_EXITED_PIN' in text:
+                path = home/'status.json'
+                snapshot = json.loads(path.read_text())
+                snapshot['timestamp'] = int(time.time())
+                snapshot['native']['focus_performance'].update(active=False, leased=False, pid=0, reason='selected-window-gone')
+                temporary = home/'exited-status'
+                temporary.write_text(json.dumps(snapshot))
+                temporary.replace(path)
+                exited_pin = True
             if not changed_governor and 'VERIFY_EXTERNAL_GOVERNOR' in text:
                 (home/'governor').write_text('powersave')
                 changed_governor = True

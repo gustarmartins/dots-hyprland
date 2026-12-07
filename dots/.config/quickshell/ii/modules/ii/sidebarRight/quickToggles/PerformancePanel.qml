@@ -17,7 +17,36 @@ ColumnLayout {
     property string selection: ""
     property bool detailsOpen: false
     readonly property var pinnedRow: windows.find(row => matchesTarget(row.window, snapshot.target))
-    readonly property var shortcuts: windows.filter(row => row.shortcut && row.key !== pinnedRow?.key).slice(0, 4)
+    readonly property var targetWindow: snapshot.target
+    readonly property bool targetKnown: snapshot.target !== undefined
+    readonly property bool targetLost: FocusMode.fresh && FocusMode.state.reason === "selected-window-gone"
+    readonly property string priorityText: {
+        const state = FocusMode.state;
+        if (!FocusMode.fresh || !FocusMode.enabled || FocusMode.busy) return FocusMode.statusText;
+        if (root.targetLost) return "Inactive · selected window unavailable";
+        if (FocusMode.active) {
+            if (!root.targetKnown) return "Checking priority recipient…";
+            if (root.targetWindow) {
+                if (!root.pinnedRow || state.pid !== root.targetWindow.pid ||
+                    state.daemon_generation !== root.targetWindow.generation ||
+                    state.reason === "focused-cpu-boost") return "Checking selected window…";
+                return "Active for " + root.targetWindow.app;
+            }
+            const owner = root.windows.find(row => row.window.pid === state.pid
+                && row.window.generation === state.daemon_generation);
+            return "Active for " + (owner?.window.app ?? ("PID " + state.pid));
+        }
+        if (state.reason === "selected-scope-shared") return "Inactive · apps share a CPU group";
+        if (["no-isolated-focused-workload", "selected-scope-ineligible"].includes(state.reason)) {
+            switch (state.scope_detail) {
+                case "process-identity-unavailable": return "Inactive · executable could not be verified";
+                case "process-identity-changed": return "Inactive · window process changed";
+                case "multiple-process-trees": return "Inactive · apps share a CPU group";
+                default: return "Inactive · app needs its own CPU group";
+            }
+        }
+        return FocusMode.statusText;
+    }
     property string ruleId: ""
     property var installedSelection: null
     readonly property var ruleSelector: installedSelection?.selector ?? selector
@@ -155,35 +184,9 @@ ColumnLayout {
             onClicked: FocusMode.setEnabled(!FocusMode.enabled && !FocusMode.needsRestore)
         }
     }
-    Reading {
-        label: "CPU priority"
-        value: {
-            if (FocusMode.fresh && FocusMode.state.reason === "selected-scope-shared")
-                return "Another app shares this CPU group";
-            if (FocusMode.fresh && FocusMode.state.reason === "selected-window-gone" && root.snapshot.target)
-                return "Waiting for the selected app";
-            if (!FocusMode.fresh || !["no-isolated-focused-workload", "selected-scope-ineligible"].includes(FocusMode.state.reason))
-                return FocusMode.statusText;
-            switch (FocusMode.state.scope_detail) {
-                case "process-identity-unavailable": return "CryoD could not verify the executable";
-                case "process-identity-changed": return "Window process changed";
-                case "multiple-process-trees": return "Separate process trees share this scope";
-                default: return FocusMode.state.reason === "no-isolated-focused-workload" ? "Waiting for an isolated app" : FocusMode.statusText;
-            }
-        }
-        accent: FocusMode.active ? Appearance.m3colors.m3primary : Appearance.m3colors.m3onSurface
-    }
-    Reading { visible: root.detailsOpen && FocusMode.active; label: "Priority owner"; value: "PID " + (FocusMode.state.pid ?? "") }
     Info {
-        visible: root.detailsOpen && FocusMode.state.leased === true
-        text: FocusMode.state.scope ?? ""
-        color: Appearance.m3colors.m3onSurfaceVariant
-    }
-    Reading {
-        visible: root.detailsOpen && FocusMode.state.leased === true
-        label: "CPU weight / utilization floor"
-        value: root.snapshot.cpu?.scope && root.snapshot.cpu.scope === FocusMode.state.scope
-            ? root.snapshot.cpu.weight + " / " + root.snapshot.cpu.clamp : "10,000 / max requested"
+        visible: !FocusMode.enabled
+        text: FocusMode.statusText
     }
     SettingsButton {
         visible: !FocusMode.enabled
@@ -213,35 +216,30 @@ ColumnLayout {
             objectName: "performanceTarget"
             font.pixelSize: 18
             font.weight: Font.DemiBold
-            text: root.snapshot.target ? "Pinned to " + root.snapshot.target.app : "Following keyboard focus"
+            text: !root.targetKnown ? "Reading selection…" : root.targetWindow
+                ? "Selected window · " + root.targetWindow.app : "Following keyboard focus"
+        }
+        Reading {
+            objectName: "performancePriority"
+            label: "CPU priority"
+            value: root.priorityText
+            accent: value.startsWith("Active for ") ? Appearance.m3colors.m3primary : Appearance.m3colors.m3onSurface
         }
         Info {
             color: Appearance.m3colors.m3onSurfaceVariant
-            text: root.snapshot.target
-                ? root.pinnedRow ? "Switching windows keeps this app selected."
-                                 : "This selection is no longer available. Choose a running app."
-                : "Choose an app to keep its priority when you switch windows."
-        }
-        Repeater {
-            model: root.supported ? root.shortcuts : []
-            delegate: SettingsButton {
-                required property var modelData
-                Layout.fillWidth: true
-                prominent: true
-                text: "Pin " + (root.windows.filter(row => row.window.app === modelData.window.app).length > 1
-                    ? modelData.label : modelData.window.app)
-                enabled: root.usable
-                onClicked: root.choose(modelData)
-            }
+            visible: root.targetKnown && root.supported
+            text: root.targetLost ? "Open the app, then refresh the list and select its current window."
+                : root.targetWindow ? "Priority stays with this running selection when you switch windows."
+                : "Choose a running window to keep CPU priority there when focus moves."
         }
         PolicyPicker {
             id: windowPicker; alphabetical: true
-            title: root.supported ? "Pin a running app" : "Inspect a running app"
+            title: root.supported ? "Choose a window for CPU priority" : "Inspect a running app"
             objectName: "performanceWindow"
             model: root.windows
             textRole: "label"
             currentIndex: root.windows.findIndex(w => w.key === (root.supported ? root.pinnedRow?.key : root.selection))
-            displayText: root.supported ? "Choose a running app…" : "Inspect a running app…"
+            displayText: !root.supported ? "Inspect a running app…" : root.targetWindow ? "Change selected window…" : "Choose a running window…"
             enabled: root.usable && count > 0
             onActivated: i => root.choose(root.windows[i])
         }
@@ -271,6 +269,25 @@ ColumnLayout {
                     if (root.detailsOpen) root.inspectSelection();
                 }
             }
+        }
+        Reading {
+            label: "System GPU / latency boost"
+            value: !root.targetKnown ? "Reading…" : !FocusMode.hardwareLeased
+                ? (FocusMode.hardwareEnabled ? "Requested" : "Off")
+                : root.snapshot.latencyUnit === "active" && root.snapshot.gpuMode === "high"
+                    ? "Applied at last refresh" : "Requested · unconfirmed"
+        }
+        Reading { visible: root.detailsOpen && FocusMode.active; label: "Priority owner"; value: "PID " + (FocusMode.state.pid ?? "") }
+        Info {
+            visible: root.detailsOpen && FocusMode.state.leased === true
+            text: FocusMode.state.scope ?? ""
+            color: Appearance.m3colors.m3onSurfaceVariant
+        }
+        Reading {
+            visible: root.detailsOpen && FocusMode.state.leased === true
+            label: "CPU weight / utilization floor"
+            value: root.snapshot.cpu?.scope && root.snapshot.cpu.scope === FocusMode.state.scope
+                ? root.snapshot.cpu.weight + " / " + root.snapshot.cpu.clamp : "Readback unavailable"
         }
         ColumnLayout {
             visible: root.detailsOpen && !!root.inspection.identity
@@ -304,7 +321,7 @@ ColumnLayout {
     ColumnLayout {
         Layout.fillWidth: true
         visible: (FocusMode.enabled || root.reviewingRules) && section.currentIndex === 1
-        Info { text: "Classifications apply across launches." }
+        Info { text: "Classifications tell CryoD how to treat an app across launches. Choose a running window under App priority to assign CPU priority." }
         PolicyPicker {
             objectName: "installedAppPicker"
             title: "Installed applications"
@@ -354,7 +371,7 @@ ColumnLayout {
         visible: FocusMode.enabled && section.currentIndex === 2
         Reading {
             label: "GPU and latency boost"
-            value: FocusMode.hardwareLeased ? "Active" : FocusMode.hardwareEnabled ? "Requested" : "Off"
+            value: FocusMode.hardwareLeased || FocusMode.hardwareEnabled ? "Requested" : "Off"
             accent: FocusMode.hardwareLeased ? Appearance.m3colors.m3primary : Appearance.m3colors.m3onSurface
         }
         Reading { visible: !!root.snapshot.gpuMode; label: "GPU clock mode"; value: root.snapshot.gpuMode ?? "" }
