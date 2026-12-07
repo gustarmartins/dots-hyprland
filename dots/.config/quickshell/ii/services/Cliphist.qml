@@ -11,6 +11,7 @@ Singleton {
     id: root
     // property string cliphistBinary: FileUtils.trimFileProtocol(`${Directories.home}/.cargo/bin/stash`)
     property string cliphistBinary: FileUtils.trimFileProtocol(`${Directories.home}/.local/bin/cliphist`)
+    readonly property string decodeCacheDir: Directories?.cliphistDecode ?? "/tmp/quickshell/media/cliphist"
     property real pasteDelay: 0.05
     property string pressPasteCommand: "ydotool key -d 1 29:1 47:1 47:0 29:0"
     property bool sloppySearch: Config.options?.search.sloppy ?? false
@@ -73,6 +74,24 @@ Singleton {
         return !!(/^\d+\t\[\[.*binary data.*\d+x\d+.*\]\]$/.test(entry))
     }
 
+    function decodeImageCommand(entry, dstPath, forceDecode = false) {
+        const checkExisting = forceDecode ? "" : '[ -s "$dst" ] && exit 0; ';
+        return [
+            "bash",
+            "-c",
+            'dst="$1"; entry="$2"; bin="$3"; ' +
+            checkExisting +
+            'mkdir -p "$(dirname "$dst")" && ' +
+            'tmp="${dst}.tmp.$$" && ' +
+            'printf "%s\\n" "$entry" | "$bin" decode > "$tmp" && ' +
+            '[ -s "$tmp" ] && mv -f "$tmp" "$dst" || { rm -f "$tmp"; exit 1; }',
+            "qs-cliphist-decode",
+            dstPath,
+            entry,
+            root.cliphistBinary
+        ];
+    }
+
     function refresh() {
         if (readProc.running) {
             refreshPending = true
@@ -115,13 +134,20 @@ Singleton {
     Process {
         id: deleteProc
         property string entry: ""
-        command: ["bash", "-c", `echo '${StringUtils.shellSingleQuoteEscape(deleteProc.entry)}' | ${root.cliphistBinary} delete`]
+        property string deletingId: ""
+        command: ["bash", "-c", `printf '%s\\n' '${StringUtils.shellSingleQuoteEscape(deleteProc.entry)}' | ${root.cliphistBinary} delete`]
         function deleteEntry(entry) {
+            const match = entry.match(/^(\d+)\t/);
+            deleteProc.deletingId = match ? match[1] : "";
             deleteProc.entry = entry;
             deleteProc.running = true;
             deleteProc.entry = "";
         }
         onExited: (exitCode, exitStatus) => {
+            if (exitCode === 0 && deleteProc.deletingId) {
+                Quickshell.execDetached(["rm", "-f", `${root.decodeCacheDir}/${deleteProc.deletingId}`]);
+            }
+            deleteProc.deletingId = "";
             root.refresh();
         }
     }
@@ -134,6 +160,9 @@ Singleton {
         id: wipeProc
         command: [root.cliphistBinary, "wipe"]
         onExited: (exitCode, exitStatus) => {
+            if (exitCode === 0) {
+                Quickshell.execDetached(["bash", "-c", `rm -rf '${root.decodeCacheDir}'; mkdir -p '${root.decodeCacheDir}'`]);
+            }
             root.refresh();
         }
     }
@@ -174,13 +203,27 @@ Singleton {
         onExited: (exitCode, exitStatus) => {
             if (exitCode === 0) {
                 const current = root.entries;
-                if (current.length !== buffer.length || buffer.some((value, i) => value !== current[i]))
+                if (current.length !== buffer.length || buffer.some((value, i) => value !== current[i])) {
                     root.entries = buffer;
+                    if (!pruneCacheProc.running)
+                        pruneCacheProc.running = true;
+                }
             } else {
                 console.error("[Cliphist] Failed to refresh with code", exitCode, "and status", exitStatus)
             }
             if (root.refreshPending) Qt.callLater(root.refresh)
         }
+    }
+
+    Process {
+        id: pruneCacheProc
+        command: [
+            "bash",
+            "-c",
+            'cd "$1" 2>/dev/null || exit 0; ls -1t -- [0-9]* 2>/dev/null | tail -n +65 | xargs -r rm -f --',
+            "qs-cliphist-prune",
+            root.decodeCacheDir
+        ]
     }
 
     IpcHandler {

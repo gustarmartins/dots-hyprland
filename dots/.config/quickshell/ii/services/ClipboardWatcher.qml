@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell
 import Quickshell.Io
 
 Process {
@@ -8,8 +9,14 @@ Process {
     property bool captureEnabled: false
     signal stored()
 
-    command: ["wl-paste", "--type", mimeType, "--watch", "bash", "-c",
-        '"$1" store && printf "stored\\n"', "qs-cliphist-store", cliphistBinary]
+    command: [
+        "/usr/bin/python3",
+        Quickshell.shellPath("scripts/clipboard/watch.py"),
+        "--mime-type",
+        mimeType,
+        "--cliphist",
+        cliphistBinary
+    ]
     // Only a completion marker reaches QML; clipboard data goes directly to
     // cliphist. Refresh after storage finishes, including image copies.
     stdout: SplitParser {
@@ -20,6 +27,12 @@ Process {
     property Timer retry: Timer {
         interval: 2000
         onTriggered: if (watcher.captureEnabled) watcher.running = true
+    }
+    onCaptureEnabledChanged: {
+        if (!captureEnabled) {
+            retry.stop()
+            running = false
+        }
     }
     onRunningChanged: {
         if (!running && captureEnabled) retry.restart()

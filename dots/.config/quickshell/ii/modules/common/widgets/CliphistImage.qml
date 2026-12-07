@@ -18,7 +18,9 @@ Rectangle {
     property string imageDecodePath: Directories.cliphistDecode
     property string imageDecodeFileName: `${entryNumber}`
     property string imageDecodeFilePath: `${imageDecodePath}/${imageDecodeFileName}`
-    property string source
+    property string source: ""
+    property bool decodePending: false
+    property bool retriedError: false
 
     property int entryNumber: {
         if (!root.entry)
@@ -38,34 +40,54 @@ Rectangle {
         const match = root.entry.match(/(\d+)x(\d+)/);
         return match ? parseInt(match[2]) : 0;
     }
-    property real scale: {
-        return Math.min(root.maxWidth / imageWidth, root.maxHeight / imageHeight, 1);
-    }
+    property real scale: (root.imageWidth > 0 && root.imageHeight > 0 && root.maxWidth > 0 && root.maxHeight > 0)
+        ? Math.min(root.maxWidth / root.imageWidth, root.maxHeight / root.imageHeight, 1)
+        : 0
 
     color: Appearance.colors.colLayer1
     radius: Appearance.rounding.small
     implicitHeight: imageHeight * scale
     implicitWidth: imageWidth * scale
 
-    Component.onCompleted: {
+    function reloadImage(forceDecode = false) {
+        root.source = "";
+        if (!forceDecode) {
+            root.retriedError = false;
+        }
+        if (!root.entry || root.entryNumber <= 0 || !Cliphist.entryIsImage(root.entry)) {
+            root.decodePending = false;
+            return;
+        }
+        if (decodeImageProcess.running) {
+            root.decodePending = true;
+            return;
+        }
+        root.decodePending = false;
+        decodeImageProcess.targetEntry = root.entry;
+        decodeImageProcess.targetPath = root.imageDecodeFilePath;
+        decodeImageProcess.command = Cliphist.decodeImageCommand(root.entry, root.imageDecodeFilePath, forceDecode);
         decodeImageProcess.running = true;
     }
 
+    Component.onCompleted: reloadImage()
+    onEntryChanged: reloadImage()
+
     Process {
         id: decodeImageProcess
-        command: ["bash", "-c", `[ -f ${imageDecodeFilePath} ] || echo '${StringUtils.shellSingleQuoteEscape(root.entry)}' | ${Cliphist.cliphistBinary} decode > '${imageDecodeFilePath}'`]
+        property string targetEntry: ""
+        property string targetPath: ""
         onExited: (exitCode, exitStatus) => {
+            if (root.decodePending || targetEntry !== root.entry) {
+                Qt.callLater(root.reloadImage);
+                return;
+            }
             if (exitCode === 0) {
-                root.source = imageDecodeFilePath;
+                root.source = targetPath;
             } else {
-                console.error("[CliphistImage] Failed to decode image for entry:", root.entry);
+                console.error("[CliphistImage] Failed to decode image for entry:", targetEntry);
                 root.source = "";
             }
         }
-    }
-
-    Component.onDestruction: {
-        Quickshell.execDetached(["bash", "-c", `[ -f '${imageDecodeFilePath}' ] && rm -f '${imageDecodeFilePath}'`]);
     }
 
     layer.enabled: true
@@ -81,13 +103,24 @@ Rectangle {
         id: image
         anchors.fill: parent
 
-        source: Qt.resolvedUrl(root.source)
+        source: (root.source && root.scale > 0) ? `file://${root.source}` : ""
         fillMode: Image.PreserveAspectFit
         antialiasing: true
         asynchronous: true
-
-        width: root.imageWidth * root.scale
-        height: root.imageHeight * root.scale
+        sourceSize: {
+            const dpr = (QsWindow.window as QsWindow)?.devicePixelRatio ?? 1;
+            const w = root.imageWidth * root.scale;
+            const h = root.imageHeight * root.scale;
+            return (w > 0 && h > 0)
+                ? Qt.size(Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr)))
+                : Qt.size(1, 1);
+        }
+        onStatusChanged: {
+            if (status === Image.Error && root.source !== "" && !root.retriedError) {
+                root.retriedError = true;
+                Qt.callLater(() => root.reloadImage(true));
+            }
+        }
     }
 
     Loader {

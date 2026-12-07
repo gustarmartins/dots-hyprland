@@ -190,9 +190,22 @@ Item { // Wrapper
                     }
                 }
 
+                Connections {
+                    target: GlobalStates
+                    function onOverviewOpenChanged() {
+                        if (GlobalStates.overviewOpen && appResults.count > 0)
+                            appResults.currentIndex = 0;
+                    }
+                }
+
+                onCountChanged: {
+                    if (count > 0 && (currentIndex < 0 || currentIndex >= count))
+                        currentIndex = 0;
+                }
+
                 // ListView only constructs the visible delegates. An integer model
                 // also avoids diffing thousands of clipboard or emoji records.
-                model: LauncherSearch.results.length
+                model: (GlobalStates.overviewOpen && root.showResults) ? LauncherSearch.results.length : 0
 
                 delegate: SearchItem {
                     id: searchItem

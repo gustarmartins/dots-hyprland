@@ -306,6 +306,7 @@ Scope {
             GlobalStates.overviewOpen = false;
             return;
         }
+        Cliphist.refresh();
         overviewScope.dontAutoCancelSearch = true;
         panelWindow.setSearchingText(Config.options.search.prefix.clipboard);
         GlobalStates.overviewOpen = true;
