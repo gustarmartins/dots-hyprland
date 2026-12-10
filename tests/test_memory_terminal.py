@@ -45,3 +45,17 @@ class TerminalReport(unittest.TestCase):
                             'completed',oneline=False,color=True)
         self.assertIn('\033[32m+2',out)
         self.assertNotIn('<font',out)
+
+    def test_conflicting_write_counts_never_claim_a_disk_amount(self):
+        out = 'bd_stat: 12 3 100 -> 16 3 104\ncryod_written_kb=0'
+        for output in (out, out + '\n' + out):
+            text = terminal_report('writeback-all', {}, {}, output, 'completed', oneline=True, color=False)
+            self.assertIn('counter', text)
+            self.assertNotIn('Written to backing', text)
+            self.assertNotIn('16 KiB', text)
+
+    def test_failed_counter_report_keeps_worker_reason(self):
+        output = 'memory-tool: WARNING: GPU 36% busy\nmemory-tool: no available backing device\nbd_stat: 10 0 10 -> 10 0 10'
+        text = terminal_report('writeback-all', {}, {}, output, 'failed', oneline=True, color=False)
+        self.assertIn('no available backing device', text)
+        self.assertIn('0 B', text)

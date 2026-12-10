@@ -47,6 +47,7 @@ if args != ['status']:
     elif args==['cancel','test-op-42']:
         state['operations']=[op for op in state['operations'] if op['id']!=args[1]]
         state['message']='Cancellation confirmed'
+        state['recent']=[dict(unix=1796930000,title='Fixture writeback cancelled',detail='Partial result · exit 130')]
     else: raise ValueError(args)
     p.write_text(json.dumps(state))
 print(json.dumps(state))

@@ -4,16 +4,35 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 LOCAL = Path('/usr/local/bin/memory-tool-apply')
-NATIVE = Path('/usr/local/libexec/cryod-desktop/memory-tool-apply')
-NATIVE_CLI = NATIVE.with_name('memory-tools.sh')
+NATIVE_HELPERS = (Path('/usr/local/libexec/cryod-desktop/memory-tool-apply'),
+                  Path('/usr/lib/cryod-desktop/memory-tool-apply'))
+
+
+def installed_native_helper(helpers):
+    installed = [path for path in helpers if path.is_file()]
+    if len(installed) < 2:
+        return installed[0] if installed else helpers[0]
+    try:
+        start = subprocess.run(['systemctl', 'show', 'cryod.service', '-p', 'ExecStart', '--value'],
+                               capture_output=True, text=True, timeout=3, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    executables = re.findall(r'\bpath=([^\s;]+)', start)
+    matches = [path for path in installed if str(path.with_name('cryod-desktop')) in executables]
+    return matches[0] if len(matches) == 1 else None
+
+
+NATIVE = installed_native_helper(NATIVE_HELPERS)
+NATIVE_CLI = NATIVE.with_name('memory-tools.sh') if NATIVE else None
 SETTINGS = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'memory-tools'
 INT_MAX = 2_147_483_647
 AGES = {'cold': 86400, 'idle': 1800, 'huge-idle': 10800}
-MODES = ['cold', 'idle', 'huge', 'huge-idle', 'incompressible', 'all']
+MODES = ['auto', 'cold', 'idle', 'huge', 'huge-idle', 'incompressible', 'all']
 ACTIONS = {**{'writeback-'+m: ('Writeback', 'Write '+m.replace('-', ' ')+' pages') for m in MODES},
            'writeback-quota-reset': ('Writeback', 'Reset write allowance'),
            'recompress-run': ('Recompression', 'Recompress pages'),
@@ -23,14 +42,20 @@ ACTIONS = {**{'writeback-'+m: ('Writeback', 'Write '+m.replace('-', ' ')+' pages
            'gpu-evict': ('GPU', 'Evict VRAM to system RAM'),
            'gpu-report': ('GPU', 'Show VRAM usage'),
            'recompress-cycle': ('Recompression', 'Select next tier')}
-DESCRIPTIONS = {'writeback-all': 'Emergency mode bypasses the ordinary write allowance.',
+ACTIONS['writeback-auto'] = ('Writeback', 'Auto · all eligible pages')
+DESCRIPTIONS = {'writeback-auto': 'Manual rescue pass. Marks resident ZRAM pages idle and writes eligible pages to the backing device, including after the guarded allowance is exhausted.',
+                'writeback-all': 'Emergency mode bypasses the ordinary write allowance.',
                 'writeback-quota-reset': 'Starts a new allowance window. Lifetime device writes are retained.',
                 'gpu-evict': 'Moves evictable GPU buffers to system memory. Graphics can stutter.'}
 
 
 def native_active():
-    return NATIVE.is_file() and subprocess.run(
-        ['systemctl', 'is-active', '--quiet', 'cryod.service'], timeout=3).returncode == 0
+    if NATIVE is not None and not NATIVE.is_file():
+        return False
+    active = subprocess.run(['systemctl', 'is-active', '--quiet', 'cryod.service'], timeout=3).returncode == 0
+    if active and NATIVE is None:
+        raise ValueError('Both CryoD helper layouts are installed. Could not match the active service executable.')
+    return active
 
 
 def policy_path(native):
@@ -38,7 +63,7 @@ def policy_path(native):
 
 
 def cli():
-    return NATIVE_CLI if NATIVE_CLI.is_file() else Path.home()/'.local/bin/memory-tools.sh'
+    return NATIVE_CLI if NATIVE_CLI and NATIVE_CLI.is_file() else Path.home()/'.local/bin/memory-tools.sh'
 
 
 def atomic(path, data):
@@ -94,7 +119,7 @@ def schema(native):
     def integer(k, label, group, default, unit, lower=0, upper=INT_MAX, source=saved):
         rows.append(dict(key=k, label=label, group=group, type='int', value=source.get(k, default),
                          unit=unit, min=lower, max=upper))
-    choice('WRITEBACK_MODE', 'Writeback tile action', 'Manual writeback', MODES[:-1], 'cold')
+    choice('WRITEBACK_MODE', 'Writeback tile action', 'Manual writeback', MODES, 'auto')
     for m, age in AGES.items():
         integer('AGE_'+m.upper().replace('-','_'), m.title()+' page age', 'Manual writeback', age, 's', 1)
     choice('RECOMPRESS_TIER', 'Compressor tier', 'Manual recompression', ['tier1','tier2','tier3'], 'tier1')
@@ -198,26 +223,50 @@ def change(key, value, native):
 
 
 def resolve(action, arg, native):
-    vals={r['key']:validate(r, r['value']) for r in schema(native)}
+    rows = {}
+    def setting(key):
+        if not rows:
+            rows.update((row['key'], row) for row in schema(native))
+        row = rows[key]
+        return validate(row, row['value'])
+
     if action=='writeback-selected':
-        action='writeback-'+vals['WRITEBACK_MODE']
+        action='writeback-'+setting('WRITEBACK_MODE')
     if action not in ACTIONS:
         raise ValueError('Unknown memory action')
     helper=NATIVE if native and (action.startswith('writeback-') or action=='recompress-run') else LOCAL
+    if action == 'recompress-run' and isinstance(arg, list):
+        if len(arg) not in (3, 4):
+            raise ValueError('Expected recompression mode, priority, age and optional page budget')
+        mode, priority, age = arg[:3]
+        if mode not in ('tier1','tier2','tier3','idle','huge-idle','huge','all') or priority not in ('1','2','3'):
+            raise ValueError('Unknown recompression mode or priority')
+        if mode.startswith('tier') and priority != mode[-1]:
+            raise ValueError('The selected tier requires its matching priority')
+        if age != '':
+            age = str(validate(dict(type='int', min=0, max=INT_MAX, label='page age'), age))
+        args = [str(helper), 'recompress', mode, priority, age]
+        if len(arg) == 4:
+            args.append(str(validate(dict(type='int', min=1, max=INT_MAX, label='page budget'), arg[3])))
+        return action, args
     if arg is not None and action not in {'writeback-'+m for m in AGES}:
         raise ValueError('This action takes no argument')
     if action.startswith('writeback-'):
         mode=action.removeprefix('writeback-')
-        args=['writeback',mode]
+        # The kernel's all-eligible pass covers both incompressible and
+        # compressed pages. A nonzero huge-page count says nothing about the
+        # remaining reclaimable pool. Keep explicit age/scope choices intact.
+        args=['writeback', 'all' if mode=='auto' else mode]
         if mode in AGES:
-            age=vals['AGE_'+mode.upper().replace('-','_')] if arg is None else validate({'type':'int','min':1,'max':INT_MAX,'label':'page age'},arg)
+            age=setting('AGE_'+mode.upper().replace('-','_')) if arg is None else validate({'type':'int','min':1,'max':INT_MAX,'label':'page age'},arg)
             args.append(str(age))
     elif action=='recompress-run':
-        tier=vals['RECOMPRESS_TIER']
-        mode=vals['RECOMPRESS_SCOPE']
-        args=['recompress', tier if mode=='tier-default' else mode,tier[-1],str(vals['RECOMPRESS_AGE'] or {'tier1':1800,'tier2':10800,'tier3':43200}[tier])]
-        if vals['RECOMPRESS_MAX_PAGES']:
-            args.append(str(vals['RECOMPRESS_MAX_PAGES']))
+        tier=setting('RECOMPRESS_TIER')
+        mode=setting('RECOMPRESS_SCOPE')
+        args=['recompress', tier if mode=='tier-default' else mode,tier[-1],str(setting('RECOMPRESS_AGE') or {'tier1':1800,'tier2':10800,'tier3':43200}[tier])]
+        pages=setting('RECOMPRESS_MAX_PAGES')
+        if pages:
+            args.append(str(pages))
     else:
         args=[action]
     return action,[str(helper),*args]

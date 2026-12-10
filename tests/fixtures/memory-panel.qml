@@ -90,6 +90,7 @@ ShellRoot {
         for (const char of text) input.keyClick(char.charCodeAt(0), Qt.NoModifier, 0);
         return true;
     }
+    property bool openedReceipt: false
     property int step: 0
     readonly property var families: [
         ["Writeback", "zramWriteback"], ["Recompress", "zramRecompress"],
@@ -133,6 +134,12 @@ ShellRoot {
             case 28: ok = fixture.click(fixture.named("memoryCancel-test-op-42")); break;
             case 29:
                 if (!MemoryTools.operations.length && MemoryTools.response === "Cancellation confirmed") {
+                    if (!fixture.openedReceipt) {
+                        fixture.openedReceipt = fixture.click(fixture.named("lastMemoryReceipt"));
+                        break;
+                    }
+                    if (!fixture.find(win.contentItem, item => item.text === "Partial result · exit 130")) break;
+                    fixture.openedReceipt = false;
                     if (++fixture.family < fixture.families.length) fixture.step = 23; else ok = true;
                 }
                 break;

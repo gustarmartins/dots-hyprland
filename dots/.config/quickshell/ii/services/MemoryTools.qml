@@ -14,6 +14,8 @@ Singleton {
     property var preferences: []
     property var actions: []
     property var operations: []
+    property var recent: []
+    property string historyError: ""
     property string response: ""
     property string readError: ""
     signal applied(var args)
@@ -41,14 +43,18 @@ Singleton {
     }
 
     function update(result) {
-        for (const field of ["preferences", "actions", "operations"]) {
+        if (typeof result.historyError === "string") root.historyError = result.historyError;
+        for (const field of ["preferences", "actions", "operations", "recent"]) {
             const entries = result[field];
             // Qt can pass lists through the Process signal as QML sequences.
             if (!entries || typeof entries !== "object" || typeof entries.length !== "number")
                 continue;
             const values = Array.from(entries);
-            if (JSON.stringify(root[field]) !== JSON.stringify(values))
+            if (JSON.stringify(root[field]) !== JSON.stringify(values)) {
                 root[field] = values;
+                if (field === "recent" && values.length && root.operations.length === 0 && root.response.startsWith("Started "))
+                    root.response = "";
+            }
         }
     }
     function refresh() {

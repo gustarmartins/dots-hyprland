@@ -3,6 +3,7 @@ from html import escape
 import os
 from pathlib import Path
 import re
+from typing import NamedTuple
 
 ZRAM = Path('/sys/block/zram0')
 DRM = Path('/sys/class/drm')
@@ -10,6 +11,8 @@ PROC = Path('/proc')
 GREEN, RED, BLUE = '#36aa70', '#e45760', '#5799cf'
 SIZE = r'(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)'
 UNITS = ('B', 'KiB', 'MiB', 'GiB', 'TiB')
+BUDGET = re.compile(r'^zram writeback exhausted its verified pass budget: (\d+) MiB written$', re.M)
+EIO = 'writeback: [Errno 5] Input/output error'
 TITLES = {
     'compact-memory': 'RAM compaction', 'compact-zram': 'ZRAM compaction',
     'drop-caches': 'Drop caches', 'recompress-run': 'Recompression', 'recompress-cycle': 'Recompression tier',
@@ -98,9 +101,53 @@ def _diff(before, after, key):
     return None
 
 
+class WriteCounts(NamedTuple):
+    counters: tuple
+    written: int | None
+    problem: str
+
+
+def write_counts(out):
+    """Verify a single pair of device counters and any helper byte marker together."""
+    lines = [line.strip() for line in out.splitlines()]
+    raw = [line for line in lines if line.startswith('bd_stat:')]
+    markers = [line for line in lines if line.startswith('cryod_written_kb=')]
+    if len(raw) > 1 or len(markers) > 1:
+        return WriteCounts((), None, 'Multiple helper write counters. Amount unconfirmed.')
+    counters = ()
+    written = None
+    if raw:
+        match = re.fullmatch(r'bd_stat:\s+(\d+)\s+(\d+)\s+(\d+)\s*->\s*(\d+)\s+(\d+)\s+(\d+)', raw[0])
+        if not match:
+            return WriteCounts((), None, 'Incomplete backing-device counters.')
+        counters = tuple(map(int, match.groups()))
+        if counters[5] < counters[2] or counters[4] < counters[1]:
+            return WriteCounts((), None, 'Backing-device counters reset during the request.')
+        written = (counters[5] - counters[2]) * 4096
+    if markers:
+        match = re.fullmatch(r'cryod_written_kb=(\d+)', markers[0])
+        if not match:
+            return WriteCounts((), None, 'Invalid helper write count.')
+        marker = int(match[1]) * 1024
+        if written is not None and written != marker:
+            return WriteCounts((), None, 'Helper write counters disagree.')
+        written = marker
+    return WriteCounts(counters, written, '')
+
+
+def reached_pass_limit(counts, output, outcome):
+    budgets = BUDGET.findall(output)
+    return (outcome == 'completed' and bool(counts.counters) and len(budgets) == 1
+            and counts.written > 0 and counts.written == int(budgets[0]) * 1024**2
+            and output.splitlines().count(EIO) <= 1)
+
+
 def _readback(action, before, after, out):
     """Use the closest helper brackets first. Their device counters still include concurrent use."""
     lines = []
+    if (action.startswith('writeback-') or action == 'recompress-run') and 'No eligible pages:' in out:
+        reason = next(line.partition('No eligible pages:')[2].strip() for line in out.splitlines() if 'No eligible pages:' in line)
+        return ['No pages reached the idle age.' + (' ' + escape(reason[:160]) if reason else '')]
     if action == 'writeback-quota-reset':
         cap = re.search(r'(\d+) MiB available', out)
         if cap:
@@ -108,19 +155,14 @@ def _readback(action, before, after, out):
         elif 'reset' in out.lower() and 'baseline' in out.lower():
             lines.append('A new accounting window is open.')
     elif action.startswith('writeback-'):
-        if 'No eligible pages:' in out:
-            return ['No pages reached the idle age.']
-        raw = re.search(r'(?m)^\s*bd_stat:\s*\d+\s+\d+\s+(\d+)\s*->\s*\d+\s+\d+\s+(\d+)\s*$', out)
-        kib = re.search(r'(?m)^cryod_written_kb=(\d+)\s*$', out)
+        counts = write_counts(out)
         formatted = re.search(r'(?im)^\s*wrote to NVMe\s+' + SIZE, out)
         label = 'Disk writes'
-        if raw:
-            written = (int(raw[2]) - int(raw[1])) * 4096
-            if kib and written != int(kib[1]) * 1024:
-                written = None
-                lines.append('Helper write counters disagree.')
-        elif kib:
-            written = int(kib[1]) * 1024
+        if counts.problem:
+            written = None
+            lines.append(counts.problem)
+        elif counts.written is not None:
+            written = counts.written
         elif formatted:
             written = float(formatted[1]) * 1024 ** UNITS.index(formatted[2])
         else:
@@ -195,11 +237,30 @@ def describe(action, before, after, output, outcome):
     elif outcome == 'cancelled':
         title += ' cancelled'
     readings = _readback(action, before, after, out)
+    if action == 'recompress-run' and outcome == 'completed' and 'No eligible pages:' in out:
+        title += ' · skipped'
+    if action.startswith('writeback-') and action != 'writeback-quota-reset' and outcome == 'completed':
+        counts = write_counts(out)
+        if 'No eligible pages:' in out:
+            title += ' · skipped'
+        elif counts.problem:
+            title += ' · amount unconfirmed'
+        elif counts.written == 0:
+            title += ' · 0 B written'
+        if reached_pass_limit(counts, out, outcome):
+            readings.append('Pass limit ' + _amount(counts.written) + ' reached.')
+        else:
+            errors = [line for line in out.splitlines() if '[Errno ' in line]
+            if errors:
+                readings.append(escape(errors[-1].strip()[:280]))
     if outcome == 'failed':
-        reason = re.findall(r'(?m)^\s*(?:memory-tool|compact_memory|sudo):\s*(.+)$', out)
+        diagnostics = [line.strip() for line in out.splitlines() if line.strip() and
+                       not line.strip().startswith(('memory-tool: WARNING:', 'bd_stat:', 'cryod_written_kb='))]
+        reason = [line for line in diagnostics if '[Errno ' in line or
+                  line.startswith(('memory-tool:', 'compact_memory:', 'sudo:', 'apppark:'))]
         if not reason:
-            reason = [line.strip() for line in out.splitlines() if line.strip()]
-        brief = ' '.join((reason[-1] if reason else 'The worker returned an error.').split())[:128]
+            reason = diagnostics
+        brief = ' '.join((reason[-1] if reason else 'The worker returned an error.').split())[:280]
         readings.insert(0, _color(brief, RED))
     is_observation = action not in ('gpu-report', 'recompress-cycle', 'writeback-quota-reset')
     if is_observation and readings and (outcome != 'failed' or len(readings) > 1):

@@ -3,7 +3,8 @@ panel="${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/ii/scripts/memory-panel.py"
 [[ -f "$panel" ]] || panel="$HOME/.local/libexec/memory-panel/memory-panel.py"
 if [[ -f "$panel" && -z "${MEMORY_TOOLS_STANDALONE:-}" ]]; then
     case "${1:-}" in
-        writeback-cold|writeback-idle|writeback-huge|writeback-huge-idle|writeback-incompressible|writeback-all|writeback-quota-reset|recompress-run|compact-memory|compact-zram|drop-caches|gpu-evict)
+        history) shift; exec /usr/bin/python3 -B "$panel" history "$@" ;;
+        writeback-auto|writeback-cold|writeback-idle|writeback-huge|writeback-huge-idle|writeback-incompressible|writeback-all|writeback-quota-reset|recompress-run|compact-memory|compact-zram|drop-caches|gpu-evict)
             exec /usr/bin/python3 -B "$panel" terminal "$@" ;;
     esac
 fi
@@ -11,6 +12,8 @@ if [[ "${1:-}" == "recompress" && -x "$HOME/.local/bin/recompress" ]]; then
     shift
     exec "$HOME/.local/bin/recompress" "$@"
 fi
+# Earlier standalone helpers call the full manual pass "all".
+if [[ "${1:-}" == writeback-auto ]]; then shift; set -- writeback-all "$@"; fi
 if [ -x /usr/local/libexec/cryod-desktop/memory-tools.sh ] && [ -z "${MEMORY_TOOLS_STANDALONE:-}" ]; then
     exec /usr/local/libexec/cryod-desktop/memory-tools.sh "$@"
 fi
@@ -425,6 +428,7 @@ usage() {
     recompress-cycle             select tier1 → tier2 → tier3 → tier1
 
   WRITEBACK TO NVMe             counts against a per-boot quota
+    writeback-auto               manual rescue, all eligible pages
     writeback-cold [SECONDS]     pages idle ≥ 24h (default)
     writeback-idle [SECONDS]     pages idle ≥ 30m (default)
     writeback-huge               incompressible huge pages

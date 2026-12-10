@@ -18,10 +18,30 @@ class Preferences(unittest.TestCase):
         self.enterContext(patch.object(pref,'SETTINGS',folder/'manual'))
         self.enterContext(patch.object(pref,'policy_path',return_value=self.policy))
 
+    def test_reviewed_recompression_preserves_explicit_arguments_and_owner(self):
+        opts = ['huge-idle','2','900','64']
+        for native, helper in ((True, pref.NATIVE), (False, pref.LOCAL)):
+            self.assertEqual(pref.resolve('recompress-run', opts, native), ('recompress-run', [str(helper),'recompress',*opts]))
+        self.assertEqual(pref.resolve('recompress-run', ['tier3','3',''], True)[1][-1], '')
+        for invalid in (['tier1','2',''], ['idle','4','900'], ['idle','2','-1'], ['all','3','','0']):
+            with self.assertRaises(ValueError):
+                pref.resolve('recompress-run', invalid, True)
+
+    def test_stale_unrelated_preference_does_not_block_manual_override(self):
+        with patch.object(pref, 'manual', return_value={'WRITEBACK_MODE':'retired','RECOMPRESS_TIER':'tier2','AGE_IDLE':17}):
+            self.assertEqual(pref.resolve('writeback-idle', None, True)[1][-1], '17')
+            self.assertEqual(pref.resolve('recompress-run', None, True)[1][2], 'tier2')
+            with self.assertRaisesRegex(ValueError, 'Writeback tile action'):
+                pref.resolve('writeback-selected', None, True)
+        with patch.object(pref, 'schema', side_effect=ValueError('bad preferences')):
+            self.assertEqual(pref.resolve('writeback-idle', 44, True)[1][-1], '44')
+            self.assertEqual(pref.resolve('writeback-auto', None, True)[1][-1], 'all')
+
     def test_writeback_choices_and_positional_override(self):
+        self.assertEqual(pref.resolve('writeback-selected',None,True), ('writeback-auto',[str(pref.NATIVE),'writeback','all']))
         for mode in pref.MODES:
             action='writeback-'+mode
-            self.assertEqual(pref.resolve(action,None,True)[1][:3],[str(pref.NATIVE),'writeback',mode])
+            self.assertEqual(pref.resolve(action,None,True)[1][:3],[str(pref.NATIVE),'writeback','all' if mode=='auto' else mode])
         pref.change('WRITEBACK_MODE','huge-idle',True)
         pref.change('AGE_HUGE_IDLE','1234',True)
         self.assertEqual(pref.resolve('writeback-selected',None,True),

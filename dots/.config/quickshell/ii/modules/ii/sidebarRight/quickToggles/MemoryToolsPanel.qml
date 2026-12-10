@@ -15,6 +15,8 @@ ColumnLayout {
     readonly property bool hasTiers: MemoryTools.preferences.some(entry => entry.key === "TIER1_INTERVAL")
     property string selectedPage: ""
     readonly property string page: selectedPage || (hasTiers ? "Automatic policy" : "Run an action")
+    readonly property var latest: MemoryTools.recent[0]
+    property bool showReceipt: false
     MemoryToolsWatch { active: root.visible && (root.Window.window?.visible ?? false) }
 
     component Info: StyledText {
@@ -107,6 +109,14 @@ ColumnLayout {
             visible: text.length > 0
             Accessible.role: Accessible.AlertMessage
         }
+        SettingsButton {
+            objectName: "lastMemoryReceipt"
+            visible: !!root.latest
+            text: root.latest ? "Last result · " + Qt.formatTime(new Date(root.latest.unix * 1000), "hh:mm:ss") + " · " + root.latest.title : ""
+            onClicked: root.showReceipt = !root.showReceipt
+        }
+        Info { visible: root.showReceipt && !!root.latest; text: root.latest?.detail ?? "" }
+        Info { visible: MemoryTools.historyError.length > 0; text: MemoryTools.historyError }
 
         AutomaticMemoryPolicy { visible: root.page === "Automatic policy" }
         ColumnLayout {

@@ -21,6 +21,23 @@ panel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(panel)
 
 
+class NativeHelperLayoutTests(unittest.TestCase):
+    def test_choose_the_installed_layout_and_the_service_owner_when_both_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helpers = tuple(Path(tmp) / layout / 'memory-tool-apply' for layout in ('local', 'arch'))
+            for path in helpers:
+                path.parent.mkdir()
+            helpers[1].touch()
+            self.assertEqual(panel.pref.installed_native_helper(helpers), helpers[1])
+            helpers[0].touch()
+            for selected in helpers:
+                start = '{ path=' + str(selected.with_name('cryod-desktop')) + ' ; argv[]=cryod-desktop --live ; }'
+                with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, start)):
+                    self.assertEqual(panel.pref.installed_native_helper(helpers), selected)
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '')):
+                self.assertIsNone(panel.pref.installed_native_helper(helpers))
+
+
 def born(pid):
     try:
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19]
@@ -36,6 +53,26 @@ def until(check):
             return result
         time.sleep(.05)
     raise AssertionError('Timed out waiting for ' + check.__name__)
+
+
+class WritebackTileTests(unittest.TestCase):
+    def test_display_and_submission_share_the_selected_mode_and_age(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(panel.pref, 'SETTINGS', directory))
+        self.enterContext(patch.object(panel.pref, 'native_active', return_value=True))
+        self.enterContext(patch.object(panel, 'terminal_quota', return_value=(524288, 524288)))
+        auto = panel.writeback_tile()
+        self.assertEqual(auto['request'], ['run', 'writeback-auto'])
+        self.assertTrue(auto['rescue'] and auto['capReached'])
+        self.assertIn('2,048.0', auto['allowance'])
+        prefs = directory / 'panel.json'
+        prefs.write_text(json.dumps(dict(WRITEBACK_MODE='idle', AGE_IDLE=47)))
+        reviewed = panel.writeback_tile()
+        prefs.write_text(json.dumps(dict(WRITEBACK_MODE='huge', AGE_IDLE=98)))
+        _, action, age = reviewed['request']
+        self.assertFalse(reviewed['rescue'])
+        self.assertEqual(reviewed['label'], 'Idle · 47 s')
+        self.assertEqual(panel.pref.resolve(action, age, True)[1][1:], ['writeback', 'idle', '47'])
 
 
 class OperationStatusTests(unittest.TestCase):
@@ -130,7 +167,8 @@ def retirement_test(gpu_fixture=None):
     name = panel.unit(token)
     reports = []
     with tempfile.TemporaryDirectory(prefix='memory-stop-') as tmp, \
-            patch.object(panel, 'RUN', Path(tmp)), patch.object(panel.pref,'native_active',return_value=False), \
+            patch.object(panel, 'RUN', Path(tmp)), patch.object(panel.memory_history,'FILE',Path(tmp)/'history/completions.json'), \
+            patch.object(panel.pref,'native_active',return_value=False), \
             patch.object(panel.pref,'resolve',return_value=(title,payload)), \
             patch.object(panel,'notify',side_effect=lambda *args: reports.append(args)), \
             patch.object(panel,'snapshot',return_value={}):
@@ -144,7 +182,7 @@ def retirement_test(gpu_fixture=None):
                 assert active['action'] == title and active['canCancel'], active
                 panel.cancel(token)
                 code = result.result(timeout=10)
-                assert reports and reports[-1][-1] == 'cancelled', (code,reports)
+                assert reports and reports[-1][4] == 'cancelled' and not reports[-1][5], (code,reports)
                 assert code == 130, code
                 until(lambda: all(born(pid) != start for pid, start in identities.items()))
                 until(lambda: not (Path('/sys/fs/cgroup') / cgroup.lstrip('/')).exists())

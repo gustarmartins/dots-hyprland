@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Run each panel action in its own named system service and retain its real exit."""
 import json
+from html import escape
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import time
 import uuid
 
 import memory_preferences as pref
+import memory_history
 from memory_results import snapshot, describe
 from memory_terminal import terminal_report
 
@@ -97,11 +99,43 @@ def status():
         if key=='gpu-evict' or key=='gpu-report':
             available = available and any(Path('/sys/class/drm').glob('card*/device/mem_info_vram_used'))
         actions.append(dict(id=key,group=group,label=label,available=available,description=pref.DESCRIPTIONS.get(key,'')))
-    return dict(ok=True, preferences=pref.schema(native), actions=actions, operations=operations())
+    warning = ''
+    try:
+        recent = memory_history.read(memory_history.FILE)[:1]
+        try:
+            warning = (RUN/'history-error').read_text()[:400]
+        except FileNotFoundError:
+            pass
+    except (OSError, ValueError) as error:
+        recent = []
+        warning = 'Memory action history unavailable: ' + str(error)
+    return dict(ok=True, preferences=pref.schema(native), actions=actions, operations=operations(),
+                recent=recent, historyError=warning)
 
 
-def notify(action,before,after,log,outcome):
+def retain(token, action, before, after, output, outcome, code, origin, command):
+    warning = ''
+    try:
+        event = memory_history.result(token, action, before, after, output, outcome, code, origin, command)
+        memory_history.save(event)
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        warning = 'Could not save memory action history: ' + str(error)
+        print(warning, file=sys.stderr, flush=True)
+    try:
+        if warning:
+            RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+            pref.atomic(RUN/'history-error', warning[:400])
+        else:
+            (RUN/'history-error').unlink(missing_ok=True)
+    except OSError as error:
+        print('Memory Tools history status: ' + str(error), file=sys.stderr, flush=True)
+    return warning
+
+
+def notify(action,before,after,log,outcome,history_error=''):
     title,body=describe(action,before,after,log,outcome)
+    if history_error:
+        body += '\n' + escape(history_error)
     subprocess.run(['/usr/bin/notify-send','-a','Memory Tools','-u','critical' if outcome=='failed' else 'normal',
                     '-t','7500','--',title,body], timeout=5, capture_output=True)
 
@@ -125,6 +159,26 @@ def terminal_quota(helper):
     except (OSError,subprocess.SubprocessError,KeyError,ValueError):
         pass
     return None
+
+
+def writeback_tile():
+    action, command = pref.resolve('writeback-selected', None, pref.native_active())
+    mode = action.removeprefix('writeback-')
+    rescue = mode in ('auto', 'all')
+    age = command[3:]  # The helper takes seconds only for age-based selections.
+    label = mode.replace('-', ' ').capitalize()
+    if rescue:
+        label += ' · bypasses guarded quota'
+    elif age:
+        label += ' · ' + age[0] + ' s'
+    quota = terminal_quota(command[0])
+    allowance = 'Guarded boot allowance unavailable.'
+    if quota is not None:
+        used, total = quota
+        pages_per_mib = 1024 ** 2 // 4096
+        allowance = f'{used / pages_per_mib:,.1f} of {total / pages_per_mib:,.1f} MiB of the guarded boot allowance used.'
+    return dict(ok=True, label=label, allowance=allowance, rescue=rescue,
+                capReached=bool(quota and quota[0] >= quota[1]), request=['run', action, *age])
 
 
 def worker(token, foreground=False, oneline=False, color=False):
@@ -159,7 +213,8 @@ def worker(token, foreground=False, oneline=False, color=False):
         with pref.locked(RUN):
             if marker.is_file() and marker.read_text() in ('requested','accepted'):
                 outcome='cancelled'
-                return 130
+                exit_code=130
+                return exit_code
         command=[*SUDO,SYSTEMD_RUN,'--quiet','--wait','--pipe','--collect',
                  '--service-type=exec','--unit='+name,
                  '-p','KillMode=control-group','-p','SendSIGKILL=no','-p','TimeoutStopSec=infinity',
@@ -190,8 +245,11 @@ def worker(token, foreground=False, oneline=False, color=False):
         return exit_code
     except (OSError,ValueError,subprocess.SubprocessError) as exc:
         output=str(exc)
-        return 1
+        exit_code=1
+        return exit_code
     finally:
+        history_error = retain(token, action, before, after, output, outcome, exit_code,
+                               'Terminal' if foreground else 'QuickShell', cmd)
         if foreground:
             try:
                 quota=None
@@ -208,7 +266,7 @@ def worker(token, foreground=False, oneline=False, color=False):
                 except OSError:
                     pass
         try:
-            notify(action,before,after,output,outcome)
+            notify(action,before,after,output,outcome,history_error)
         except (OSError,subprocess.SubprocessError) as error:
             print('Memory Tools notification: '+str(error),file=sys.stderr)
         finally:
@@ -226,8 +284,19 @@ def begin(action,arg=None,foreground=False,oneline=False,color=False):
         if p.returncode:
             raise ValueError((p.stderr or p.stdout).strip())
         return p.stdout.strip()
-    action,_=pref.resolve(action,arg,native)
     token=uuid.uuid4().hex
+    origin='Terminal' if foreground else 'QuickShell'
+    try:
+        action,command=pref.resolve(action,arg,native)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        if action in pref.ACTIONS:
+            retain(token, action, {}, {}, str(exc), 'failed', 1, origin, [])
+        raise
+    # Retain the reviewed values. The worker validates them again using its fixed helper.
+    if action == 'recompress-run':
+        arg = command[2:]
+    elif action.startswith('writeback-') and action.removeprefix('writeback-') in pref.AGES:
+        arg = command[-1]
     record,marker=paths(token)
     with pref.locked(RUN):
         pref.atomic(record,json.dumps(dict(action=action,arg=arg))+'\n')
@@ -238,10 +307,14 @@ def begin(action,arg=None,foreground=False,oneline=False,color=False):
         subprocess.run([SYSTEMD_RUN,'--user','--quiet','--collect','--service-type=exec',
                         '--unit=memory-panel-worker-'+token,'--','/usr/bin/python3','-B',str(THIS),'worker',token],
                        check=True,capture_output=True,timeout=12)
-    except (OSError,subprocess.SubprocessError):
+    except (OSError,subprocess.SubprocessError) as exc:
         with pref.locked(RUN):
             if record.is_file() and 'supervisor' not in json.loads(record.read_text()):
                 record.unlink()
+                diagnostic = getattr(exc, 'stderr', None) or str(exc)
+                if isinstance(diagnostic, bytes):
+                    diagnostic = diagnostic.decode(errors='replace')
+                retain(token, action, {}, {}, diagnostic, 'failed', 1, origin, [])
         raise
     return 'Started '+pref.ACTIONS[action][1]
 
@@ -273,6 +346,17 @@ def cancel(token):
 
 def main(argv):
     try:
+        if argv == ['writeback-tile']:
+            print(json.dumps(writeback_tile()))
+            return 0
+        if argv == ['history']:
+            rows = memory_history.read(memory_history.FILE)
+            for entry in rows:
+                when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(entry['unix']))
+                print(f"{when} · {entry['title']}\n{entry['detail']}\n")
+            if not rows:
+                print('No manual memory receipts yet.')
+            return 0
         if argv==['list']:
             rows=operations()
             for row in rows:
@@ -287,12 +371,16 @@ def main(argv):
             return worker(argv[1])
         if argv and argv[0]=='terminal':
             items=[a for a in argv[1:] if a not in ('--no-color','--oneline','--report')]
-            if not 1<=len(items)<=2:
+            if items[:1] == ['recompress-run'] and len(items) in (4, 5):
+                argument = items[1:]
+            elif 1 <= len(items) <= 2:
+                argument = items[1] if len(items) == 2 else None
+            else:
                 raise ValueError('Expected one memory action and an optional page age')
             fmt=next((a for a in reversed(argv) if a in ('--oneline','--report')),None)
             oneline=fmt=='--oneline' or (fmt is None and not sys.stdout.isatty())
             color=sys.stdout.isatty() and '--no-color' not in argv and not os.environ.get('NO_COLOR') and os.environ.get('TERM')!='dumb'
-            print(begin(items[0],items[1] if len(items)==2 else None,True,oneline,color))
+            print(begin(items[0],argument,True,oneline,color))
             return 0
         message=''
         if argv==['status']:

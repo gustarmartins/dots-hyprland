@@ -2,12 +2,7 @@
 from html import unescape
 import re
 
-from memory_results import BLUE, GREEN, RED, _amount, describe
-
-
-BD = re.compile(r'^bd_stat:[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+->[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]*$', re.M)
-BUDGET = re.compile(r'^zram writeback exhausted its verified pass budget: (\d+) MiB written$', re.M)
-EIO = 'writeback: [Errno 5] Input/output error'
+from memory_results import BLUE, GREEN, RED, EIO, _amount, describe, reached_pass_limit, write_counts
 
 
 def terminal_report(action, before, after, output, outcome, *, oneline, color, quota=None):
@@ -31,17 +26,14 @@ def terminal_report(action, before, after, output, outcome, *, oneline, color, q
             lines.append('  ' + style(f'{label:<19}', '2') + ' ' + value)
 
     clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output or '')
-    counters = BD.findall(clean) if action.startswith('writeback-') else []
+    counts = write_counts(clean) if action.startswith('writeback-') and 'No eligible pages:' not in clean else None
     confirmed_limit = False
-    if len(counters) == 1:
-        used0, reads0, writes0, used1, reads1, writes1 = map(int, counters[0])
+    if counts and counts.counters:
+        used0, reads0, writes0, used1, reads1, writes1 = counts.counters
+        if outcome == 'failed':
+            row('Reason', unescape(re.sub(r'<font color="(#[0-9a-f]{6})">([^<]*)</font>', painted, body.splitlines()[0])))
         pages = writes1 - writes0
-        budgets = BUDGET.findall(clean)
-        markers = re.findall(r'^cryod_written_kb=(\d+)$', clean, re.M)
-        confirmed_limit = (outcome == 'completed' and len(budgets) == 1 and pages > 0
-                           and pages * 4096 == int(budgets[0]) * 1024**2
-                           and (not markers or markers == [str(pages * 4)])
-                           and clean.splitlines().count(EIO) <= 1)
+        confirmed_limit = reached_pass_limit(counts, clean, outcome)
         if pages >= 0:
             row('Written to backing', style(_amount(pages * 4096), '1;97') +
                 ('' if oneline else '  ' + style(f'{pages:,} × 4 KiB', '2')))

@@ -18,7 +18,7 @@ Keys:
   o      Unpark (resume) parked group(s) by number, name, PID, or all
   k      Send an explicit signal to selected PIDs
   r      Run ZRAM recompression
-  w      Run guarded ZRAM writeback
+  w      Run manual ZRAM writeback (auto uses all eligible pages)
   Space  Pause
   q      Quit
 
@@ -29,7 +29,7 @@ Manager keys:
   b             Select only the currently visible rows
   /             Search by PID, user, UID, name, or command line
   i             Inspect the cursor process
-  f / u / x     Full force-swap / full unswap / send saved signal (initially TERM)
+  f / u / x     Full force-swap / full unswap / send SIGKILL
   F / U / X     Choose cap per PID / guarded or full / signal and confirm
                 Lowercase actions stay in the table. Surviving selections follow PID/start/UID.
   p / o         Park checked processes / unpark checked or saved group(s)
@@ -418,8 +418,14 @@ def get_cryod_status():
         reason = str(native['reason'])
         if not re.fullmatch(r'[a-z0-9_-]{1,96}', reason):
             return unknown
-        detail = {'shortage-without-stall': 'low RAM; no sustained stalls'}.get(
-            reason, reason.replace('-', ' ').replace('_', ' '))
+        if reason == 'shortage-without-stall':
+            runway = native.get('runway_kb')
+            # CryoD reports -1 when the allocator reading is unavailable.
+            below_low = type(runway) is int and runway < -1
+            threshold = 'Normal zone below its low watermark' if below_low else 'memory threshold reached'
+            detail = f'{threshold} · no sustained stalls'
+        else:
+            detail = reason.replace('-', ' ').replace('_', ' ')
         ready = not native['guard_stale'] and native.get('guard_inventory_ready') is True
         return {'state': 'running' if native['effects_enabled'] else 'observing',
                 'version': version, 'detail': detail if ready else 'guard waiting',
@@ -2059,8 +2065,8 @@ class DeltaTracker:
 VIEW_MODES = [
     {'key': '1', 'sort': 'rss',       'label': 'Resident RAM', 'color': BCYAN},
     {'key': '2', 'sort': 'pcpu',      'label': 'CPU',     'color': BRED},
-    {'key': '3', 'sort': 'swap',      'label': 'Swap',    'color': BMAGENTA},
-    {'key': '4', 'sort': 'total_mem', 'label': 'RAM + Swap',   'color': BYELLOW},
+    {'key': '3', 'sort': 'swap',      'label': 'Private swap',    'color': BMAGENTA},
+    {'key': '4', 'sort': 'total_mem', 'label': 'RAM + private swap',   'color': BYELLOW},
 ]
 
 
@@ -2112,7 +2118,7 @@ def manager_footer_rows(manager, width, count, filter_label, parked_count=0):
         ('t', 'CPU ' + _cpu_mode, BCYAN),
         ('+/-', count, DIM), ('f', 'swap', BMAGENTA), ('u', 'unswap', BGREEN),
         ('p', 'park', BCYAN), ('o', unpark_label, unpark_color),
-        ('x', 'signal', BRED), ('w/r', 'wb/recomp', BCYAN), (',', 'defaults', DIM),
+        ('x', 'SIGKILL', BRED), ('w/r', 'wb/recomp', BCYAN), (',', 'defaults', DIM),
         (']', 'zRAM', DIM), (';', 'receipt', DIM), ('F5', 'refresh', DIM), ('?', 'keys', DIM), ('m', 'exit', DIM),
     ], width)
     if manager.notice:
@@ -2569,7 +2575,7 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
         # before optional CPU/thread columns in a cramped pane.
         fixed_width = 7 + 8 + 8 + 4 + 4 + 7  # PID, RSS, SWAP, ST, OOM, AGE
         command_width = max(8, tw - prefix_width - fixed_width - 1)
-        secondary_label = 'CPU%' if sort_key == 'pcpu' else 'SWAP'
+        secondary_label = 'CPU%' if sort_key == 'pcpu' else 'VmSwap'
         emit(f"{header_prefix}{DIM}{'PID':<7}{'COMMAND':<{command_width}}"
              f"{'RSS':>8}{secondary_label:>8}{'ST':>4}{'OOM':>4}{'UP':>7}{RESET}")
         for index, p in enumerate(display_procs):
@@ -2592,7 +2598,7 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
         fixed_width = 8 + 10 + 10 + 7 + 4 + 5 + 8
         command_width = max(8, tw - prefix_width - fixed_width - 1)
         emit(f"{header_prefix}{DIM}{'PID':<8}{'COMMAND':<{command_width}}"
-             f"{'RSS':>10}{'SWAP':>10}{'CPU%':>7}{'ST':>4}{'OOM':>5}{'UPTIME':>8}{RESET}")
+             f"{'RSS':>10}{'VmSwap':>10}{'CPU%':>7}{'ST':>4}{'OOM':>5}{'UPTIME':>8}{RESET}")
         for index, p in enumerate(display_procs):
             oom = p['oom_score']
             oom_c = BRED if oom > 800 else (BYELLOW if oom > 400 else GRAY)
@@ -2609,7 +2615,7 @@ def draw_dashboard(mem, psi, zr, view_idx, paused, deltas, processes,
         fixed_width = 8 + 10 + 10 + 7 + 7 + 5 + 5 + 5 + 8
         command_width = max(8, tw - prefix_width - fixed_width - 1)
         emit(f"{header_prefix}{DIM}{'PID':<8}{'COMMAND':<{command_width}}"
-             f"{'RSS':>10}{'SWAP':>10}{'CPU%':>7}{'MEM%':>7}"
+             f"{'RSS':>10}{'VmSwap':>10}{'CPU%':>7}{'MEM%':>7}"
              f"{'THR':>5}{'ST':>5}{'OOM':>5}{'UPTIME':>8}{RESET}")
         for index, p in enumerate(display_procs):
             oom = p['oom_score']
@@ -3157,8 +3163,8 @@ def resolve_process_selection(choice, processes, view_idx, action):
             skipped.append((proc, 'below --min-rss'))
         elif spec['maximum'] is not None and proc.get(metric, 0) > spec['maximum']:
             skipped.append((proc, f'{metric} exceeds size filter'))
-        elif action != 'signal' and not _proc_has_action_memory(proc, action):
-            skipped.append((proc, 'no swap to recover' if action == 'unswap' else 'no resident memory'))
+        elif (action == 'forceswap' or (action == 'unswap' and spec['all'])) and not _proc_has_action_memory(proc, action):
+            skipped.append((proc, 'VmSwap reports no private swap. Press i for mapped swap.' if action == 'unswap' else 'no resident memory'))
         else:
             selected.append(proc)
     return selected, unknown, skipped, ''
@@ -3349,15 +3355,15 @@ def run_guarded_signal_cli(argv):
 
 
 RECOMP_MODES = ('tier1', 'tier2', 'tier3', 'idle', 'huge-idle', 'huge', 'all')
-WRITE_MODES = ('auto', 'idle', 'huge', 'huge-idle', 'cold', 'incompressible')
+WRITE_MODES = ('auto', 'idle', 'huge', 'huge-idle', 'cold', 'incompressible', 'all')
 MODE_KEYS = {'h': ('w', 'huge'), 'i': ('w', 'incompressible'),
              'r': ('r', 'huge'), 'a': ('r', 'all')}
 ACTION_DEFAULTS = {
-    'signal': 'TERM', 'write_mode': 'auto', 'allowance': 'policy', 'mark': 'all',
+    'signal': 'KILL', 'write_mode': 'auto', 'allowance': 'policy', 'mark': 'all',
     'recomp_mode': 'tier1', 'priority': '1', 'age': 'default', 'max_work': 'full',
 }
 SETTING_LABELS = {
-    'signal': 'Quick x signal',
+    'signal': 'Signal offered when editing X',
     'write_mode': 'Writeback mode (' + ', '.join(WRITE_MODES) + ')',
     'allowance': 'Writeback allowance (policy, size or !size for manual override)',
     'mark': 'Manual idle mark (all, existing or seconds)',
@@ -3430,9 +3436,9 @@ def process_command(key, identities, settings, review):
     args = resolved_arguments(identities)
     foreign = any(v['uid'] != os.getuid() for v in identities.values())
     if key in ('k', 'x'):
-        sig = normalize_signal(settings['signal'])
+        sig = signal.SIGKILL
         if review or key == 'k':
-            last = preferred_signal()
+            last = settings['signal'] if key=='x' else preferred_signal()
             sig = normalize_signal(keyboard_input(f'Signal [{last}]: ').strip() or last)
         command = [sys.executable, os.path.realpath(__file__), '--_signal', str(int(sig)), *args]
         return (['sudo', '-n', '--', *command] if foreign else command), signal_name(sig)
@@ -3477,7 +3483,11 @@ def zram_command(key, settings, review, override=None):
         if review and mode not in ('all', 'huge'):
             age = ask_setting('age', age)
         work = ask_setting('max_work', settings['max_work']) if review else settings['max_work']
-        args = [*helper, 'recompress', mode, priority, '' if age == 'default' else age]
+        config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')
+        panels = (config/'quickshell/ii/scripts/memory-panel.py', Path.home()/'.local/libexec/memory-panel/memory-panel.py')
+        panel = next((p for p in panels if p.is_file() and p.with_name('memory_history.py').is_file()), None)
+        command = [sys.executable, '-B', str(panel), 'terminal', 'recompress-run'] if panel else [*helper, 'recompress']
+        args = [*command, mode, priority, '' if age == 'default' else age]
         if work != 'full':
             page = os.sysconf('SC_PAGE_SIZE')
             args.append(str((parse_action_size(work) + page - 1) // page))
@@ -3490,11 +3500,6 @@ def zram_command(key, settings, review, override=None):
         return [*apppark, mode], 'writeback status'
     if mode not in (*WRITE_MODES, 'pid', 'page'):
         raise ValueError('Unknown writeback mode.')
-    if mode == 'auto':
-        stats = get_zram_stats()
-        if stats.get('busy'):
-            raise ValueError('zRAM is busy.')
-        mode = 'huge' if stats.get('huge', 0) > 0 else 'idle'
     index = []
     if mode in ('pid', 'page'):
         value = keyboard_input('PID (briefly paused): ' if mode == 'pid' else 'zRAM slot: ').strip()
@@ -3511,7 +3516,15 @@ def zram_command(key, settings, review, override=None):
     if allowance == 'policy':
         if index:
             raise ValueError('A targeted pass needs a manual allowance.')
-        return [*helper, 'writeback', mode], f'writeback {mode} (policy)'
+        # The widget and the terminal shortcuts use this same manual dispatcher.
+        cli = Path(__file__).resolve().with_name('memory-tools.sh')
+        command = ([str(cli), 'writeback-'+mode] if cli.is_file()
+                   else [*helper, 'writeback', 'all' if mode=='auto' else mode])
+        label = 'all eligible pages · manual allowance' if mode in ('auto','all') else mode+' (guarded)'
+        return command, 'writeback '+label
+    if mode in ('auto','all'):
+        mode = 'idle'
+        settings = dict(settings, mark='all')
     args = ['sudo', '-n', '--', *apppark, 'idle' if mode == 'cold' else mode, *index,
             '--amount', allowance.removeprefix('!')]
     if allowance.startswith('!'):
@@ -3702,12 +3715,10 @@ class DashboardAction:
                     if not selected:
                         self.status = 'Nothing selected. Tick rows with Space.'
                         return
-                    if op != 'signal':
+                    if op == 'forceswap':
                         selected = [p for p in selected if _proc_has_action_memory(p, op)]
                         if not selected:
-                            self.status = ('No selected process has swap to unswap.'
-                                           if op == 'unswap'
-                                           else 'No selected process has resident memory.')
+                            self.status = 'No selected process has resident memory.'
                             return
                 if prompt and selected:
                     print_process_selection(selected)
@@ -3721,20 +3732,30 @@ class DashboardAction:
                 if conflict:
                     self.status = conflict
                     return
-                command, label = process_command(key, ident, settings, review)
+                command, label = process_command(key, ident, settings, False)
                 label += f' · {len(ident)} PID(s)'
                 resources = frozenset()
             else:
-                command, label = zram_command(key, settings, review, override)
+                command, label = zram_command(key, settings, False, override)
                 op, resources, target_pids = _zram_action_spec(key, command)
                 conflict = self.conflict_for(op, resources=resources,
                                              target_pids=target_pids, processes=rows)
-                if conflict:
+                if conflict and not review:
                     self.status = conflict
                     return
             if review:
                 print(shlex.join(command))
-                if keyboard_input(f'Apply {label}? [y/N] ').strip().lower() not in ('y', 'yes'):
+                answer = keyboard_input(f'Apply {label}? [Y/n] · e to edit: ').strip().lower()
+                if answer in ('e','edit'):
+                    if targets:
+                        command, label = process_command(key, ident, settings, True)
+                        label += f' · {len(ident)} PID(s)'
+                    else:
+                        command, label = zram_command(key, settings, True, override)
+                        op, resources, target_pids = _zram_action_spec(key, command)
+                    print(shlex.join(command))
+                    answer = keyboard_input(f'Apply {label}? [Y/n] ').strip().lower()
+                if answer not in ('', 'y', 'yes'):
                     self.status = 'Action cancelled.'
                     return
             job = self.submit(command, label, op=op, resources=resources,
@@ -3768,7 +3789,18 @@ class DashboardAction:
             except OSError:
                 pass
             job.log = None
-        last = next((s.strip() for s in reversed((job.output or '').splitlines()) if s.strip()), '')
+        lines = [s.strip() for s in (job.output or '').splitlines() if s.strip()]
+        last = lines[-1] if lines else ''
+        if job.op == 'unswap' and last.startswith('[*] Finished after '):
+            last = next((s for s in reversed(lines) if s.startswith('[*] Summary:')), last)
+            partial = lines.count("[!] Partial result: swap remains across this process's mappings after the private pass.")
+            if partial and job.returncode:
+                if len(job.target_pids) == 1:
+                    prefix = f'[*] PID {next(iter(job.target_pids))} mapped swap: '
+                    reading = next((s[len(prefix):].split('.', 1)[0] for s in reversed(lines) if s.startswith(prefix)), '')
+                    last = f'Mapped swap remains · {reading}' if reading else 'Mapped swap remains after the private pass.'
+                else:
+                    last = f'Mapped swap remains on {partial} of {len(job.target_pids)} selected PIDs. See the full receipt.'
         return ''.join(c for c in last if c.isprintable())
 
     @staticmethod
@@ -3925,6 +3957,13 @@ def run_process_inspector(proc, term, expected_identity=None):
                   'VmPeak', 'VmSize', 'VmHWM', 'VmRSS', 'RssAnon', 'RssFile',
                   'RssShmem', 'VmSwap', 'voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches'}
         details += [line for line in status.splitlines() if line.partition(':')[0] in wanted]
+        details.append('VmSwap covers private anonymous swap.')
+        rollup = _read_proc_field(pid, 'smaps_rollup') or ''
+        mapped = re.search(r'^Swap:[ \t]+([0-9]+)[ \t]+kB$', rollup, re.MULTILINE)
+        if mapped:
+            details.append(f'Mapped swap: {mapped[1]} KiB across all mappings. Shared aliases can count the same pages more than once.')
+        else:
+            details.append('Mapped swap unavailable for this process.')
         for field in ('oom_score', 'oom_score_adj', 'wchan', 'cgroup', 'cmdline'):
             value = _read_proc_field(pid, field)
             details.append(f"{field}: {value.replace(chr(0), ' ') if value is not None else '(unavailable)'}")
@@ -4257,7 +4296,7 @@ writeback status | writeback MODE --amount SIZE | writeback pid PID --amount SIZ
 --actions lists memory-action PIDs and stop commands for your terminal jobs.
 Press A in the dashboard for the same list. Ctrl+C requests a stop in the launching terminal.
 Kernel waits may finish later.
---manager opens the process picker immediately. X remembers the last confirmed signal.
+--manager opens the process picker immediately. x sends SIGKILL. X previews it; type e to choose another signal.
 --clocks opens the extended per-core CPU & GPU clocks view directly.
 --no-clocks hides the inline CPU/GPU clocks panel at startup.
 Default: 5-second samples, changed rows only; --fast: 0.5-second samples.
@@ -4277,7 +4316,7 @@ Dashboard:
   f / u / k     Choose processes to force-swap / unswap / signal
   p / o         Park processes (disk/ram) / unpark parked group(s)
   r / w         Apply saved recompression / writeback defaults in place
-  R / W         Choose parameters and confirm before submitting
+  R / W         Review once; Enter applies, e edits, n cancels
   , / ;         Edit saved quick defaults / inspect helper receipts
   ?             Show this key reference
   ] h / ] i     Write back huge / incompressible slots
@@ -4296,7 +4335,7 @@ Manager:
   b             Replace selection with only the rows currently shown
   /             Search by PID, user, UID, name, or command line; blank clears
   i             Inspect the cursor process
-  f / u / x     Full force-swap / full unswap / quick signal (initially TERM)
+  f / u / x     Full force-swap / full unswap / send SIGKILL
   F / U / X     Choose a per-PID advice cap / guarded or full / signal, then confirm
   p / o         Park checked processes / unpark checked or saved group(s)
   1-4, v, +/-   Change sort, process filter, or visible row count
@@ -4321,6 +4360,16 @@ actions serialize.''')
 
 def main():
     if sys.argv[1:2] == ['writeback']:
+        args = sys.argv[2:]
+        if not args or (len(args)==1 and args[0] in WRITE_MODES):
+            command, _ = zram_command('w', dict(ACTION_DEFAULTS, write_mode=args[0] if args else 'auto'), False)
+            os.execvp(command[0], command)
+        if args[0] in ('auto','all') and '--amount' in args:
+            if '--mark' in args and args[args.index('--mark')+1:][:1] != ['all']:
+                raise SystemExit('Automatic writeback uses --mark all. Use idle for a different mark.')
+            sys.argv[2] = 'idle'
+            if '--mark' not in args:
+                sys.argv += ['--mark','all']
         helper = Path(__file__).resolve().with_name('apppark')
         os.execv(sys.executable, [sys.executable, str(helper), *sys.argv[1:]])
     global _cpu_mode
