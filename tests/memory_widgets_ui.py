@@ -17,8 +17,8 @@ TILES = ['ZramRecompress', 'ZramWriteback', 'ZramAlgo', 'MemoryMode',
 HELPERS = ['memory-tools.sh', 'memory-mode.sh', 'zram-algo-mode.sh']
 EXPECTED = {
     'memory-tools.sh recompress-status', 'memory-panel run recompress-run',
-    'memory-panel run recompress-cycle', 'memory-tools.sh writeback-status',
-    'memory-panel run writeback-selected', 'memory-panel run writeback-all',
+    'memory-panel run recompress-cycle', 'memory-panel writeback-tile',
+    'memory-panel run writeback-all',
     'memory-panel run compact-memory', 'memory-panel run compact-zram',
     'memory-panel run drop-caches', 'memory-tools.sh gpu-status',
     'memory-panel run gpu-report', 'memory-panel run gpu-evict',
@@ -46,12 +46,19 @@ for legacy in (False, True):
             'pragma Singleton\nimport Quickshell\nSingleton { property var options: ({sidebar:{quickToggles:{memoryToolsEnabled:true}}}) }')
         script = config/'scripts/memory-panel.py'
         script.parent.mkdir()
+        selection = dict(ok=True, label='Auto · bypasses guarded quota' if legacy else 'Idle · 47 s',
+                         rescue=legacy, capReached=True, allowance='Guarded boot allowance spent.',
+                         request=['run', 'writeback-auto'] if legacy else ['run', 'writeback-idle', '47'])
+        (root/'writeback.json').write_text(json.dumps(selection))
         script.write_text('''from pathlib import Path
 import json,sys
 home=Path.home()
 args=sys.argv[1:]
-assert len(args)==2 and args[0]=='run', args
 with (home/'calls').open('a') as stream: print('panel memory-panel', *args, file=stream)
+if args == ['writeback-tile']:
+    print((home/'writeback.json').read_text())
+    raise SystemExit
+assert 2 <= len(args) <= 3 and args[0]=='run', args
 if args[1]=='recompress-cycle': (home/'mode').write_text('tier2')
 print(json.dumps(dict(ok=True,preferences=[],actions=[],operations=[])))
 ''')
@@ -62,7 +69,6 @@ printf '%s %s %s\\n' ORIGIN "${0##*/}" "$*" >> "$HOME/calls"
 case "${0##*/}:$1" in
  memory-tools.sh:recompress-status) cat "$HOME/mode" 2>/dev/null || echo tier1 ;;
  memory-tools.sh:recompress-cycle) echo tier2 > "$HOME/mode" ;;
- memory-tools.sh:writeback-status) echo 'Guarded · 2.0 GiB boot quota' ;;
  memory-tools.sh:gpu-status) echo 'GPU fixture' ;;
  memory-mode.sh:get_state) echo off ;;
  zram-algo-mode.sh:status) echo 'lz4 + zstd:3/zstd:9/zstd:15 + disk' ;;
@@ -83,6 +89,7 @@ ShellRoot {
 ''' + declarations + '''
 Timer { interval: 900; running: true; onTriggered: {
  console.log("MEMORY_INITIAL " + JSON.stringify([tile0.statusText,tile1.statusText,tile2.statusText,tile3.statusText,tile6.statusText]));
+ console.log("WRITEBACK_PREVIEW " + JSON.stringify([tile1.name,tile1.toggled,tile1.tooltipText]));
 ''' + actions + '''
 } }
 Timer { interval: 1300; running: true; onTriggered: {
@@ -104,12 +111,16 @@ Timer { interval: 2400; running: true; onTriggered: {
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
         initial = next(line.split('MEMORY_INITIAL ', 1)[1] for line in output.splitlines() if 'MEMORY_INITIAL ' in line)
-        assert json.loads(initial) == ['tier1', 'Guarded · 2.0 GiB boot quota',
+        assert json.loads(initial) == ['tier1', selection['label'],
             'lz4 + zstd:3/zstd:9/zstd:15 + disk', 'Disk swap · off', 'GPU fixture'], output
+        preview = next(line.split('WRITEBACK_PREVIEW ', 1)[1] for line in output.splitlines() if 'WRITEBACK_PREVIEW ' in line)
+        title, warned, detail = json.loads(preview)
+        assert title == 'ZRAM writeback' and warned == (not selection['rescue'])
+        assert selection['allowance'] in detail and selection['label'] in detail
         assert 'MEMORY_FINAL tier2' in output, output
         assert 'MEMORY_ZRAM_BUSY ["Busy",false]' in output, output
         assert 'MEMORY_ZRAM_UNKNOWN ["Unavailable",false]' in output, output
         calls = [line.split(' ', 1) for line in (root/'calls').read_text().splitlines()]
         assert all(origin == ('panel' if call.startswith('memory-panel ') else 'legacy' if legacy else 'system') for origin, call in calls), calls
-        assert EXPECTED <= {call for origin, call in calls}, calls
+        assert EXPECTED | {'memory-panel ' + ' '.join(selection['request'])} <= {call for origin, call in calls}, calls
         print(f'PASS: {"legacy user" if legacy else "system"} helpers; seven QML models, status, clicks and tier refresh')

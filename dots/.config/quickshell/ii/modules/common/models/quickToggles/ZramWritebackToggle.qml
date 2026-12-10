@@ -7,19 +7,24 @@ import qs.services
 
 QuickToggleModel {
     id: root
-    name: Translation.tr("Guarded Writeback")
-    property string budget: "Checking"
+    name: Translation.tr("ZRAM writeback")
+    property var selection: null
+    property string readError: ""
 
     icon: "save"
-    statusText: budget
-    toggled: budget.startsWith("Cap reached")
+    statusText: selection?.label ?? (readError || Translation.tr("Reading saved mode"))
+    toggled: !!selection && !selection.rescue && selection.capReached
     altActionOnRightClick: true
     altActionRequiresHold: true
     altHoldDurationMs: 1100
     altHoldLabel: Translation.tr("Writeback all")
 
     mainAction: () => {
-        MemoryTools.run("writeback-selected")
+        if (!root.selection) {
+            fetchBudget.running = true
+            return
+        }
+        MemoryTools.submit(root.selection.request)
         refreshDelay.restart()
     }
 
@@ -31,12 +36,29 @@ QuickToggleModel {
     Process {
         id: fetchBudget
         running: false
-        command: ["bash", "-c", "PATH=\"$HOME/.local/bin:$PATH\" exec memory-tools.sh writeback-status"]
+        command: ["/usr/bin/python3", "-B", MemoryTools.script, "writeback-tile"]
         stdout: StdioCollector {
-            onStreamFinished: {
-                const s = text.trim()
-                if (s.length > 0) root.budget = s
+            id: response
+        }
+        onExited: code => {
+            try {
+                const result = JSON.parse(response.text)
+                if (code !== 0 || !result.ok || !Array.isArray(result.request) || !result.label)
+                    throw new Error(result.error || Translation.tr("Saved writeback mode unavailable"))
+                root.selection = result
+                root.readError = ""
+            } catch (error) {
+                root.selection = null
+                root.readError = error.message || Translation.tr("Saved writeback mode unavailable")
             }
+        }
+    }
+
+    Connections {
+        target: MemoryTools
+        function onApplied(args) {
+            if (root.pollingEnabled && args[0] === "set" && (args[1] === "WRITEBACK_MODE" || args[1].startsWith("AGE_")))
+                fetchBudget.running = true
         }
     }
 
@@ -55,5 +77,8 @@ QuickToggleModel {
         onTriggered: fetchBudget.running = true
     }
 
-    tooltipText: Translation.tr("Left: guarded writeback using the selected page type and budget. Hold right-click: emergency writeback all.")
+    tooltipText: [root.selection?.label || root.readError,
+                  root.selection?.rescue ? Translation.tr("Writes all eligible ZRAM pages to the backing device.") : "",
+                  root.selection?.allowance,
+                  Translation.tr("Hold right-click to write all eligible pages past the guarded quota.")].filter(Boolean).join("\n")
 }

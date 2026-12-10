@@ -9,11 +9,11 @@ The Recompress tile runs the selected tier on eligible idle pages with left-clic
 and selects Zstd 3, 9 or 15 with right-click. For all eligible resident pages,
 use `sudo memkit recompress all 1`, `all 2`, or `all 3` in a terminal.
 
-Guarded Writeback uses the installed idle-age and write-budget policy.
-Its right-click emergency action bypasses the normal quota after reporting a
-warning. ZRAM Algo stages a new primary with left-click; its alternate action
-rebuilds ZRAM through the helper's headroom checks. Changing the primary is not
-required for recompression.
+The writeback tile submits the saved mode. Auto and All may exceed the guarded
+boot allowance. An idle selection uses its saved age and the guarded allowance.
+The alternate write-all action requires holding right-click. ZRAM Algo stages
+a new primary on left-click and rebuilds ZRAM through the helper’s headroom
+checks on its alternate action. [Manual modes, receipts and per-app actions](manual-memory-actions.md)
 
 The installed helpers use `sudo -n` for privileged actions. Configure the
 account's authorization deliberately; this UI does not grant sudo access.
