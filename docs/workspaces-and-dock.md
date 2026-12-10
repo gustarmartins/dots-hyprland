@@ -35,7 +35,7 @@ A timed reveal takes precedence over the fullscreen choice. Locking clears the t
 
 ## CryoD integration
 
-Install the optional `tools/cryod-dock-usage` helper from **CryoManager Desktop** at `~/.local/bin/cryod-dock-usage`. It uses Python 3 and SQLite. Enable the existing Super+I CryoD integration and its foreground or visible-window feed. Enabling usage suggestions starts one unprivileged collector in the main shell. A settings window only requests a ranking when **Most used** is pressed.
+Install the optional `tools/cryod-dock-usage` helper from **CryoManager Desktop** at `~/.local/bin/cryod-dock-usage`. When the native CryoD usage service is installed, the helper connects to its per-user socket. The dock holds the collection lease, and the native worker owns the seven-day SQLite ranking also available from CryoManager’s History page. An installation without the socket uses the Python 3 compatibility collector. Enable the existing Super+I CryoD integration and its foreground or visible-window feed. Enabling usage suggestions starts one unprivileged collector in the main shell. A settings window only requests a ranking when **Most used** is pressed.
 
 The collector counts eligible intervals between consecutive daemon receipts from an active, unlocked, non-idle user session. The local database stores UTC day, app ID and focused milliseconds. A new history starts accumulating at opt-in. Turning off either integration stops the collector. The open-app button works independently with Hyprland and `hyprctl`.
 
