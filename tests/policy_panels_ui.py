@@ -69,7 +69,10 @@ held=json.loads(leases.read_text()) if leases.exists() else {}
 device=dict(kind='cpu',id='cpu:fixture',label='CPU policy 0',driver='acpi-cpufreq',cpus='0',domain='0 6',minimum='1550000',maximum='3400000',
             current=(home/'governor').read_text(),governorPath=str(home/'governor'),choices=['schedutil','performance','powersave'],epp=False)
 devices=[dict(device,id='cpu:'+str(i),label='CPU policy '+str(i)) for i in reversed(range(1,35))]+[device]
-if op=='snapshot': d=dict(hardwarePanel=os.environ.get('WIDGET_TEST_READONLY') != '1',devices=devices,leases=held,revision=str(len(stored)),adopted=True,windows=[row('editor',22,True),row('game',21,False)],target=json.loads(state.read_text()) if state.exists() else None,rules=stored,errors=[])
+if op in ('snapshot','priority'): d=dict(graphics=dict(requested=True,verified=False,leased=True,gpuMode='high',latencyOwner='external',latencyActive='active'),hardwarePanel=os.environ.get('WIDGET_TEST_READONLY') != '1',devices=devices,leases=held,revision=str(len(stored)),adopted=True,windows=[row('editor',22,True),row('game',21,False)],target=json.loads(state.read_text()) if state.exists() else None,rules=stored,errors=[])
+elif op=='cpu-draft':
+ assert a['command']=='read'
+ d=dict(available=False)
 elif op=='inspect': d=dict(identity=dict(grouping="isolated-scope",application_selector=dict(app_id='private.editor.desktop')),consent={},assessment={})
 elif op=='inspect-installed':
  assert a['manifest']['command']==['/bin/true']
@@ -92,12 +95,18 @@ elif op=='hardware':
  d=dict(message='Applied')
 else: raise ValueError(op)
 status=home/'status.json';raw=json.loads(status.read_text());raw['timestamp']=int(time.time())
+if op in ('snapshot','priority'):
+ d.update(windowState='current',validForMs=15000,targetState='matched' if d['target'] else 'follow')
+ if d['target'] and raw['native']['focus_performance'].get('reason')=='selected-window-gone':
+  d['windows']=[r for r in d['windows'] if r['window']['app']!=d['target']['app']]
+  d['targetState']='ended'
 cpu=raw['native']['focus_performance']
 if op in ('pin','pin-app'):
  cpu.update(active=True,leased=True,pid=a['window']['pid'],reason='selected-window-cpu-boost')
 elif op=='follow':
  cpu.update(active=False,leased=False,pid=0,reason='no-isolated-focused-workload')
-temp=home/'newstatus';temp.write_text(json.dumps(raw));temp.replace(status)
+if op not in ('snapshot','priority','inspect','inspect-installed','cpu-draft'):
+ temp=home/'newstatus';temp.write_text(json.dumps(raw));temp.replace(status)
 print(json.dumps(d))
 ''')
     helper(home/'.local/bin/build-quota', '''

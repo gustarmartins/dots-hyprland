@@ -13,25 +13,64 @@ ColumnLayout {
     spacing: 8
     property var snapshot: ({})
     property var inspection: ({})
+    property var priority: ({})
+    readonly property bool priorityShown: visible && (Window.window?.visible ?? false)
+            && FocusMode.enabled && section.currentIndex === 0
     property bool reviewingRules: false
     property string selection: ""
     property bool detailsOpen: false
-    readonly property var pinnedRow: windows.find(row => matchesTarget(row.window, snapshot.target))
-    readonly property var targetWindow: snapshot.target
-    readonly property bool targetKnown: snapshot.target !== undefined
-    readonly property bool targetLost: FocusMode.fresh && FocusMode.state.reason === "selected-window-gone"
+    readonly property var pinnedRow: windows.find(row => matchesTarget(row.window, priority.target))
+    readonly property var targetWindow: priority.target
+    readonly property bool targetKnown: priority.target !== undefined && priority.targetState !== "unavailable"
+    readonly property bool appPins: FocusMode.state.app_target_version === 1
+    readonly property string selectionHint: {
+        if (!targetKnown) return "Reading the current selection from CryoD."
+        if (!targetWindow) return appPins ? "Choose a running app to apply CPU priority for this run."
+                : "Choose a window to keep its CPU priority when focus moves."
+        switch (priority.targetState) {
+            case "previous-daemon": return "CryoD restarted. Choose the current run of " + targetWindow.app + "."
+            case "ended": return "PID " + targetWindow.pid + " ended. " + (windows.some(row => row.window.app === targetWindow.app)
+                    ? "A new run of " + targetWindow.app + " is available to select." : "Choose the new run after relaunch.")
+            case "changed": return "The window or process group changed. Choose its current entry."
+            case "waiting-window": return "PID " + targetWindow.pid + " is running. CryoD is waiting for its window."
+            case "unverified": return "CryoD could not confirm the selected process."
+            case "waiting-inventory": return "Waiting for a current desktop window list."
+        }
+        if (!pinnedRow) return "Waiting for the selected window."
+        const location = pinnedRow.focused ? "Focused window" : pinnedRow.visible === true ? "Visible window"
+                : pinnedRow.visible === false ? "Window off screen" : "Window reported"
+        return "PID " + targetWindow.pid + " · " + location + (targetWindow.instance
+                ? " · Priority follows this run across focus changes." : " · Priority stays with this window.")
+    }
+    readonly property bool kernelMatched: !!priority.cpu?.scope && priority.cpu.scope === FocusMode.state.scope
+            && priority.cpu.pid === FocusMode.state.pid && priority.cpu.generation === FocusMode.state.daemon_generation
+    readonly property bool recipientMatched: FocusMode.active && root.targetKnown && (root.targetWindow
+            ? !!root.pinnedRow && FocusMode.state.pid === root.targetWindow.pid
+                && FocusMode.state.daemon_generation === root.targetWindow.generation && FocusMode.state.reason === "selected-window-cpu-boost"
+            : FocusMode.state.reason === "focused-cpu-boost")
     readonly property string priorityText: {
         const state = FocusMode.state;
         if (!FocusMode.fresh || !FocusMode.enabled || FocusMode.busy) return FocusMode.statusText;
-        if (root.targetLost) return "Inactive · selected window unavailable";
+        if (appPriority.pending) return appPriority.pending.action === "follow" ? "Requesting keyboard focus…"
+                : "Requesting priority for " + appPriority.pending.window.app + "…";
+        if (!root.targetKnown) return "Reading CPU recipient…";
+        if (root.targetWindow) {
+            switch (root.priority.targetState) {
+                case "ended": return "Inactive · selected run ended";
+                case "previous-daemon": return "Inactive · selection from an earlier CryoD session";
+                case "changed": return "Inactive · window identity changed";
+                case "waiting-window": return "Waiting for the app’s window";
+                case "unverified": return "Process identity unconfirmed";
+                case "waiting-inventory": return "Waiting for a current window list";
+            }
+        }
+        if (state.reason === "selected-window-gone") return "Waiting for CryoD to check the selection…";
         if (FocusMode.active) {
-            if (!root.targetKnown) return "Checking priority recipient…";
             if (root.targetWindow) {
-                if (!root.pinnedRow || state.pid !== root.targetWindow.pid ||
-                    state.daemon_generation !== root.targetWindow.generation ||
-                    state.reason === "focused-cpu-boost") return "Checking selected window…";
+                if (!root.recipientMatched) return "Waiting for CryoD to switch CPU priority…";
                 return "Active for " + root.targetWindow.app;
             }
+            if (!root.recipientMatched) return "Waiting for keyboard focus…";
             const owner = root.windows.find(row => row.window.pid === state.pid
                 && row.window.generation === state.daemon_generation);
             return "Active for " + (owner?.window.app ?? ("PID " + state.pid));
@@ -54,15 +93,29 @@ ColumnLayout {
         Array.from(DesktopEntries.applications.values).filter(entry => !entry.runInTerminal && entry.command.length)
             .map(entry => ({id:entry.id, label:entry.name + " · " + entry.id, entry:entry}))
     property string deviceId: ""
-    property string requestedValue: ""
+    property string directValue: ""
     property string message: ""
     property bool failed: false
-    readonly property var windows: snapshot.windows ?? []
+    readonly property var windows: priority.windows ?? []
     readonly property var window: windows.find(w => w.key === selection)?.window
     readonly property var rules: snapshot.rules ?? []
     readonly property var rule: rules.find(r => r.id === ruleId)
     readonly property var devices: snapshot.devices ?? []
     readonly property var device: devices.find(d => d.id === deviceId)
+    readonly property bool isCpu: device?.kind === "cpu" || device?.kind === "boost"
+    readonly property bool sharedCpu: isCpu && CpuHardwareDraft.view.available !== false
+    readonly property var cpuKnob: CpuHardwareDraft.view.devices?.[deviceId]
+    readonly property string requestedValue: sharedCpu
+            ? (CpuHardwareDraft.view.changes ?? []).find(row => row.key === cpuKnob?.key)?.value ?? "" : directValue
+    readonly property var graphics: snapshot.graphics
+    readonly property bool graphicsRequested: graphics?.requested ?? FocusMode.hardwareEnabled
+    readonly property string graphicsStatus: {
+        if (!graphics) return "Ownership unconfirmed";
+        if (graphics.latencyOwner === "external") return "Another service owns the latency request";
+        if (graphics.verified) return "Applied at last refresh";
+        if (graphics.leased) return "Boost lease present · effects unconfirmed";
+        return graphics.requested ? "Saved · no active boost" : "Off";
+    }
     readonly property bool hardwareShown: visible && (Window.window?.visible ?? false) && FocusMode.enabled && section.currentIndex === 2
     readonly property string currentSetting: governor.path && governor.observed ? governor.observed : (device?.current ?? "")
     readonly property var selector: inspection.identity?.application_selector
@@ -71,7 +124,9 @@ ColumnLayout {
     readonly property bool usable: FocusMode.fresh && FocusMode.enabled && !FocusMode.busy && !worker.running
     property string script: Quickshell.shellPath("scripts/performance-panel.py")
     function submit(action, fields = {}) {
-        if (worker.submit(Object.assign({action:action}, fields))) { message = ""; failed = false; }
+        const request = Object.assign({action:action}, fields);
+        if (["pin", "pin-app", "follow"].includes(action)) appPriority.change(request);
+        else if (worker.submit(request)) { message = ""; failed = false; }
     }
     function matchesTarget(w, target) {
         if (!w || !target || w.pid !== target.pid || w.app !== target.app ||
@@ -79,8 +134,23 @@ ColumnLayout {
         if (target.instance) return w.instance === target.instance;
         return w.slot === target.slot && String(w.first) === String(target.first) && String(w.epoch) === String(target.epoch);
     }
+    function acceptPriority(data) {
+        priority = data;
+        const selected = data.target ? (data.windows ?? []).find(row => matchesTarget(row.window, data.target))
+                : (data.windows ?? []).find(row => row.focused);
+        if (data.target || supported || !window) {
+            const next = selected?.key ?? "";
+            if (selection !== next) { selection = next; inspection = {}; if (detailsOpen) inspectSelection(); }
+        }
+    }
     function refresh() {
         if (FocusMode.enabled || FocusMode.needsRestore || reviewingRules) worker.submit({action:"snapshot"});
+    }
+    function selectDraftDevice() {
+        const changes = CpuHardwareDraft.view.changes ?? [];
+        if (deviceId || changes.length !== 1) return;
+        const row = devices.find(d => CpuHardwareDraft.view.devices?.[d.id]?.key === changes[0].key);
+        if (row) deviceId = row.id;
     }
     function inspectSelection() {
         inspection = {};
@@ -88,7 +158,7 @@ ColumnLayout {
     }
     function choose(row) {
         if (!row) return;
-        if (supported && row.window.slot && !matchesTarget(row.window, snapshot.target)) {
+        if (supported && row.window.slot && !matchesTarget(row.window, priority.target)) {
             submit(row.window.instance && FocusMode.state.app_target_version === 1 ? "pin-app" : "pin", {window:row.window});
         } else {
             selection = row.key;
@@ -117,7 +187,10 @@ ColumnLayout {
         onLoadFailed: observed = ""
         onLoaded: {
             const value = text().trim();
-            if (value !== (observed || root.device?.current)) root.requestedValue = "";
+            if (value !== (observed || root.device?.current)) {
+                if (root.sharedCpu) CpuHardwareDraft.refresh();
+                else root.directValue = "";
+            }
             observed = value;
         }
     }
@@ -130,10 +203,30 @@ ColumnLayout {
     }
     Component.onCompleted: refresh()
     Connections {
+        target: CpuHardwareDraft
+        function onViewChanged() { if (root.hardwareShown) root.selectDraftDevice(); }
+        function onHardwareChanged() { if (root.hardwareShown) root.refresh(); }
+    }
+    AppPriorityReader {
+        id: appPriority
+        watching: root.priorityShown
+        script: root.script
+        onObserved: (data, request) => {
+            root.acceptPriority(data);
+            if (request && data.targetState !== "unavailable" &&
+                (request.action === "follow" ? data.target !== null : !root.matchesTarget(request.window, data.target)))
+                appPriority.message = "The current selection differs from the submitted request.";
+        }
+    }
+    Connections {
         target: FocusMode
+        function onBusyChanged() {
+            if (!FocusMode.busy && FocusMode.enabled) root.refresh();
+        }
         function onEnabledChanged() {
             if (FocusMode.enabled) root.refresh();
-            else { root.snapshot = {}; root.inspection = {}; root.selection = ""; root.installedSelection = null; }
+            else { root.snapshot = {}; root.priority = {}; appPriority.message = "";
+                root.inspection = {}; root.selection = ""; root.installedSelection = null; }
         }
     }
     PanelCommand {
@@ -143,19 +236,23 @@ ColumnLayout {
             if (error) { root.message = error; root.failed = true; return; }
             if (!FocusMode.enabled && !FocusMode.needsRestore && !root.reviewingRules) return;
             if (req.action === "snapshot") {
+                const old = root.device;
                 root.snapshot = data;
-                root.requestedValue = "";
+                if (!root.device || old?.current !== root.device.current || old?.dpm !== root.device.dpm) root.directValue = "";
+                if (root.hardwareShown) root.selectDraftDevice();
                 if (root.installedSelection) root.editRule(root.matchingRule(root.installedSelection.selector));
                 else if (root.ruleId && !root.rule) root.editRule(null);
-                root.inspection = {};
-                if (data.target) root.selection = root.pinnedRow?.key ?? "";
-                else if (root.supported || !root.window) root.selection = root.windows.find(w => w.focused)?.key ?? "";
-                if (section.currentIndex === 0) root.inspectSelection();
+                if (!root.priorityShown) root.acceptPriority(data);
+                else {
+                    appPriority.refresh();
+                    if (root.detailsOpen && root.window) Qt.callLater(root.inspectSelection);
+                }
             } else if (req.action === "inspect-installed") {
                 root.installedSelection = {selector:data.selector, manifest:req.manifest};
                 root.editRule(root.matchingRule(data.selector));
             } else if (req.action === "inspect") {
-                if (JSON.stringify(req.window) === JSON.stringify(root.window)) root.inspection = data;
+                if (root.matchesTarget(root.window, req.window)) root.inspection = data;
+                else if (root.priorityShown && root.detailsOpen && root.window) Qt.callLater(root.inspectSelection);
                 if (!root.ruleId) root.editRule(null);
             } else {
                 root.message = data.message ?? "";
@@ -216,8 +313,8 @@ ColumnLayout {
             objectName: "performanceTarget"
             font.pixelSize: 18
             font.weight: Font.DemiBold
-            text: !root.targetKnown ? "Reading selection…" : root.targetWindow
-                ? "Selected window · " + root.targetWindow.app : "Following keyboard focus"
+            text: root.priority.targetState === "unavailable" ? "Selection unavailable" : !root.targetKnown ? "Reading selection…" : root.targetWindow
+                ? (root.targetWindow.instance ? "Selected app · " : "Selected window · ") + root.targetWindow.app : "Following keyboard focus"
         }
         Reading {
             objectName: "performancePriority"
@@ -228,37 +325,40 @@ ColumnLayout {
         Info {
             color: Appearance.m3colors.m3onSurfaceVariant
             visible: root.targetKnown && root.supported
-            text: root.targetLost ? "Open the app, then refresh the list and select its current window."
-                : root.targetWindow ? "Priority stays with this running selection when you switch windows."
-                : "Choose a running window to keep CPU priority there when focus moves."
+            text: root.selectionHint
         }
         PolicyPicker {
             id: windowPicker; alphabetical: true
-            title: root.supported ? "Choose a window for CPU priority" : "Inspect a running app"
+            title: root.appPins ? "Choose an app for CPU priority" : root.supported ? "Choose a window for CPU priority" : "Inspect a running app"
             objectName: "performanceWindow"
             model: root.windows
             textRole: "label"
             currentIndex: root.windows.findIndex(w => w.key === (root.supported ? root.pinnedRow?.key : root.selection))
-            displayText: !root.supported ? "Inspect a running app…" : root.targetWindow ? "Change selected window…" : "Choose a running window…"
-            enabled: root.usable && count > 0
+            displayText: !root.supported ? "Inspect a running app…" : root.appPins
+                ? (root.targetWindow ? "Change selected app…" : "Choose a running app…")
+                : (root.targetWindow ? "Change selected window…" : "Choose a running window…")
+            enabled: FocusMode.fresh && !FocusMode.busy && !appPriority.pending && count > 0
             onActivated: i => root.choose(root.windows[i])
+            onChoiceUnavailable: { appPriority.message = "That entry changed. Choose a current running app."; appPriority.refresh(); }
         }
         Info {
             visible: !root.supported || (!root.windows.length && !worker.running)
             color: Appearance.m3colors.m3onSurfaceVariant
             text: !root.supported ? "This CryoD version supports keyboard focus only."
-                                  : "No running windows are available. Refresh to check again."
+                : root.priority.windowState === "current" ? "CryoD reports no running windows. Start the app to select it."
+                : root.priority.windowState === "disabled" ? "Window reporting is off in the CryoD session settings."
+                : "Waiting for a current window list from CryoD."
         }
         Flow {
             Layout.fillWidth: true
             spacing: 6
             SettingsButton {
                 text: "Follow keyboard focus"
-                visible: !!root.snapshot.target
-                enabled: root.usable
+                visible: !!root.targetWindow
+                enabled: FocusMode.fresh && !FocusMode.busy && !appPriority.pending
                 onClicked: root.submit("follow")
             }
-            SettingsButton { text: "Refresh"; enabled: !worker.running; onClicked: root.refresh() }
+            SettingsButton { text: "Refresh"; onClicked: { appPriority.refresh(); root.refresh(); } }
             SettingsButton {
                 objectName: "performanceDetails"
                 text: root.detailsOpen ? "Hide details" : "App details"
@@ -271,23 +371,25 @@ ColumnLayout {
             }
         }
         Reading {
+            objectName: "graphicsOverview"
             label: "System GPU / latency boost"
-            value: !root.targetKnown ? "Reading…" : !FocusMode.hardwareLeased
-                ? (FocusMode.hardwareEnabled ? "Requested" : "Off")
-                : root.snapshot.latencyUnit === "active" && root.snapshot.gpuMode === "high"
-                    ? "Applied at last refresh" : "Requested · unconfirmed"
+            value: root.snapshot.graphics === undefined && worker.running ? "Reading…" : root.graphicsStatus
         }
-        Reading { visible: root.detailsOpen && FocusMode.active; label: "Priority owner"; value: "PID " + (FocusMode.state.pid ?? "") }
+        Info {
+            visible: !!appPriority.message || (root.priority.errors?.length ?? 0) > 0
+            text: [appPriority.message, ...(root.priority.errors ?? [])].filter(Boolean).join("\n")
+            color: Appearance.m3colors.m3error
+        }
         Info {
             visible: root.detailsOpen && FocusMode.state.leased === true
             text: FocusMode.state.scope ?? ""
             color: Appearance.m3colors.m3onSurfaceVariant
         }
         Reading {
-            visible: root.detailsOpen && FocusMode.state.leased === true
-            label: "CPU weight / utilization floor"
-            value: root.snapshot.cpu?.scope && root.snapshot.cpu.scope === FocusMode.state.scope
-                ? root.snapshot.cpu.weight + " / " + root.snapshot.cpu.clamp : "Readback unavailable"
+            objectName: "performanceKernel"
+            visible: root.recipientMatched || (root.detailsOpen && FocusMode.state.leased === true)
+            label: "Kernel CPU weight / utilization floor"
+            value: root.kernelMatched ? root.priority.cpu.weight + " / " + root.priority.cpu.clamp : "Readback unavailable"
         }
         ColumnLayout {
             visible: root.detailsOpen && !!root.inspection.identity
@@ -371,15 +473,16 @@ ColumnLayout {
         visible: FocusMode.enabled && section.currentIndex === 2
         Reading {
             label: "GPU and latency boost"
-            value: FocusMode.hardwareLeased || FocusMode.hardwareEnabled ? "Requested" : "Off"
-            accent: FocusMode.hardwareLeased ? Appearance.m3colors.m3primary : Appearance.m3colors.m3onSurface
+            value: root.graphicsStatus
+            accent: root.graphics?.verified ? Appearance.m3colors.m3primary : Appearance.m3colors.m3onSurface
         }
-        Reading { visible: !!root.snapshot.gpuMode; label: "GPU clock mode"; value: root.snapshot.gpuMode ?? "" }
-        Reading { visible: !!root.snapshot.latencyUnit; label: "DMA latency service"; value: root.snapshot.latencyUnit ?? "" }
+        Reading { visible: !!root.graphics; label: "Saved boost choice"; value: root.graphicsRequested ? "On" : "Off" }
+        Reading { visible: !!root.graphics; label: "GPU clock mode"; value: root.graphics?.gpuMode ?? "" }
+        Reading { visible: !!root.graphics; label: "DMA latency service"; value: [root.graphics?.latencyActive, root.graphics?.latencyOwner].filter(Boolean).join(" · ") }
         SettingsButton {
-            text: FocusMode.hardwareEnabled ? "Disable hardware boost" : "Enable hardware boost"
-            enabled: root.usable && (FocusMode.hardwareEnabled || !Object.keys(root.snapshot.leases ?? {}).some(k => k.startsWith("gpu:")))
-            onClicked: FocusMode.setHardwareEnabled(!FocusMode.hardwareEnabled)
+            text: root.graphicsRequested ? "Disable hardware boost" : "Enable hardware boost"
+            enabled: root.usable && (root.graphicsRequested || !Object.keys(root.snapshot.leases ?? {}).some(k => k.startsWith("gpu:")))
+            onClicked: FocusMode.setHardwareEnabled(!root.graphicsRequested)
         }
 
         PolicyPicker {
@@ -389,11 +492,11 @@ ColumnLayout {
             currentIndex: root.devices.findIndex(d => d.id === root.deviceId)
             displayText: currentIndex < 0 ? "Select a CPU policy or GPU" : currentText
             enabled: root.usable
-            onActivated: i => { root.deviceId = root.devices[i].id; root.requestedValue = ""; }
+            onActivated: i => { root.deviceId = root.devices[i].id; root.directValue = ""; }
         }
         Reading {
             visible: !!root.device
-            label: root.device?.kind === "cpu" ? "Governor" : root.device?.kind === "gpu" ? "GPU profile" : "System CPU boost"
+            label: root.device?.kind === "cpu" ? "Kernel governor" : root.device?.kind === "gpu" ? "GPU profile" : "Kernel CPU boost"
             value: root.device?.names?.[root.currentSetting] ?? root.currentSetting
             accent: Appearance.m3colors.m3primary
         }
@@ -413,14 +516,19 @@ ColumnLayout {
             value: BuildQuota.statusText
         }
         PolicyPicker {
-            id: valuePicker; title: "Hardware setting"
+            id: valuePicker; title: root.sharedCpu ? "Stage CPU setting" : "Hardware setting"
             objectName: "hardwareValue"
-            model: (root.device?.choices ?? []).map(v => ({value:v,label:root.device?.names?.[v] ?? v}))
+            model: (root.sharedCpu ? root.cpuKnob?.choices ?? [] : root.device?.choices ?? []).map(v =>
+                ({key: root.deviceId + "/" + v, value:v, label:root.device?.names?.[v] ?? v}))
             textRole: "label"
             currentIndex: model.findIndex(row => row.value === root.requestedValue)
-            displayText: currentIndex < 0 ? "Choose a hardware setting" : currentText
-            enabled: root.editable && count > 0
-            onActivated: i => root.requestedValue = model[i].value
+            displayText: currentIndex < 0 ? (root.sharedCpu ? "Choose a CPU setting to stage" : "Choose a hardware setting") : currentText
+            enabled: root.editable && count > 0 && (!root.sharedCpu || (CpuHardwareDraft.verified && !CpuHardwareDraft.writing
+                && !CpuHardwareDraft.view.stageIssue && !root.cpuKnob?.leased && root.currentSetting !== "userspace"))
+            onActivated: i => {
+                if (root.sharedCpu) CpuHardwareDraft.change("stage", {key:root.cpuKnob.key, value:model[i].value});
+                else root.directValue = model[i].value;
+            }
         }
         Info {
             visible: root.device?.kind === "cpu"
@@ -443,13 +551,24 @@ ColumnLayout {
             color: Appearance.m3colors.m3onSurfaceVariant
         }
         Info {
+            visible: root.isCpu && root.snapshot.hardwarePanel === true && CpuHardwareDraft.view.available === false
+            text: "This installation applies CPU changes directly. Shared drafts are available with the updated CryoManager desktop editor."
+        }
+        Info {
             visible: root.device?.kind === "gpu" && root.snapshot.hardwarePanel
             text: FocusMode.hardwareLeased ? "Turn off the high-clock boost before changing the GPU profile."
                 : "Applying a GPU profile selects manual clock mode."
         }
+        Loader {
+            Layout.fillWidth: true
+            active: root.hardwareShown
+            visible: active && CpuHardwareDraft.view.available !== false
+            sourceComponent: CpuHardwareReview {}
+        }
         RowLayout {
             SettingsButton {
                 text: "Apply to hardware"
+                visible: !root.sharedCpu
                 enabled: root.usable && root.snapshot.hardwarePanel === true && !!root.device && valuePicker.currentIndex >= 0
                     && (root.currentSetting !== root.requestedValue || (root.device.kind === "gpu" && root.device.dpm !== "manual"))
                     && !root.snapshot.leases?.[root.deviceId] && !(root.device.kind === "gpu" && FocusMode.hardwareLeased)
@@ -457,16 +576,19 @@ ColumnLayout {
                     value:root.requestedValue})
             }
             SettingsButton {
-                text: "Restore previous"
+                text: root.sharedCpu ? "Restore this CPU control" : "Restore previous"
+                visible: !root.sharedCpu || !!root.snapshot.leases?.[root.deviceId]
                 enabled: root.usable && !!root.snapshot.leases?.[root.deviceId]
                 onClicked: root.submit("restore", {id:root.deviceId})
             }
-            SettingsButton { text: "Refresh"; enabled: !worker.running; onClicked: root.refresh() }
+            SettingsButton { text: "Refresh"; enabled: !worker.running; onClicked: { root.refresh(); CpuHardwareDraft.retryRead(); } }
         }
     }
     Info {
-        color: root.failed || FocusMode.error || root.snapshot.errors?.length ? Appearance.m3colors.m3error : Appearance.m3colors.m3primary
-        text: [FocusMode.error, root.message, ...(root.snapshot.errors ?? [])].filter(Boolean).join("\n")
+        readonly property var relevantErrors: section.currentIndex === 0 && FocusMode.enabled
+            ? (root.snapshot.errors ?? []).filter(e => e.startsWith("GPU and latency readback:")) : (root.snapshot.errors ?? [])
+        color: root.failed || FocusMode.error || relevantErrors.length ? Appearance.m3colors.m3error : Appearance.m3colors.m3primary
+        text: [FocusMode.error, root.message, ...relevantErrors].filter(Boolean).join("\n")
         visible: text.length > 0
     }
 }

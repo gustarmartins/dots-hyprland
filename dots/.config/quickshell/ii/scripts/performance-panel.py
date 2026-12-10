@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -33,12 +34,14 @@ def control(scope, command, **fields):
     return result
 
 
-def windows():
+def window_inventory():
     focus = json.loads(focus_panel.FOCUS.read_text())
-    now = time.clock_gettime(time.CLOCK_BOOTTIME)*1000
-    if (focus['uid'] != UID or not focus['fresh'] or
-            not focus['received_boottime_ms'] <= now < focus['valid_until_boottime_ms']):
-        return []
+    now = time.clock_gettime(time.CLOCK_BOOTTIME) * 1000
+    current = (focus['uid'] == UID and focus['fresh'] is True and focus.get('enabled') is not False
+               and focus['received_boottime_ms'] <= now < focus['valid_until_boottime_ms'])
+    if not current:
+        state = 'disabled' if focus.get('enabled') is False else 'stale'
+        return dict(windows=[], windowState=state, validForMs=0, windowGeneration=focus.get('daemon_generation'))
     rows = {}
     for w in focus['windows']:
         if w['uid'] != UID or not w['app_id']:
@@ -54,15 +57,23 @@ def windows():
         else:
             key = json.dumps(identity, sort_keys=True)
         if key not in rows:
-            rows[key] = dict(key=key, window=identity, focused=False, count=0, workspace=w['workspace'])
+            rows[key] = dict(key=key, window=identity, focused=False, visible=False, count=0, workspace=w['workspace'],
+                             workspaceKnown=w.get('workspace_known', True))
         row = rows[key]
         row['focused'] |= w['focused']
+        if w.get('visible') is True:
+            row['visible'] = True
+        elif w.get('visible') is None and row['visible'] is not True:
+            row['visible'] = None
         if w['focused']:
+            row['workspaceKnown'] = w.get('workspace_known', True)
             row['workspace'] = w['workspace']
         row['count'] += 1
     for row in rows.values():
         w = row['window']
-        location = (f"{row['count']} windows" if row['count'] > 1 else f"workspace {row['workspace']}")
+        location = f"workspace {row['workspace']}" if row['workspaceKnown'] else "workspace unavailable"
+        if row['count'] > 1:
+            location = f"{row['count']} windows"
         row['label'] = f"{w['app']} · {location}"
     labels = [row['label'] for row in rows.values()]
     for row in rows.values():
@@ -70,19 +81,76 @@ def windows():
             row['label'] += f" · PID {row['window']['pid']}"
             if not row['window'].get('instance'):
                 row['label'] += f" · {row['window']['slot']}"
-    return sorted(rows.values(), key=lambda r: (r['window']['app'].casefold(), r['window']['pid'], r['window']['slot']))
+    ordered = sorted(rows.values(), key=lambda r: (r['window']['app'].casefold(), r['window']['pid'], r['window']['slot']))
+    return dict(windows=ordered, windowState='current', validForMs=max(1, int(focus['valid_until_boottime_ms'] - now)),
+                windowGeneration=focus['daemon_generation'])
 
 
-def check_window(w):
+def windows(*, require_fresh=False):
+    inventory = window_inventory()
+    if require_fresh and inventory['windowState'] != 'current':
+        raise ValueError('Waiting for a current window list from CryoD. Refresh in a moment.')
+    return inventory['windows']
+
+
+def target_matches(window, target):
+    if not all(str(window.get(key)) == str(target.get(key)) for key in ('pid', 'birth', 'generation', 'app')):
+        return False
+    if target.get('instance'):
+        return window.get('instance') == target['instance']
+    return all(key in target and str(window.get(key)) == str(target[key]) for key in ('slot', 'first', 'epoch'))
+
+
+def process_lifetime(target):
+    try:
+        proc = Path('/proc') / str(int(target['pid']))
+        if proc.stat().st_uid != UID:
+            return 'ended'
+        fields = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+        return 'running' if fields[19] == str(target['birth']) and fields[0] not in ('Z', 'X') else 'ended'
+    except (FileNotFoundError, ProcessLookupError):
+        return 'ended'
+    except (OSError, KeyError, ValueError, IndexError):
+        return 'unknown'
+
+
+def target_state(target, inventory):
+    if target is None:
+        return 'follow'
+    if inventory['windowState'] != 'current':
+        return 'waiting-inventory'
+    if inventory['windowGeneration'] != target['generation']:
+        return 'previous-daemon'
+    rows = [row['window'] for row in inventory['windows']]
+    if any(target_matches(w, target) for w in rows):
+        return 'matched'
+    lifetime = process_lifetime(target)
+    if lifetime == 'ended':
+        return 'ended'
+    if lifetime == 'unknown':
+        return 'unverified'
+    if any(w['pid'] == target['pid'] and w['birth'] == str(target['birth']) for w in rows):
+        return 'changed'
+    return 'waiting-window'
+
+
+def check_window(w, *, executable=True):
     def matches(current):
         if w.get('instance'):
             return all(current.get(key) == w[key] for key in ('pid','birth','generation','app','instance'))
         return current == w
-    if not any(matches(row['window']) for row in windows()):
-        raise ValueError('Selected app exited or the focus feed expired')
+    current = [row['window'] for row in windows(require_fresh=True)]
+    if not any(matches(row) for row in current):
+        if any(all(row.get(k) == w[k] for k in ('pid','birth','app')) for row in current):
+            raise ValueError(f"The window list changed. Select {w['app']} from the updated list.")
+        if process_lifetime(w) == 'ended':
+            raise ValueError(f"The selected run of {w['app']} (PID {w['pid']}) ended. Choose the new run after relaunch.")
+        raise ValueError(f"CryoD has no current window for {w['app']} (PID {w['pid']}). Open its window and choose it again.")
     proc = Path('/proc')/str(w['pid'])
     if proc.stat().st_uid != UID or proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[19] != w['birth']:
         raise ValueError('Selected process changed')
+    if not executable:
+        return
     exe = (proc/'exe').stat()
     return exe.st_dev, exe.st_ino, (proc/'cgroup').read_bytes()
 
@@ -127,8 +195,16 @@ def cpu_readback():
         if (stat.st_dev,stat.st_ino) != (lease['device'], lease['inode']):
             return {}
         group = Path('/proc/self/fd')/str(fd)
-        return dict(scope=str(path), weight=focus_panel.read(group/'cpu.weight'),
-                    clamp=focus_panel.read(group/'cpu.uclamp.min'))
+        pid = state['pid']
+        membership = Path('/proc')/str(pid)/'cgroup'
+        expected = '0::/' + str(path.relative_to('/sys/fs/cgroup'))
+        if expected not in membership.read_text().splitlines():
+            return {}
+        values = dict(scope=str(path), pid=pid, generation=state['daemon_generation'], weight=focus_panel.read(group/'cpu.weight'),
+                      clamp=focus_panel.read(group/'cpu.uclamp.min'))
+        return values if expected in membership.read_text().splitlines() else {}
+    except (FileNotFoundError, ProcessLookupError):
+        return {}
     finally:
         os.close(fd)
 
@@ -151,33 +227,84 @@ def hardware_panel_available():
     return False
 
 
-def snapshot():
-    result = dict(errors=[], windows=[], devices=[], leases=focus_panel.leases(ROOT, UID), target=None, hardwarePanel=hardware_panel_available())
+def graphics_readback():
+    helper = str(Path.home()/'.local/bin/focus-mode.sh')
+    response = subprocess.run([helper, 'panel', json.dumps(dict(action='graphics-profile',args=[]))],
+                              text=True, capture_output=True, timeout=10)
+    if response.returncode:
+        raise ValueError(response.stderr.strip() or 'Graphics owner did not reply')
+    data = json.loads(response.stdout)
+    if data.get('scope') != 'performance-graphics' or type(data['saved']['hardware']) is not bool:
+        raise ValueError('Graphics owner returned an invalid saved preference')
+    effects = data['graphics']
+    verified = data['observed'].get('hardware') is True
+    return dict(requested=data['saved']['hardware'], verified=verified, leased=effects['leased'],
+                gpuMode=effects['gpuMode'], latencyOwner=effects['latencyOwner'], latencyActive=effects['latencyActive'])
+
+
+def cpu_draft(request):
+    data_dir = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')
+    jar = data_dir/'cryomanager-desktop/cryomanager.jar'
+    if not jar.is_file():
+        return dict(available=False)
+    java = '/usr/lib/jvm/java-17-openjdk/bin/java'
+    if not os.access(java, os.X_OK):
+        java = shutil.which('java')
+    if not java:
+        raise ValueError('Java is unavailable for the installed CryoManager CPU editor.')
+    entry = 'com.mekki.cryomgr.desktop.app.CpuHardwareCommand'
+    args = [java, '-Djava.awt.headless=true', '-XX:+UseSerialGC', '-Xms8m', '-cp', str(jar), entry]
+    packet = {k:v for k,v in request.items() if k != 'action'}
+    result = subprocess.run(args, input=json.dumps(packet), text=True, capture_output=True,
+                            timeout=16 if packet['command'] == 'read' else 55)
+    if result.returncode and f'ClassNotFoundException: {entry}' in result.stderr:
+        return dict(available=False)
+    if not result.stdout.strip():
+        raise ValueError(result.stderr.strip() or 'CryoManager returned no CPU draft readback.')
+    view = json.loads(result.stdout)
+    if result.returncode or view.get('error'):
+        raise ValueError(view.get('error') or 'CryoManager could not confirm the CPU draft request.')
+    if view.get('version') != 1 or not isinstance(view.get('review'), dict):
+        raise ValueError('Unsupported CryoManager CPU draft readback.')
+    return dict(view, available=True)
+
+
+def priority_snapshot():
+    result = dict(errors=[], windows=[], windowState='unavailable', validForMs=0, target=None, targetState='unavailable', cpu={})
     try:
-        result['windows'] = windows()
-    except (OSError, ValueError, KeyError) as e:
-        result['errors'].append('Window list: ' + str(e))
+        result.update(window_inventory())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result['errors'].append('Could not read the CryoD window list: ' + str(error))
+    try:
+        try:
+            target = json.loads((ROOT/f'target-{UID}.json').read_text())
+            if not isinstance(target, dict) or not {'pid','birth','generation','app'}.issubset(target):
+                raise ValueError('Incomplete target record')
+        except FileNotFoundError:
+            target = None
+        result['targetState'] = target_state(target, result)
+        result['target'] = target
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        result['errors'].append('Could not read the CPU priority selection: ' + str(error))
+    try:
+        result['cpu'] = cpu_readback()
+    except (OSError, ValueError, KeyError) as error:
+        result['errors'].append('Could not verify kernel CPU settings: ' + str(error))
+    return result
+
+
+def snapshot():
+    result = priority_snapshot()
+    result.update(devices=[], leases=focus_panel.leases(ROOT, UID), hardwarePanel=hardware_panel_available())
     try:
         result['devices'] = [dict(row, governorPath=str(path/'scaling_governor')) if row['kind'] == 'cpu' else row
                              for path, row in focus_panel.hardware()]
     except (OSError, ValueError) as e:
         result['errors'].append('Hardware: ' + str(e))
     try:
-        result['cpu'] = cpu_readback()
-    except (OSError, ValueError, KeyError) as e:
-        result['errors'].append('CPU readback: ' + str(e))
-    lease = ROOT/f'hardware-{UID}.json'
-    if lease.exists():
-        owned = json.loads(lease.read_text())
-        gpu = next((r for r in result['devices'] if r['kind'] == 'gpu'
-                    and r['id'].endswith(f':{owned["dev"]}:{owned["ino"]}')), {})
-        unit = subprocess.run(['/usr/bin/systemctl','is-active','cryod-focus-hardware.service'],
-                              text=True, capture_output=True, timeout=3)
-        result['gpuMode'] = gpu.get('dpm', 'unknown')
-        result['latencyUnit'] = unit.stdout.strip() or 'unconfirmed'
-    path = ROOT/f'target-{UID}.json'
-    if path.exists():
-        result['target'] = json.loads(path.read_text())
+        result['graphics'] = graphics_readback()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+        result['errors'].append('GPU and latency readback: ' + str(e))
     try:
         d = control('heavy-policy', 'snapshot')
         result.update(rules=d['saved']['rules'], revision=d['saved_revision'],
@@ -261,6 +388,10 @@ def main(a):
     action = a['action']
     if action == 'snapshot':
         return snapshot()
+    if action == 'priority':
+        return priority_snapshot()
+    if action == 'cpu-draft':
+        return cpu_draft(a)
     if action == 'inspect-installed':
         return dict(selector=installed_selector(a['manifest']))
     if action == 'inspect':
@@ -270,7 +401,7 @@ def main(a):
     if action not in ('pin','pin-app','follow','restore','hardware'):
         raise ValueError('Unknown action')
     if action in ('pin', 'pin-app'):
-        check_window(a['window'])
+        check_window(a['window'], executable=False)
     p = subprocess.run([str(Path.home()/'.local/bin/focus-mode.sh'),'panel',json.dumps(a)],
                        text=True, capture_output=True, timeout=8)
     if p.returncode:

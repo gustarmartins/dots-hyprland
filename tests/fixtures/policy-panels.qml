@@ -87,6 +87,10 @@ ShellRoot {
             case 1: ok = fixture.click(fixture.named("performanceMaster")); break;
             case 2:
                 if (!FocusMode.enabled) break;
+                if (fixture.targetStep < 1 && fixture.named("graphicsOverview")?.value !== "Another service owns the latency request") {
+                    if (fixture.ticks % 10 === 0) console.log("Graphics readback", fixture.named("graphicsOverview")?.value, fixture.named("performanceTarget")?.text, fixture.page);
+                    break;
+                }
                 if (fixture.legacy || fixture.targetStep === 7) {
                     ok = fixture.click(fixture.named("performanceWindow")); break;
                 }
@@ -95,16 +99,16 @@ ShellRoot {
                 else if (fixture.targetStep === 2 && fixture.named("performancePriority")?.value === "Active for game") {
                     fixture.page = ""; fixture.targetStep++;
                 } else if (fixture.targetStep === 3 && fixture.click(performance)) fixture.targetStep++;
-                else if (fixture.targetStep === 4 && fixture.named("performanceTarget")?.text === "Selected window · game") {
+                else if (fixture.targetStep === 4 && fixture.named("performanceTarget")?.text === ((FocusMode.state.app_target_version === 1 ? "Selected app · " : "Selected window · ") + "game")) {
                     console.log("VERIFY_EXITED_PIN"); fixture.targetStep++;
-                } else if (fixture.targetStep === 5 && fixture.named("performancePriority")?.value === "Inactive · selected window unavailable"
+                } else if (fixture.targetStep === 5 && fixture.named("performancePriority")?.value === "Inactive · selected run ended"
                         && fixture.click(fixture.button("Follow keyboard focus"))) fixture.targetStep++;
                 else if (fixture.targetStep === 6 && fixture.named("performanceTarget")?.text === "Following keyboard focus") fixture.targetStep++;
                 break;
             case 3: ok = fixture.option("Editor · PID 22"); break;
             case 4:
                 if (fixture.legacy) ok = fixture.button("Classify registered app")?.enabled;
-                else ok = fixture.named("performanceTarget")?.text === "Selected window · editor" && fixture.click(fixture.named("performanceDetails"));
+                else ok = fixture.named("performanceTarget")?.text === ((FocusMode.state.app_target_version === 1 ? "Selected app · " : "Selected window · ") + "editor") && fixture.click(fixture.named("performanceDetails"));
                 break;
             case 5: ok = fixture.button("Classify registered app")?.enabled; break;
             case 6: ok = fixture.click(fixture.button("Classify registered app")); break;

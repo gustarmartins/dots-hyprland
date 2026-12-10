@@ -34,6 +34,20 @@ class PanelTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.uid = os.getuid()
 
+    def test_graphics_uses_the_authenticated_owner_for_saved_and_effective_state(self):
+        effects = dict(leased=True, gpuMode='high', latencyOwner='external', latencyActive='active')
+        data = dict(scope='performance-graphics', saved=dict(hardware=True), observed=dict(hardware=False), graphics=effects)
+        result = subprocess.CompletedProcess([], 0, json.dumps(data), '')
+        with patch.object(subprocess, 'run', return_value=result) as read:
+            state = performance.graphics_readback()
+        self.assertTrue(state['requested'])
+        self.assertFalse(state['verified'])
+        self.assertEqual(state['latencyOwner'], 'external')
+        self.assertEqual(json.loads(read.call_args.args[0][-1]), dict(action='graphics-profile', args=[]))
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'owner busy')):
+            with self.assertRaisesRegex(ValueError, 'owner busy'):
+                performance.graphics_readback()
+
     def test_hardware_apply_restore_and_independent_changes(self):
         cpu, drm = self.root/'cpu',self.root/'drm'
         policy, gpu = cpu/'policy0',drm/'card1/device'
@@ -126,6 +140,32 @@ class PanelTest(unittest.TestCase):
         for field, value in [('generation',89),('slot',3),('birth','1'),('epoch','6'),('first','9')]:
             with self.assertRaises(ValueError):
                 hw.apply(self.root,self.uid,dict(action='pin',window=dict(w,**{field:value})),state)
+        # A picker can stay open across roster resyncs. Only a verified app
+        # instance survives that renumbering; a different executable cannot.
+        state = lambda: dict(window_target_version=1, app_target_version=1, enabled=True, daemon_generation=88)
+        focus['windows'][0]['instance'] = '1:2:3:4'
+        feed.write_text(json.dumps(focus))
+        app = performance.windows()[0]['window']
+        focus.update(epoch=9)
+        focus['windows'][0].update(first_sequence=3540, window_slot=14)
+        feed.write_text(json.dumps(focus))
+        performance.check_window(app, executable=False)
+        hw.apply(self.root,self.uid,dict(action='pin-app',window=app),state)
+        saved = json.loads(target.read_bytes())
+        self.assertEqual(saved['instance'], app['instance'])
+        self.assertNotIn('slot', saved)
+        focus['windows'][0]['instance'] = '1:5:3:4'
+        feed.write_text(json.dumps(focus))
+        with self.assertRaisesRegex(ValueError, 'window list changed'):
+            performance.check_window(app)
+        with self.assertRaises(ValueError):
+            hw.apply(self.root,self.uid,dict(action='pin-app',window=app),state)
+        self.assertEqual(saved, json.loads(target.read_bytes()))
+        focus['fresh'] = False
+        feed.write_text(json.dumps(focus))
+        with self.assertRaisesRegex(ValueError, 'Waiting for a current window list'):
+            performance.check_window(app, executable=False)
+        focus['fresh'] = True
         focus['windows'] = []
         feed.write_text(json.dumps(focus))
         with self.assertRaises(ValueError):
@@ -134,6 +174,58 @@ class PanelTest(unittest.TestCase):
             hw.apply(self.root,self.uid,dict(action='pin',window=w),state)
         hw.apply(self.root,self.uid,dict(action='follow'),state)
         self.assertFalse(target.exists())
+
+    def test_priority_readback_distinguishes_closed_withdrawn_and_unavailable(self):
+        child = subprocess.Popen(['/usr/bin/sleep', '30'])
+        def retire():
+            if child.poll() is None:
+                child.terminate()
+                child.wait(3)
+        self.addCleanup(retire)
+        birth = (Path('/proc')/str(child.pid)/'stat').read_text().rsplit(')', 1)[1].split()[19]
+        uid = os.getuid()
+        now = int(time.clock_gettime(time.CLOCK_BOOTTIME)*1000)
+        feed = self.root/'focus.json'
+        record = dict(uid=uid, enabled=True, fresh=True, daemon_generation=18, epoch=5, received_boottime_ms=now,
+                      valid_until_boottime_ms=now+15000, windows=[])
+        self.enterContext(patch.object(hw, 'FOCUS', feed))
+        self.enterContext(patch.object(performance, 'ROOT', self.root))
+        self.enterContext(patch.object(performance, 'cpu_readback', return_value={}))
+        self.enterContext(patch.object(performance, 'graphics_readback', side_effect=AssertionError('Unrelated snapshot')))
+        target = self.root/f'target-{uid}.json'
+        pin = dict(pid=child.pid, app='osu!', birth=int(birth), generation=18, instance='fixture')
+        def read():
+            feed.write_text(json.dumps(record))
+            return performance.main(dict(action='priority'))
+        self.assertEqual(read()['targetState'], 'follow')
+        target.write_text(json.dumps(pin))
+        self.assertEqual(read()['targetState'], 'waiting-window')
+        entry = dict(pid=child.pid, uid=uid, app_id='osu!', start_ticks=int(birth), window_slot=1, first_sequence=3,
+                     instance='fixture', focused=False, visible=False, workspace=1, workspace_known=True)
+        record['windows'] = [entry, dict(entry, window_slot=2, first_sequence=8, visible=True)]
+        current = read()
+        self.assertEqual(current['targetState'], 'matched')
+        self.assertEqual(len(current['windows']), 1)
+        self.assertTrue(current['windows'][0]['visible'])
+        self.assertEqual(current['windows'][0]['count'], 2)
+        record['windows'] = [dict(entry, instance='other')]
+        self.assertEqual(read()['targetState'], 'changed')
+        record['windows'] = []
+        record['fresh'] = False
+        self.assertEqual(read()['windowState'], 'stale')
+        self.assertEqual(read()['targetState'], 'waiting-inventory')
+        record['fresh'] = True
+        record['daemon_generation'] = 19
+        self.assertEqual(read()['targetState'], 'previous-daemon')
+        record['daemon_generation'] = 18
+        child.terminate();child.wait(3)
+        self.assertEqual(read()['targetState'], 'ended')
+        feed.unlink()
+        unavailable = performance.main(dict(action='priority'))
+        self.assertEqual(unavailable['windowState'], 'unavailable')
+        self.assertTrue(unavailable['errors'])
+        target.write_text('{')
+        self.assertEqual(read()['targetState'], 'unavailable')
 
     def test_classification_native_storage(self):
         binary = os.environ.get('CRYOD_HEAVY_STORE_FIXTURE')
