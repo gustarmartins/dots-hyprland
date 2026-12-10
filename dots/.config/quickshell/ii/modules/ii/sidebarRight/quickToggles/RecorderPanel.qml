@@ -44,9 +44,7 @@ Item {
                 Layout.fillWidth: true
             }
             StyledText {
-                text: ScreenRecorder.busy ? "Applying…"
-                    : ScreenRecorder.recording ? ("REC · " + ScreenRecorder.formatElapsed(ScreenRecorder.elapsedSeconds))
-                    : (ScreenRecorder.hasGsr ? "KMS Zero-copy" : "wf-recorder")
+                text: ScreenRecorder.phase === "recording" ? "REC · " + ScreenRecorder.formatElapsed(ScreenRecorder.elapsedSeconds) : ""
                 color: ScreenRecorder.recording ? Appearance.m3colors.m3error : Appearance.m3colors.m3onSurfaceVariant
                 font.pixelSize: 11
                 font.weight: ScreenRecorder.recording ? Font.DemiBold : Font.Normal
@@ -56,13 +54,13 @@ Item {
                 implicitHeight: 30
                 implicitWidth: btnLabel.implicitWidth + 20
                 buttonRadius: 12
-                enabled: ScreenRecorder.ready && !ScreenRecorder.busy
+                enabled: ScreenRecorder.ready && !ScreenRecorder.busy && ScreenRecorder.phase !== "stopping" && ScreenRecorder.phase !== "starting"
                 colBackground: ScreenRecorder.recording ? Appearance.m3colors.m3errorContainer : Appearance.m3colors.m3primaryContainer
-                onClicked: ScreenRecorder.recording ? ScreenRecorder.stop() : ScreenRecorder.toggleFullscreen()
+                onClicked: ScreenRecorder.active ? ScreenRecorder.stop() : ScreenRecorder.toggleFullscreen()
                 contentItem: StyledText {
                     id: btnLabel
                     anchors.centerIn: parent
-                    text: ScreenRecorder.recording ? "Stop" : "Record"
+                    text: ScreenRecorder.active ? ScreenRecorder.actionLabel : "Record screen"
                     font.pixelSize: 12
                     font.weight: Font.Medium
                     color: ScreenRecorder.recording ? Appearance.m3colors.m3onErrorContainer : Appearance.m3colors.m3onPrimaryContainer
@@ -121,6 +119,7 @@ Item {
             }
             StyledComboBox {
                 objectName: "recorderQualityPicker"
+                visible: ScreenRecorder.backend !== "gsr" || ScreenRecorder.bitrateMode !== "cbr"
                 Layout.fillWidth: true
                 enabled: ScreenRecorder.ready && !ScreenRecorder.busy
                 model: ScreenRecorder.qualityModes
@@ -129,6 +128,40 @@ Item {
                 currentIndex: Math.max(0, ScreenRecorder.qualityModes.findIndex(m => m.value === ScreenRecorder.quality))
                 onActivated: index => ScreenRecorder.setFlag("--quality", ScreenRecorder.qualityModes[index].value)
                 Accessible.name: "Video quality"
+            }
+        }
+
+        RowLayout {
+            visible: ScreenRecorder.backend === "gsr" && ScreenRecorder.bitrateMode === "cbr"
+            Layout.fillWidth: true
+            spacing: 10
+            StyledText { text: "Bitrate"; Layout.preferredWidth: 74; font.pixelSize: 12 }
+            MaterialTextField {
+                id: bitrateInput
+                objectName: "recorderVideoBitrate"
+                Layout.fillWidth: true
+                implicitHeight: 36
+                text: String(ScreenRecorder.videoBitrateKbps)
+                validator: IntValidator { bottom: 1; top: 2147483647; locale: "C" }
+                inputMethodHints: Qt.ImhDigitsOnly
+                Accessible.name: "Video bitrate in kbit/s"
+                function apply() {
+                    if (acceptableInput && /^\d+$/.test(text))
+                        ScreenRecorder.setFlag("--video-bitrate-kbps", Number(text));
+                }
+                onAccepted: apply()
+            }
+            StyledText { text: "kbit/s"; font.pixelSize: 12 }
+            RippleButton {
+                objectName: "recorderApplyBitrate"
+                implicitHeight: 30
+                implicitWidth: 56
+                buttonRadius: 12
+                enabled: !ScreenRecorder.busy && bitrateInput.acceptableInput && /^\d+$/.test(bitrateInput.text)
+                    && Number(bitrateInput.text) !== ScreenRecorder.videoBitrateKbps
+                Accessible.name: "Set video bitrate"
+                onClicked: bitrateInput.apply()
+                contentItem: StyledText { text: "Set"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
             }
         }
 
@@ -282,20 +315,21 @@ Item {
             Layout.fillWidth: true
             font.pixelSize: 12
             wrapMode: Text.WordWrap
-            color: ScreenRecorder.error ? Appearance.m3colors.m3error : Appearance.m3colors.m3onSurfaceVariant
-            text: ScreenRecorder.error || (!ScreenRecorder.ready ? "Detecting hardware encoders…"
-                : ScreenRecorder.recording
-                    ? ("Recording (" + ScreenRecorder.formatElapsed(ScreenRecorder.elapsedSeconds) + ") · "
-                        + (ScreenRecorder.activeOutput ? ScreenRecorder.activeOutput.split("/").pop() : ScreenRecorder.activeBackend))
-                    : ((ScreenRecorder.hasGsr && ScreenRecorder.hasKms ? "KMS zero-copy ready" : "Wayland capture")
-                        + (ScreenRecorder.vaapiCodecs.length > 0 ? (" · VAAPI: " + ScreenRecorder.vaapiCodecs.join(", ").toUpperCase()) : "")))
+            color: ScreenRecorder.error || (!ScreenRecorder.active && ScreenRecorder.lastResult.outcome === "failed")
+                ? Appearance.m3colors.m3error : Appearance.m3colors.m3onSurfaceVariant
+            text: ScreenRecorder.error || (!ScreenRecorder.ready ? "Reading recorder state…"
+                : ScreenRecorder.phase === "selecting" ? "Drag to choose a region. Press Esc to cancel."
+                : ScreenRecorder.phase === "starting" ? "Starting the encoder…"
+                : ScreenRecorder.phase === "stopping" ? "Finishing " + ScreenRecorder.activeOutput
+                : ScreenRecorder.recording ? "Recording to " + ScreenRecorder.activeOutput
+                : ScreenRecorder.resultLabel || "Recordings save to " + ScreenRecorder.saveDir)
         }
 
         StyledText {
             Layout.fillWidth: true
             font.pixelSize: 10
             color: Appearance.m3colors.m3onSurfaceVariant
-            text: "Super+Alt+Shift+R toggles fullscreen + audio with these settings. KMS capture preserves direct scanout and minimizes game FPS impact."
+            text: "Super+Alt+Shift+R starts a fullscreen recording with audio. Press it again to stop and save."
         }
     }
 }

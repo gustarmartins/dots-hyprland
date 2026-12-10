@@ -1,53 +1,41 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 
-# Delegate to recordctl (hardware KMS gpu-screen-recorder by default, with wf-recorder fallback).
-RECORDCTL="$HOME/.local/bin/recordctl"
-
-ARGS=("$@")
-MANUAL_REGION=""
-SOUND_FLAG=0
-FULLSCREEN_FLAG=0
-
-for ((i=0; i<${#ARGS[@]}; i++)); do
-    if [[ "${ARGS[i]}" == "--region" ]]; then
-        if (( i+1 < ${#ARGS[@]} )); then
-            MANUAL_REGION="${ARGS[i+1]}"
-            ((i++))
-        else
-            notify-send "Recording cancelled" "No region specified for --region" -a 'Recorder' & disown
-            exit 1
-        fi
-    elif [[ "${ARGS[i]}" == "--sound" ]]; then
-        SOUND_FLAG=1
-    elif [[ "${ARGS[i]}" == "--fullscreen" ]]; then
-        FULLSCREEN_FLAG=1
-    fi
+controller="$HOME/.local/bin/recordctl"
+arguments=()
+geometry=false
+audio=false
+while (($#)); do
+    case "$1" in
+        --region)
+            if (($# < 2)); then
+                echo 'record.sh requires geometry after --region' >&2
+                exit 2
+            fi
+            arguments+=("--region=$2")
+            geometry=true
+            shift 2
+            ;;
+        --region=*|--fullscreen)
+            arguments+=("$1")
+            geometry=true
+            shift
+            ;;
+        --sound|--no-sound)
+            arguments+=("$1")
+            audio=true
+            shift
+            ;;
+        *)
+            arguments+=("$1")
+            shift
+            ;;
+    esac
 done
-
-if "$RECORDCTL" is-recording; then
-    exec "$RECORDCTL" stop >/dev/null
+if [[ $geometry == false ]]; then
+    arguments+=(--pick-region)
+elif [[ $audio == false ]]; then
+    # The existing silent shortcuts pass only a fullscreen or a region target.
+    arguments+=(--no-sound)
 fi
-
-CMD=("$RECORDCTL" start)
-if [[ $FULLSCREEN_FLAG -eq 1 ]]; then
-    CMD+=(--fullscreen)
-else
-    if [[ -n "$MANUAL_REGION" ]]; then
-        region="$MANUAL_REGION"
-    else
-        if ! region="$(slurp 2>&1)"; then
-            notify-send "Recording cancelled" "Selection was cancelled" -a 'Recorder' & disown
-            exit 1
-        fi
-    fi
-    CMD+=(--region "$region")
-fi
-
-if [[ $SOUND_FLAG -eq 1 ]]; then
-    CMD+=(--sound)
-else
-    CMD+=(--no-sound)
-fi
-
-exec "${CMD[@]}" >/dev/null
+exec "$controller" toggle "${arguments[@]}"

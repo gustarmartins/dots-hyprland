@@ -56,24 +56,24 @@ StyledOverlayWidget {
                 BigRecorderButton {
                     materialSymbol: "screen_record"
                     name: "Record region"
+                    visible: !ScreenRecorder.active
                     onClicked: {
                         GlobalStates.overlayOpen = false;
-                        Quickshell.execDetached(["qs", "-p", Quickshell.shellPath(""), "ipc", "call", "region", "recordWithSound"]);
+                        ScreenRecorder.regionButton();
                     }
                 }
 
                 BigRecorderButton {
-                    materialSymbol: ScreenRecorder.recording ? "stop_circle" : "capture"
-                    name: ScreenRecorder.recording
-                        ? ("Stop recording (" + ScreenRecorder.formatElapsed(ScreenRecorder.elapsedSeconds) + ")")
-                        : "Record screen"
+                    materialSymbol: ScreenRecorder.phase === "selecting" ? "close" : ScreenRecorder.active ? "stop_circle" : "capture"
+                    name: ScreenRecorder.active ? ScreenRecorder.actionLabel : "Record screen"
+                    enabled: !ScreenRecorder.busy && ScreenRecorder.phase !== "starting" && ScreenRecorder.phase !== "stopping"
                     colBackground: ScreenRecorder.recording ? Appearance.m3colors.m3errorContainer : Appearance.colors.colLayer3
                     onClicked: {
-                        if (ScreenRecorder.recording) {
+                        if (ScreenRecorder.active) {
                             ScreenRecorder.stop();
                         } else {
                             GlobalStates.overlayOpen = false;
-                            Quickshell.execDetached([Directories.recordScriptPath, "--fullscreen", "--sound"]);
+                            ScreenRecorder.toggleFullscreen();
                         }
                     }
                 }
@@ -173,6 +173,7 @@ StyledOverlayWidget {
         id: bigButton
         required property string materialSymbol
         required property string name
+        Accessible.name: name
         implicitHeight: 62
         implicitWidth: 62
         buttonRadius: height / 2

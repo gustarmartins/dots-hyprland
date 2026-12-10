@@ -1,7 +1,9 @@
 import qs
 import qs.modules.common
 import qs.modules.common.widgets
+import qs.services
 import QtQuick
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Hyprland
@@ -58,14 +60,26 @@ Item {
             active: Config.options.bar.utilButtons.showScreenRecord
             visible: Config.options.bar.utilButtons.showScreenRecord
             sourceComponent: CircleUtilButton {
+                id: recordButton
+                objectName: "barRecorderButton"
                 Layout.alignment: Qt.AlignVCenter
-                onClicked: Quickshell.execDetached([Directories.recordScriptPath])
+                Accessible.name: ScreenRecorder.actionLabel
+                Controls.ToolTip.visible: hovered
+                Controls.ToolTip.delay: 250
+                Controls.ToolTip.text: ScreenRecorder.actionLabel + (ScreenRecorder.recording ? " · " + ScreenRecorder.formatElapsed(ScreenRecorder.elapsedSeconds)
+                    : !ScreenRecorder.active && ScreenRecorder.resultLabel ? "\n" + ScreenRecorder.resultLabel : "")
+                Component.onCompleted: ScreenRecorder.barWatchers++
+                Component.onDestruction: ScreenRecorder.barWatchers--
+                enabled: ScreenRecorder.phase !== "stopping"
+                onClicked: ScreenRecorder.regionButton()
                 MaterialSymbol {
                     horizontalAlignment: Qt.AlignHCenter
                     fill: 1
-                    text: "videocam"
+                    text: ScreenRecorder.phase === "recording" ? "stop_circle" : ScreenRecorder.phase === "selecting" ? "close"
+                        : ScreenRecorder.phase === "stopping" ? "save" : ScreenRecorder.phase === "starting" ? "hourglass_top" : "videocam"
                     iconSize: Appearance.font.pixelSize.large
-                    color: Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer2
+                    color: ScreenRecorder.active ? Appearance.m3colors.m3error
+                        : Appearance.liquidGlass.enabled ? Appearance.liquidGlass.barForegroundColor : Appearance.colors.colOnLayer2
                 }
             }
         }

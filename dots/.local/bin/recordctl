@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 CONFIG_DIR = Path(os.environ.get('RECORDCTL_CONFIG_DIR', str(Path.home() / '.config/hypr')))
 STATE_FILE = CONFIG_DIR / 'recorder.json'
@@ -22,6 +24,7 @@ SHELL_CONFIG = Path(os.environ.get('RECORDCTL_SHELL_CONFIG',
 RUNTIME_DIR = Path(os.environ.get('RECORDCTL_RUNTIME_DIR',
                                   os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')))
 SESSION_FILE = RUNTIME_DIR / 'dots-recorder.json'
+RESULT_FILE = RUNTIME_DIR / 'dots-recorder-result.json'
 POWER_SUPPLY_DIR = Path(os.environ.get('RECORDCTL_POWER_SUPPLY_DIR', '/sys/class/power_supply'))
 
 BACKENDS = ('gsr', 'wf-vaapi', 'wf-cpu')
@@ -33,6 +36,7 @@ FRAME_MODES = ('vfr', 'cfr', 'content')
 BITRATE_MODES = ('qp', 'vbr', 'cbr')
 PIXFMTS = ('yuv420', 'yuv444')
 COLOR_RANGES = ('limited', 'full')
+DEFAULT_VIDEO_KBPS = 30000
 AUDIO_MODES = ('system', 'system_mic', 'mic', 'none')
 AUDIO_CODECS = ('opus', 'aac', 'flac')
 CONTAINERS = ('mp4', 'mkv')
@@ -88,6 +92,7 @@ PRESETS = {
         'tune': 'quality',
         'frameRateMode': 'cfr',
         'bitrateMode': 'cbr',
+        'videoBitrateKbps': DEFAULT_VIDEO_KBPS,
         'lowPower': False,
         'pixfmt': 'yuv420',
         'colorRange': 'limited',
@@ -119,6 +124,7 @@ def default_settings() -> dict:
     base = dict(PRESETS[preset])
     base.update({
         'preset': preset,
+        'videoBitrateKbps': DEFAULT_VIDEO_KBPS,
         'audioMode': 'system',
         'showCursor': True,
     })
@@ -155,6 +161,9 @@ def normalize_settings(raw: dict | None) -> dict:
     for key, allowed in validators.items():
         if raw.get(key) in allowed:
             data[key] = raw[key]
+    bitrate = raw.get('videoBitrateKbps')
+    if type(bitrate) is int and 0 < bitrate <= 2147483647:
+        data['videoBitrateKbps'] = bitrate
     for bkey in ('lowPower', 'showCursor'):
         if isinstance(raw.get(bkey), bool):
             data[bkey] = raw[bkey]
@@ -192,7 +201,7 @@ def save_dir() -> Path:
             cfg = json.loads(SHELL_CONFIG.read_text(encoding='utf-8'))
             custom = cfg.get('screenRecord', {}).get('savePath')
             if isinstance(custom, str) and custom.strip():
-                return Path(os.path.expanduser(custom.strip()))
+                return Path.home() / Path(custom.strip()).expanduser()
         except (OSError, ValueError):
             pass
     return default
@@ -236,40 +245,112 @@ def detect_hardware() -> dict:
     }
 
 
-def pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
-        return False
+def runtime_json(path: Path) -> dict:
     try:
-        os.kill(pid, 0)
-        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', errors='ignore')
-        return any(name in cmdline for name in ('gpu-screen-recorder', 'wf-recorder'))
-    except OSError:
+        value = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def process_birth(pid) -> str | None:
+    if type(pid) is not int or pid <= 1:
+        return None
+    process = Path('/proc') / str(pid)
+    try:
+        fields = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+        if process.stat().st_uid == os.getuid() and fields[0] not in ('Z', 'X'):
+            return fields[19]
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def session_alive(session: dict) -> bool:
+    pid = session.get('pid')
+    birth = process_birth(pid)
+    if birth is None:
+        return False
+    if session.get('startTicks'):
+        return birth == session['startTicks'] and session.get('boot') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    # Recognize a recording that was already running when recordctl was upgraded.
+    try:
+        args = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+        binary = Path(os.fsdecode(args[0])).name
+        flag = {'gpu-screen-recorder': b'-o', 'wf-recorder': b'-f'}[binary]
+        return os.fsdecode(args[args.index(flag) + 1]) == session['output']
+    except (OSError, IndexError, KeyError, ValueError):
         return False
 
 
-def active_session() -> dict | None:
-    if SESSION_FILE.exists():
-        try:
-            sess = json.loads(SESSION_FILE.read_text(encoding='utf-8'))
-            if pid_alive(sess.get('pid')):
-                return sess
-            SESSION_FILE.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            SESSION_FILE.unlink(missing_ok=True)
+def write_session(session: dict) -> None:
+    atomic_write(SESSION_FILE, json.dumps(session) + '\n', 0o600)
 
-    # Also detect unmanaged gpu-screen-recorder / wf-recorder instances started externally.
-    for proc_name, backend in (('gpu-screen-recorder', 'gsr'), ('wf-recorder', 'wf-cpu')):
-        res = run_quiet(['pgrep', '-u', str(os.getuid()), '-x', proc_name])
-        if res.returncode == 0 and res.stdout.strip():
-            pid = int(res.stdout.strip().splitlines()[0])
-            return {
-                'pid': pid,
-                'backend': backend,
-                'output': '',
-                'startedAt': 0,
-                'mode': 'fullscreen',
-            }
-    return None
+
+def finish(outcome: str, message: str, output: str = '') -> None:
+    receipt = dict(outcome=outcome, message=message, output=output, unix=int(time.time()))
+    atomic_write(RESULT_FILE, json.dumps(receipt) + '\n', 0o600)
+    SESSION_FILE.unlink(missing_ok=True)
+    if outcome != 'cancelled':
+        notify({'saved': 'Recording saved', 'failed': 'Recording failed'}[outcome], message)
+
+
+@contextlib.contextmanager
+def mutation_lock(wait=True):
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with (RUNTIME_DIR / 'recordctl.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def saved_output(session: dict) -> None:
+    output = session.get('output', '')
+    path = Path(output)
+    try:
+        size = path.stat().st_size if path.is_file() else 0
+    except OSError as error:
+        finish('failed', f'Could not read {output}: {error.strerror}', output)
+        return
+    if not size:
+        finish('failed', recorder_error(RUNTIME_DIR / 'dots-recorder.log', 'The encoder produced no video file.'), output)
+        return
+    probe = shutil.which('ffprobe')
+    if probe:
+        try:
+            result = run_quiet([probe, '-v', 'error', '-select_streams', 'v:0', '-read_intervals', '%+#1',
+                                '-show_packets', '-show_entries', 'stream=codec_name,width,height:packet=size',
+                                '-of', 'json', str(path.absolute())], timeout=8)
+            media = json.loads(result.stdout) if result.returncode == 0 else {}
+            if not (any(s.get('width', 0) and s.get('height', 0) for s in media.get('streams', []))
+                    and any(int(p.get('size', 0)) > 0 for p in media.get('packets', []))):
+                finish('failed', f'Could not verify a video stream. Kept {output}', output)
+                return
+        except (ValueError, OSError, subprocess.SubprocessError):
+            finish('failed', f'Could not verify the finished video. Kept {output}', output)
+            return
+    finish('saved', f'{path.name} ({size / 1048576:.1f} MiB)', output)
+
+
+def reconcile_session() -> None:
+    # Called under the mutation lock. Status readers can never delete a newer session.
+    session = runtime_json(SESSION_FILE)
+    if not session or session_alive(session):
+        return
+    phase = session.get('phase', 'recording')
+    if phase == 'selecting' and process_birth(session.get('ownerPid')) == session.get('ownerBirth') and session.get('ownerBirth'):
+        return
+    if phase == 'stopping':
+        saved_output(session)
+    elif phase == 'selecting':
+        finish('cancelled', 'Region selection ended.')
+    else:
+        output = session.get('output', '')
+        message = recorder_error(RUNTIME_DIR/'dots-recorder.log', 'The recorder exited before Stop and save.')
+        finish('failed', message + (f' · File retained at {output}' if output and Path(output).is_file() else ''), output)
 
 
 def focused_monitor() -> tuple[str, int]:
@@ -311,10 +392,21 @@ def notify(title: str, body: str) -> None:
     if os.environ.get('RECORDCTL_NO_NOTIFY') == '1':
         return
     if shutil.which('notify-send'):
-        subprocess.Popen(
-            ['notify-send', title, body, '-a', 'Recorder', '--hint=int:transient:1'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-        )
+        send_notice = ['notify-send', title, body, '-a', 'Recorder', '--hint=int:transient:1']
+        with contextlib.suppress(OSError):
+            subprocess.Popen(send_notice, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def recorder_error(log_path: Path, fallback: str) -> str:
+    try:
+        with log_path.open('rb') as stream:
+            stream.seek(max(0, log_path.stat().st_size - 12000))
+            lines = stream.read(12000).decode(errors='replace').splitlines()
+    except OSError:
+        return fallback
+    useful = [line.strip()[:360] for line in lines if line.strip() and not line.lstrip().lower().startswith('usage:')]
+    return next((line for line in reversed(useful) if re.search(r'error|failed|invalid|denied|not supported', line, re.I)),
+                useful[-1] if useful else fallback)
 
 
 def build_command(settings: dict, output: Path, monitor: str, native_hz: int,
@@ -339,7 +431,7 @@ def build_command(settings: dict, output: Path, monitor: str, native_hz: int,
             '-c', settings['container'],
             '-f', str(fps),
             '-k', codec,
-            '-q', settings['quality'],
+            '-q', str(settings.get('videoBitrateKbps', DEFAULT_VIDEO_KBPS)) if settings['bitrateMode'] == 'cbr' else settings['quality'],
             '-bm', settings['bitrateMode'],
             '-fm', settings['frameRateMode'],
             '-tune', settings['tune'],
@@ -391,56 +483,58 @@ def build_command(settings: dict, output: Path, monitor: str, native_hz: int,
 
 def build_status(include_hw: bool = True) -> dict:
     settings = load_settings()
-    sess = active_session()
-    elapsed = 0
-    if sess and sess.get('startedAt'):
-        elapsed = max(0, int(time.time() - sess['startedAt']))
-    result = {
-        **settings,
-        'saveDir': str(save_dir()),
-        'recording': sess is not None,
-        'pid': sess['pid'] if sess else 0,
-        'activeBackend': sess.get('backend', '') if sess else '',
-        'activeOutput': sess.get('output', '') if sess else '',
-        'elapsedSeconds': elapsed,
-    }
+    sess = runtime_json(SESSION_FILE)
+    phase = sess.get('phase', 'recording' if sess else 'idle')
+    elapsed = max(0, int(time.time() - sess['startedAt'])) if sess.get('startedAt') else 0
+    result = dict(settings, saveDir=str(save_dir()), phase=phase, recording=phase in ('recording', 'stopping'),
+                  pid=sess.get('pid', 0), activeBackend=sess.get('backend', ''), activeOutput=sess.get('output', ''),
+                  elapsedSeconds=elapsed, lastResult=runtime_json(RESULT_FILE))
     if include_hw:
         result['hardware'] = detect_hardware()
     return result
 
 
 def stop_recording() -> dict:
-    sess = active_session()
-    if not sess:
-        return build_status()
-
-    pid = sess['pid']
-    output = sess.get('output', '')
-    with contextlib.suppress(OSError):
-        os.kill(pid, signal.SIGINT)
-
-    deadline = time.time() + 4.0
-    while time.time() < deadline and pid_alive(pid):
-        time.sleep(0.1)
-
-    if pid_alive(pid):
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
-        time.sleep(0.3)
-
-    SESSION_FILE.unlink(missing_ok=True)
-    if output and Path(output).exists():
-        size_mb = Path(output).stat().st_size / (1024 * 1024)
-        notify('Recording saved', f'{Path(output).name} ({size_mb:.1f} MB)')
+    session = runtime_json(SESSION_FILE)
+    if not session:
+        return build_status(False)
+    picking = session.get('phase') == 'selecting'
+    if session_alive(session):
+        try:
+            fd = os.pidfd_open(session['pid'])
+        except ProcessLookupError:
+            fd = None
+        if fd is not None:
+            try:
+                if session_alive(session):
+                    if picking:
+                        signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    elif session.get('phase') != 'stopping':
+                        write_session(dict(session, phase='stopping'))
+                        signal.pidfd_send_signal(fd, signal.SIGINT)
+                    if not picking and not select.select([fd], [], [], 10)[0]:
+                        return build_status(False)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(fd)
+    if picking:
+        finish('cancelled', 'Region selection cancelled.')
     else:
-        notify('Recording stopped', 'Saved recording')
-    return build_status()
+        saved_output(session)
+    return build_status(False)
 
 
 def start_recording(region: str | None, sound_override: str | None) -> dict:
-    if active_session():
-        return build_status()
+    try:
+        return launch_encoder(region, sound_override)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        output = runtime_json(SESSION_FILE).get('output', '')
+        finish('failed', str(error), output)
+        raise
 
+
+def launch_encoder(region: str | None, sound_override: str | None) -> dict:
     settings = load_settings()
     hw = detect_hardware()
     monitor, native_hz = focused_monitor()
@@ -453,7 +547,7 @@ def start_recording(region: str | None, sound_override: str | None) -> dict:
 
     out_dir = save_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.datetime.now().strftime('%Y-%m-%d_%H.%M.%S')
+    ts = datetime.datetime.now().strftime('%Y-%m-%d_%H.%M.%S_%f')
     ext = settings['container']
     output = out_dir / f'recording_{ts}.{ext}'
 
@@ -461,36 +555,23 @@ def start_recording(region: str | None, sound_override: str | None) -> dict:
 
     log_path = RUNTIME_DIR / 'dots-recorder.log'
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = log_path.open('wb')
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    log_file.close()
-
-    time.sleep(0.25)
-    if proc.poll() is not None:
-        err_text = ''
-        with contextlib.suppress(OSError):
-            err_text = log_path.read_text(encoding='utf-8', errors='ignore').strip().splitlines()[-1]
-        notify('Recording failed', err_text or f'{cmd[0]} exited with code {proc.returncode}')
-        raise RuntimeError(err_text or f'Recorder exited immediately (code {proc.returncode})')
-
-    sess = {
-        'pid': proc.pid,
-        'backend': effective_backend,
-        'output': str(output),
-        'startedAt': time.time(),
-        'mode': 'region' if region else 'fullscreen',
-        'audio': audio_mode,
-        'codec': settings['codec'],
-        'fps': native_hz if settings['fps'] == 0 else settings['fps'],
-        'quality': settings['quality'],
-    }
-    atomic_write(SESSION_FILE, json.dumps(sess, indent=2) + '\n')
+    sess = dict(phase='starting', boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                backend=effective_backend, output=str(output), startedAt=time.time(), mode='region' if region else 'fullscreen',
+                audio=audio_mode, codec=settings['codec'], fps=native_hz if settings['fps'] == 0 else settings['fps'], quality=settings['quality'])
+    with log_path.open('wb') as log_file:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    try:
+        sess.update(pid=proc.pid, startTicks=process_birth(proc.pid))
+        write_session(sess)
+        time.sleep(0.35)
+        if proc.poll() is not None:
+            raise RuntimeError(recorder_error(log_path, f'{cmd[0]} exited with code {proc.returncode}'))
+        sess['phase'] = 'recording'
+        write_session(sess)
+    except BaseException:
+        proc.send_signal(signal.SIGINT)
+        raise
 
     fps_label = f'{sess["fps"]} fps'
     backend_label = 'GPU Screen Recorder (KMS)' if effective_backend == 'gsr' else effective_backend
@@ -498,7 +579,51 @@ def start_recording(region: str | None, sound_override: str | None) -> dict:
         'Recording started',
         f'{output.name}\n{backend_label} · {settings["codec"].upper()} · {fps_label} · {settings["tune"]}',
     )
-    return build_status()
+    return build_status(False)
+
+
+def capture_command(action, pick, region, sound) -> dict:
+    # A repeated bar click during a start or finalization must never queue a new picker.
+    with mutation_lock(wait=action != 'toggle') as acquired:
+        if not acquired:
+            return build_status(False)
+        reconcile_session()
+        if runtime_json(SESSION_FILE):
+            return stop_recording() if action == 'toggle' else build_status(False)
+        if not pick:
+            return start_recording(region, sound)
+        try:
+            picker = subprocess.Popen(['slurp'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except OSError as error:
+            finish('failed', f'Could not open the region picker: {error}')
+            raise
+        token = uuid.uuid4().hex
+        session = dict(phase='selecting', token=token, pid=picker.pid, startTicks=process_birth(picker.pid),
+                       boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                       ownerPid=os.getpid(), ownerBirth=process_birth(os.getpid()))
+        try:
+            write_session(session)
+        except BaseException:
+            picker.terminate()
+            picker.wait()
+            raise
+    try:
+        geometry, error = picker.communicate()
+    finally:
+        if picker.poll() is None:
+            picker.terminate()
+            picker.wait()
+    with mutation_lock():
+        if runtime_json(SESSION_FILE).get('token') != token:
+            return build_status(False)
+        if picker.returncode or not geometry.strip():
+            if error.strip() and not re.fullmatch(r'(?:slurp:\s*)?selection cancel(?:l)?ed[.!]?', error.strip(), re.I):
+                finish('failed', error.strip()[:360])
+                raise RuntimeError(error.strip()[:360])
+            finish('cancelled', 'Region selection cancelled.')
+            return build_status(False)
+        SESSION_FILE.unlink(missing_ok=True)
+        return start_recording(geometry.strip(), sound)
 
 
 def parse_bool(value: str) -> bool:
@@ -510,17 +635,26 @@ def parse_bool(value: str) -> bool:
     raise ValueError(f'Invalid boolean: {value}')
 
 
+def video_bitrate(value: str) -> int:
+    rate = int(value)
+    if not 1 <= rate <= 2147483647:
+        raise argparse.ArgumentTypeError('Video bitrate must be a positive integer in kbit/s')
+    return rate
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('status')
+    sub.add_parser('status').add_argument('--live', action='store_true', help='Read capture state without probing hardware')
     sub.add_parser('is-recording')
     sub.add_parser('stop')
 
     for name in ('start', 'toggle'):
         p = sub.add_parser(name)
-        p.add_argument('--fullscreen', action='store_true')
-        p.add_argument('--region', default=None)
+        geometry = p.add_mutually_exclusive_group()
+        geometry.add_argument('--fullscreen', action='store_true')
+        geometry.add_argument('--region', default=None)
+        geometry.add_argument('--pick-region', action='store_true')
         p.add_argument('--sound', action='store_true')
         p.add_argument('--no-sound', action='store_true')
 
@@ -535,6 +669,7 @@ def main() -> int:
     set_p.add_argument('--tune', choices=TUNES)
     set_p.add_argument('--frame-mode', dest='frame_mode', choices=FRAME_MODES)
     set_p.add_argument('--bitrate-mode', dest='bitrate_mode', choices=BITRATE_MODES)
+    set_p.add_argument('--video-bitrate-kbps', type=video_bitrate)
     set_p.add_argument('--low-power', dest='low_power')
     set_p.add_argument('--pixfmt', choices=PIXFMTS)
     set_p.add_argument('--color-range', dest='color_range', choices=COLOR_RANGES)
@@ -545,30 +680,23 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    if args.cmd == 'status':
-        print(json.dumps(build_status(), ensure_ascii=False))
+    if args.cmd in ('status', 'is-recording'):
+        if SESSION_FILE.exists():
+            with mutation_lock(wait=False) as acquired:
+                if acquired:
+                    reconcile_session()
+        if args.cmd == 'is-recording':
+            return 0 if runtime_json(SESSION_FILE) else 1
+        print(json.dumps(build_status(not args.live), ensure_ascii=False))
         return 0
-    if args.cmd == 'is-recording':
-        return 0 if active_session() else 1
-
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    with contextlib.ExitStack() as stack:
-        lock = stack.enter_context((RUNTIME_DIR / 'recordctl.lock').open('a'))
-        fcntl.flock(lock, fcntl.LOCK_EX)
-
+    if args.cmd in ('start', 'toggle'):
+        sound = 'on' if args.sound else ('off' if args.no_sound else None)
+        print(json.dumps(capture_command(args.cmd, args.pick_region, args.region, sound), ensure_ascii=False))
+        return 0
+    with mutation_lock():
         if args.cmd == 'stop':
+            reconcile_session()
             print(json.dumps(stop_recording(), ensure_ascii=False))
-            return 0
-        if args.cmd == 'start':
-            sound = 'on' if args.sound else ('off' if args.no_sound else None)
-            print(json.dumps(start_recording(args.region, sound), ensure_ascii=False))
-            return 0
-        if args.cmd == 'toggle':
-            if active_session():
-                print(json.dumps(stop_recording(), ensure_ascii=False))
-            else:
-                sound = 'on' if args.sound else ('off' if args.no_sound else None)
-                print(json.dumps(start_recording(args.region, sound), ensure_ascii=False))
             return 0
         if args.cmd == 'preset':
             data = load_settings()
@@ -587,6 +715,7 @@ def main() -> int:
                 'tune': args.tune,
                 'frameRateMode': args.frame_mode,
                 'bitrateMode': args.bitrate_mode,
+                'videoBitrateKbps': args.video_bitrate_kbps,
                 'pixfmt': args.pixfmt,
                 'colorRange': args.color_range,
                 'audioMode': args.audio_mode,

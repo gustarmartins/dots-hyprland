@@ -245,13 +245,10 @@ PanelWindow {
         if (root.isRecording) {
             // wf-recorder takes global logical coordinates, not screenshot pixels.
             const region = `${Math.round(clipped.x + root.monitorOffsetX)},${Math.round(clipped.y + root.monitorOffsetY)} ${Math.round(clipped.width)}x${Math.round(clipped.height)}`;
-            let args = [Directories.recordScriptPath, "--region", region];
-            if (action === RegionSelection.SnipAction.RecordWithSound) args.push("--sound");
-            Quickshell.execDetached(args);
-            root.phase = RegionSelection.Phase.Post;
-            root.selectionMode = RegionSelection.SelectionMode.RectCorners;
-            root.selectedRegion = clipped;
-            root.recordingStarted();
+            root.processing(true, true);
+            recordProc.command = [ScreenRecorder.commandPath, "start", "--region=" + region,
+                action === RegionSelection.SnipAction.RecordWithSound ? "--sound" : "--no-sound"];
+            recordProc.running = true;
             return;
         }
         const pixels = Geometry.pixels(clipped, root.monitorScale, root.screen.width, root.screen.height);
@@ -269,6 +266,25 @@ PanelWindow {
         // the same frame again for retry without blocking desktop interaction.
         root.processing(true, true);
         actionProc.running = true;
+    }
+    Process {
+        id: recordProc
+        stdout: StdioCollector { id: recordOutput }
+        onExited: (code, status) => {
+            root.processing(false, false);
+            if (code !== 0) {
+                root.dismiss();
+                return;
+            }
+            ScreenRecorder.accept(recordOutput.text);
+            if (ScreenRecorder.phase !== "recording") {
+                root.dismiss();
+                return;
+            }
+            root.phase = RegionSelection.Phase.Post;
+            root.selectionMode = RegionSelection.SelectionMode.RectCorners;
+            root.recordingStarted();
+        }
     }
     Process {
         id: actionProc

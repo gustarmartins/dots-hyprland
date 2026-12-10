@@ -17,6 +17,7 @@ Singleton {
     property string tune: "performance"
     property string frameRateMode: "vfr"
     property string bitrateMode: "qp"
+    property int videoBitrateKbps: 30000
     property bool lowPower: true
     property string pixfmt: "yuv420"
     property string colorRange: "limited"
@@ -27,6 +28,22 @@ Singleton {
     property string saveDir: ""
 
     property bool recording: false
+    property string phase: "idle"
+    property var lastResult: ({})
+    property int barWatchers: 0
+    readonly property bool active: phase !== "idle"
+    readonly property string actionLabel: phase === "selecting" ? "Cancel region selection"
+        : phase === "starting" ? "Starting recorder…" : phase === "stopping" ? "Saving recording…"
+        : phase === "recording" ? "Stop and save recording" : "Record a region"
+    readonly property string resultLabel: lastResult.outcome === "saved" ? "Saved to " + lastResult.output
+        : lastResult.outcome === "failed" ? "Recording failed · " + lastResult.message
+        : lastResult.message || ""
+    readonly property string commandPath: Quickshell.env("HOME") + "/.local/bin/recordctl"
+    readonly property string runtimePath: Quickshell.env("RECORDCTL_RUNTIME_DIR") || Quickshell.env("XDG_RUNTIME_DIR")
+    readonly property bool observing: watchers > 0 || barWatchers > 0 || active
+    property bool hardwareReady: false
+    property int revision: 0
+    property bool pendingRefresh: false
     property int pid: 0
     property string activeBackend: ""
     property string activeOutput: ""
@@ -146,6 +163,7 @@ Singleton {
             if (typeof v.tune === "string") root.tune = v.tune;
             if (typeof v.frameRateMode === "string") root.frameRateMode = v.frameRateMode;
             if (typeof v.bitrateMode === "string") root.bitrateMode = v.bitrateMode;
+            if (typeof v.videoBitrateKbps === "number") root.videoBitrateKbps = v.videoBitrateKbps;
             if (typeof v.lowPower === "boolean") root.lowPower = v.lowPower;
             if (typeof v.pixfmt === "string") root.pixfmt = v.pixfmt;
             if (typeof v.colorRange === "string") root.colorRange = v.colorRange;
@@ -156,12 +174,15 @@ Singleton {
             if (typeof v.saveDir === "string") root.saveDir = v.saveDir;
 
             if (typeof v.recording === "boolean") root.recording = v.recording;
+            if (typeof v.phase === "string") root.phase = v.phase;
+            if (v.lastResult !== undefined) root.lastResult = v.lastResult;
             if (typeof v.pid === "number") root.pid = v.pid;
             if (typeof v.activeBackend === "string") root.activeBackend = v.activeBackend;
             if (typeof v.activeOutput === "string") root.activeOutput = v.activeOutput;
             if (typeof v.elapsedSeconds === "number") root.elapsedSeconds = v.elapsedSeconds;
 
             if (v.hardware) {
+                root.hardwareReady = true;
                 root.hasGsr = Boolean(v.hardware.hasGsr);
                 root.hasKms = Boolean(v.hardware.hasKms);
                 root.hasWfRecorder = Boolean(v.hardware.hasWfRecorder);
@@ -176,15 +197,22 @@ Singleton {
     }
 
     function refresh() {
-        if (!readProc.running && !root.busy)
-            readProc.running = true;
+        if (readProc.running || root.busy) {
+            root.pendingRefresh = true;
+            return;
+        }
+        root.pendingRefresh = false;
+        readProc.epoch = root.revision;
+        readProc.command = [root.commandPath, "status"].concat(root.watchers > 0 && !root.hardwareReady ? [] : ["--live"]);
+        readProc.running = true;
     }
 
     function runMutation(args) {
         if (root.busy) return;
         root.busy = true;
         root.error = "";
-        writeProc.command = [Quickshell.env("HOME") + "/.local/bin/recordctl"].concat(args);
+        root.revision++;
+        writeProc.command = [root.commandPath].concat(args);
         writeProc.running = true;
     }
 
@@ -205,13 +233,39 @@ Singleton {
     }
 
     function stop() {
+        if (phase === "stopping") return;
         runMutation(["stop"]);
+    }
+
+    function regionButton() {
+        if (root.active) {
+            root.stop();
+            return;
+        }
+        Quickshell.execDetached([root.commandPath, "toggle", "--pick-region"]);
+        afterClick.restart();
+    }
+
+    Timer { id: afterClick; interval: 150; onTriggered: root.refresh() }
+    FileView {
+        path: root.observing && root.runtimePath ? root.runtimePath + "/dots-recorder.json" : ""
+        watchChanges: root.observing; printErrors: false
+        onFileChanged: afterClick.restart()
+    }
+    FileView {
+        path: root.observing && root.runtimePath ? root.runtimePath + "/dots-recorder-result.json" : ""
+        watchChanges: root.observing; printErrors: false
+        onFileChanged: afterClick.restart()
     }
 
     Process {
         id: readProc
-        command: [Quickshell.env("HOME") + "/.local/bin/recordctl", "status"]
-        stdout: StdioCollector { onStreamFinished: root.accept(text) }
+        property int epoch: 0
+        stdout: StdioCollector { id: readOutput }
+        onExited: {
+            if (epoch === root.revision && !root.busy) root.accept(readOutput.text);
+            if (root.pendingRefresh && !root.busy) Qt.callLater(root.refresh);
+        }
     }
 
     Process {
@@ -224,12 +278,13 @@ Singleton {
     }
 
     Timer {
-        interval: root.recording ? 1000 : 3000
+        interval: root.active ? 1000 : (root.watchers > 0 ? 3000 : 10000)
         repeat: true
-        running: root.watchers > 0 || root.recording
+        running: root.observing
         onTriggered: root.refresh()
     }
 
     onWatchersChanged: if (watchers > 0) refresh()
+    onBarWatchersChanged: if (barWatchers > 0) refresh()
     Component.onCompleted: refresh()
 }

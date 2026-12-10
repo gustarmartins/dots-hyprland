@@ -52,6 +52,13 @@ Scope {
     onAllPreparedChanged: Qt.callLater(root.syncGrab)
     onHidePanelsChanged: Qt.callLater(root.syncGrab)
     onRecordingPanelChanged: Qt.callLater(root.syncGrab)
+    Connections {
+        target: ScreenRecorder
+        function onPhaseChanged() {
+            if (root.recordingPanel && GlobalStates.regionSelectorOpen && !ScreenRecorder.active)
+                root.dismiss();
+        }
+    }
 
     HyprlandFocusGrab {
         id: focusGrab
@@ -104,7 +111,7 @@ Scope {
         command: [Quickshell.env("HOME") + "/.local/bin/recordctl", "is-recording"]
         onExited: (code, status) => {
             if (code === 0) {
-                Quickshell.execDetached([Directories.recordScriptPath]);
+                Quickshell.execDetached([ScreenRecorder.commandPath, "stop"]);
                 if (GlobalStates.regionSelectorOpen) root.dismiss();
             } else root.start(root.recordWithAudio ? RegionSelection.SnipAction.RecordWithSound : RegionSelection.SnipAction.Record,
                 RegionSelection.SelectionMode.RectCorners);
