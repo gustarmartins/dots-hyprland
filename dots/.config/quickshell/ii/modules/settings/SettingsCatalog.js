@@ -104,6 +104,7 @@ var pages = [
     "description": "Interaction tuning, privacy rules and alternate shell options."
   },
   {"id":"performance", "title":"Performance", "icon":"speed", "description":"Window CPU priority, app classification and hardware settings."},
+  {"id":"eglantine", "title":"Eglantine game profile", "icon":"sports_esports", "description":"VMscope memory pressure and per-game CPU priority."},
   {"id":"tweaks", "title":"System tuning", "icon":"bolt", "description":"Optional audio, gaming, storage and kernel settings for Arch Linux."},
   {"id":"memoryTools", "title":"Memory Tools", "icon":"memory", "description":"Writeback, recompression, RAM and VRAM actions and preferences."},
   {"id":"buildQuota", "title":"Build Quota", "icon":"construction", "description":"Game protection, build CPU limits, job usage and queue dispatch."},
@@ -552,6 +553,7 @@ var destinations = [
     {page:"storage", title:"Dolphin folder sizes", description:"file manager incremental RAM index Btrfs ext4 NTFS3 cache disk monitoring"},
     {page:"storage", title:"Disk space alerts & build cleanup", description:"storage disk disks NVMe SSD SATA HDD Btrfs btrfs-stat capacity free space full warning forecast Gradle compiler caches trash cleanup preview master off"},
     {page:"performance", title:"Performance controls", description:"focused open window app priority heavy classification rules CPU governor acpi-cpufreq GPU amdgpu profiles clocks latency"},
+    {page:"eglantine", title:"Eglantine game profile", description:"VMscope Eden game memory RAM swap pressure compaction CPU priority native scope"},
     {page:"tweaks", title:"System tuning profiles", description:"tweaks Arch Linux gaming osu lazer stable PipeWire realtime SCHED_FIFO memlock shaped5 dither sinc resample 10 xrun USB DAC autosuspend HDA power_save ntsync split_lock_mitigate vm.max_map_count nofile gamemode HPET cpu_dma_latency nmi_watchdog THP transparent hugepages madvise preempt full TCP BBR CAKE bufferbloat IO scheduler NVMe SSD fstrim paccache ZRAM"},
     {page:"memoryTools", title:"Memory Tools controls", description:"memory preferences idle huge incompressible writeback ZRAM tier recompression pass budget quota drop caches compact RAM GPU VRAM eviction running actions cancel"},
     {page:"memoryTools", title:"CryoManager desktop editor", description:"Open CryoManager to check app CPU priority, review pending CryoD changes, inspect executable protections, read logs and view most used apps."},

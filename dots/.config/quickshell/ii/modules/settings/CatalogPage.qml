@@ -72,13 +72,14 @@ ScrollView {
             Loader {
                 id: extra
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
-                active: !root.query.trim() && ["control", "session", "capture", "agents", "fonts", "wallpaper", "audio", "mail", "memory", "company", "cryod", "performance", "tweaks", "buildQuota", "memoryTools", "storage"].includes(root.pageId)
+                active: !root.query.trim() && ["control", "session", "capture", "agents", "fonts", "wallpaper", "audio", "mail", "memory", "company", "cryod", "performance", "eglantine", "tweaks", "buildQuota", "memoryTools", "storage"].includes(root.pageId)
                 sourceComponent: root.pageId === "control" ? vrrPage
                     : root.pageId === "session" ? sleepPage
                     : root.pageId === "capture" ? recorderPage
                     : root.pageId === "agents" ? agentPage
                     : root.pageId === "storage" ? storagePage
                     : root.pageId === "performance" ? performancePage
+                    : root.pageId === "eglantine" ? eglantinePage
                     : root.pageId === "tweaks" ? tweaksPage
                     : root.pageId === "memoryTools" ? memoryToolsPage
                     : root.pageId === "buildQuota" ? buildQuotaPage
@@ -205,6 +206,7 @@ ScrollView {
     Timer { id: colorTimer; interval: 500; onTriggered: { Config.flushPendingWrites(); Quickshell.execDetached([Directories.wallpaperSwitchScriptPath, "--noswitch"]); } }
     Component { id: agentPage; AgentSessions {} }
     Component { id: performancePage; PerformancePanel {} }
+    Component { id: eglantinePage; EglantineProfile {} }
     Component { id: tweaksPage; MustHaveTweaks {} }
     Component { id: memoryToolsPage; MemoryToolsPanel {} }
     Component { id: buildQuotaPage; BuildQuotaPanel {} }

@@ -291,8 +291,8 @@ ColumnLayout {
         readOnly: true
         selectByMouse: true
         wrapMode: TextEdit.Wrap
-        visible: !!root.jobReport || text.length > 0
-        textFormat: root.jobReport || root.displayedJob ? TextEdit.RichText : TextEdit.PlainText
+        visible: !!root.jobReport || !!root.displayedJob || !!root.response || !!BuildQuota.error
+        textFormat: TextEdit.RichText
         padding: 12
         color: Appearance.m3colors.m3onSurface
         background: Rectangle {
@@ -303,8 +303,11 @@ ColumnLayout {
         text: {
             const report = root.jobReport;
             const job = root.displayedJob;
-            if (!report && !job) return root.response || BuildQuota.error;
             const escape = StringUtils.escapeHtml;
+            if (!report && !job) {
+                const message = root.response || BuildQuota.error;
+                return message ? '<p style="margin:0;white-space:pre-wrap">' + escape(message) + '</p>' : "";
+            }
             const accent = Appearance.m3colors.m3primary;
             const muted = Appearance.m3colors.m3onSurfaceVariant;
             let html = "";
