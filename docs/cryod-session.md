@@ -175,6 +175,9 @@ not scheduled by CFS weight. The separately named **Reduced effects** tile chang
 compositor decoration and animation, and does not activate Feral GameMode.
 Build-quota, fan control and explicit governor settings retain their own choices.
 
+The Hardware tab and CryoManager’s **CPU governors and boost** review use the same Performance owner. The editor can capture driver-specific CPU groups in a desktop profile and stage several changes for review. Restoring a CPU setting in QuickShell releases its lease. A later profile Undo preserves an intervening governor edit or a lease acquired by another action.
+
+
 The helper persists the hardware preference in root-owned
 `/var/lib/cryod-desktop/performance-UID.json`; its runtime lease stays under
 `/run/focus-mode`. Off attempts both cleanup paths even when the native owner is
