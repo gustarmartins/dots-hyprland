@@ -26,6 +26,9 @@ config = OUT / 'config/illogical-impulse/config.json'
 config.parent.mkdir(parents=True)
 initial = json.loads((REPO / 'profile/illogical-impulse/config.json').read_text())
 dock_test = '--dock' in sys.argv
+editor_test = '--cryomanager' in sys.argv
+if editor_test:
+    initial.setdefault('sidebar', {}).setdefault('quickToggles', {})['memoryToolsEnabled'] = False
 if dock_test:
     initial['dock'] = dict(enable=False, pinnedApps=['foot'], height=40)
     launchers = OUT/'data/applications'
@@ -36,6 +39,16 @@ initial['settingsTestSentinel'] = {'preserve': ['unrelated', 42]}
 config.write_text(json.dumps(initial, indent=2))
 initial_bytes = config.read_bytes()
 (OUT / '.local/bin').mkdir(parents=True)
+if editor_test:
+    desktop_launcher = OUT / '.local/bin/editor-fixture'
+    desktop_launcher.write_text("#!/usr/bin/python3\nfrom pathlib import Path\nwith (Path(__file__).resolve().parents[2]/'editor-launches').open('a') as f: print('opened',file=f)\n")
+    desktop_launcher.chmod(0o755)
+    entries = OUT / 'data/applications'
+    entries.mkdir(parents=True, exist_ok=True)
+    (entries/'com.mekki.cryomgr.desktop').write_text(
+        f'[Desktop Entry]\nType=Application\nName=CryoManager\nExec={desktop_launcher}\nTerminal=false\n')
+    (OUT/'config/quickshell/ii/scripts/memory-panel.py').write_text(
+        'import json\nprint(json.dumps({"preferences":[],"actions":[],"operations":[]}))\n')
 helper = OUT / '.local/bin/fontctl'
 helper.write_text('''#!/usr/bin/env python3
 import json,os,subprocess,sys
@@ -205,7 +218,8 @@ probe = r'''
             const node = queue.shift();
             if (!node || seen.has(node)) continue;
             seen.add(node);
-            if (node.objectName === name && node.visible) return node;
+            if (node.visible && (node.objectName === name || (name.startsWith("button:") &&
+                typeof node.clicked === "function" && (node.text === name.slice(7) || node.Accessible?.name === name.slice(7))))) return node;
             for (const child of (node.children || [])) queue.push(child);
             if (node.item) queue.push(node.item);
             if (node.contentItem) queue.push(node.contentItem);
@@ -214,6 +228,7 @@ probe = r'''
     }
     IpcHandler {
         target: "test"
+        function editorCommand(): string { return JSON.stringify(DesktopEntries.byId("com.mekki.cryomgr")?.command || []); }
         function locate(name: string): string {
             const node = root.testFind(name); if (!node) return "null";
             const at = node.mapToItem(null, node.width / 2, node.height / 2);
@@ -331,6 +346,26 @@ def screenshot(name):
 try:
     until(lambda: json.loads(call('settings', 'status'))['ready'], timeout=60)
     time.sleep(.3)
+    if editor_test:
+        until(lambda: json.loads(call('test', 'editorCommand')) == [str(desktop_launcher)])
+        call('settings', 'search', 'CryoManager')
+        until(lambda: json.loads(call('test', 'locate', 'setting:destination.CryoManager desktop editor')))
+        click('button:Open CryoManager desktop editor')
+        until(lambda: json.loads(call('test', 'locate', 'memoryToolsMaster')))
+        assert json.loads(call('test', 'locate', 'memoryToolsOpenCryoManager')) is None
+        assert not (OUT/'editor-launches').exists()
+        click('memoryToolsMaster')
+        until(lambda: json.loads(call('test', 'locate', 'memoryToolsOpenCryoManager')))
+        time.sleep(.3)
+        screenshot('desktop-editor-link')
+        click('memoryToolsOpenCryoManager')
+        until(lambda: (OUT/'editor-launches').is_file())
+        assert (OUT/'editor-launches').read_text().splitlines() == ['opened']
+        click('memoryToolsMaster')
+        until(lambda: json.loads(call('test', 'locate', 'memoryToolsOpenCryoManager')) is None)
+        assert read('settingsTestSentinel') == initial['settingsTestSentinel']
+        print('PASS: CryoManager search opens Memory Tools, switches control visibility, and launches the selected private desktop entry once')
+        raise SystemExit(0)
     if dock_test:
         call('settings', 'search', 'most used')
         click('toggle:dock.enable')

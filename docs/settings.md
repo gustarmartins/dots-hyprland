@@ -6,6 +6,12 @@ narrow the list, for example `weather poll` or `launcher delay`. Results are
 grouped in sidebar order and support editing in place. Animation edits keep
 their usual Apply / Reset behavior.
 
+Search Super+I for **CryoManager** and open the **CryoManager desktop editor**
+result. In **Memory Tools**, choose **Open CryoManager**. The shortcut uses the
+installed `com.mekki.cryomgr.desktop` application entry. Turning off **Panel
+controls** hides the shortcut and stops the panel’s optional observation work.
+The editor also opens independently from the applications menu.
+
 Ctrl+Shift+Escape and the Task Manager buttons use the preferred application
 from Launcher & apps. The default `vminfo` opens its process picker in the
 configured terminal. Tick processes with Space, press X and type a signal or

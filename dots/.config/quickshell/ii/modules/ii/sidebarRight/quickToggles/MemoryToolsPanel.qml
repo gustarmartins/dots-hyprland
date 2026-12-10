@@ -27,10 +27,13 @@ ColumnLayout {
         Layout.fillWidth: true
         Info { text: "Memory Tools"; font.pixelSize: 18 }
         SettingsButton {
-            readonly property var editor: DesktopEntries.byId("com.mekki.cryomgr")
-            visible: MemoryTools.enabled && !!editor
+            id: managerButton
+            objectName: "memoryToolsOpenCryoManager"
+            readonly property var desktopEntry: DesktopEntries.applications.values.find(entry =>
+                entry.id === "com.mekki.cryomgr" || entry.id === "com.mekki.cryomgr.desktop")
+            visible: MemoryTools.enabled && !!managerButton.desktopEntry
             text: "Open CryoManager"
-            onClicked: editor?.execute()
+            onClicked: managerButton.desktopEntry?.execute()
         }
         Switch {
             objectName: "memoryToolsMaster"
