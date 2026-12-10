@@ -93,13 +93,21 @@ ColumnLayout {
     Process {
         id: ranking
         // env gives a normal exit status when the optional helper is absent.
-        command: ["env", Quickshell.env("HOME") + "/.local/bin/cryod-dock-usage", "rank"]
+        command: ["/usr/bin/env", "PATH=" + Quickshell.env("HOME") + "/.local/bin:/usr/bin",
+            "cryod-dock-usage", "rank"]
         stdout: StdioCollector { id: usageResult }
+        stderr: StdioCollector { id: usageError }
         onExited: code => {
             if (root.source !== "usage" || !root.trends) return;
             if (code === 127) { root.status = "Install cryod-dock-usage from CryoManager Desktop to read usage."; return; }
+            if (code !== 0) {
+                const prefix = "CryoD dock usage unavailable: ";
+                const message = usageError.text.trim();
+                root.status = message.startsWith(prefix) && message.length > prefix.length
+                    ? message.slice(prefix.length, prefix.length + 400) : "Usage history could not be read.";
+                return;
+            }
             try {
-                if (code !== 0) throw Error();
                 const reply = JSON.parse(usageResult.text);
                 if (reply.version !== 1 || !Array.isArray(reply.apps)) throw Error();
                 root.collect(reply.apps, true);

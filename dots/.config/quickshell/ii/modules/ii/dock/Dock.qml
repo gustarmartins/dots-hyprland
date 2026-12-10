@@ -18,7 +18,8 @@ Scope {
         && Config.options.cryod.enabled && CryoDSession.wanted
     Process {
         id: collector
-        command: [Quickshell.env("HOME") + "/.local/bin/cryod-dock-usage", "collect"]
+        command: ["/usr/bin/env", "PATH=" + Quickshell.env("HOME") + "/.local/bin:/usr/bin",
+            "cryod-dock-usage", "collect"]
         running: root.collectUsage
         stdinEnabled: true
         onStarted: write("sample\n")
