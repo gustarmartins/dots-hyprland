@@ -19,6 +19,7 @@ SettingsButton {
     property string displayText: currentText
     readonly property alias popup: sheet
     signal activated(int index)
+    signal choiceUnavailable()
 
     function labelAt(index) {
         if (index < 0 || index >= count) return "";
@@ -30,10 +31,16 @@ SettingsButton {
         return entry?.key ?? entry?.id ?? entry?.value ?? labelAt(index);
     }
     function selectRow(row) {
-        if (!row || !enabled || row.index >= count || keyAt(row.index) !== row.key) return;
-        chosenIndex = row.index;
+        if (!row || !enabled) return;
+        let index = row.index;
+        if (index < 0 || index >= count || keyAt(index) !== row.key) {
+            const matches = Array.from({length:count}, (_, i) => i).filter(i => keyAt(i) === row.key);
+            if (matches.length !== 1) { choiceUnavailable(); return; }
+            index = matches[0];
+        }
+        chosenIndex = index;
         sheet.close();
-        activated(row.index);
+        activated(index);
     }
 
     Layout.fillWidth: true

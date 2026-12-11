@@ -28,7 +28,7 @@ Singleton {
         : state.reason === "no-isolated-focused-workload" ? "On · app not eligible"
         : state.reason === "native-policy-paused" ? "On · effects paused"
         : state.reason === "selected-scope-shared" ? "On · shared scope"
-        : state.reason === "selected-window-gone" ? "CPU inactive · reselect window"
+        : state.reason === "selected-window-gone" ? "Selected run unavailable"
         : state.reason === "selected-scope-ineligible" ? "On · selected scope ineligible"
         : state.reason === "cpu-controller-unavailable" ? "CPU controller unavailable"
         : state.reason === "restore-pending" ? "Restore pending"

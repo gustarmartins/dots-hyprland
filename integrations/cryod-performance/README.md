@@ -2,6 +2,22 @@
 
 The Quickshell panel uses the desktop daemon’s existing focus status, workload inspection, Heavy history assessment and Heavy policy transactions. The installed focus-mode helper owns the Performance master and the combined high-clock and DMA latency preference. Opening a panel reads state. A saved classification grants no scheduling or freezer permission.
 
+## Choose a running app
+
+With Performance enabled, open **App priority** and choose a running app. The selection takes effect for that run. The list updates when you launch a game with the picker already open. The selected PID, window visibility and CryoD's CPU status appear together. When the reported lease matches the process, daemon generation and scheduling group, the panel reads back the group's CPU weight and minimum utilization from the kernel.
+
+Switching workspaces can leave a selected window off screen with its priority still active. If the process lives but CryoD loses its window, the panel shows that it is waiting. On an app-instance-capable daemon the same process can regain priority when its window returns. A process exit, a different executable or scheduling group, and a daemon restart each require a fresh selection. **Follow keyboard focus** releases the pin. Hardware governor and graphics settings have their own controls.
+
+List and lease reads run independently of hardware and classification discovery. A fresh empty list, an expired window report and a failed request have different readbacks. Closing the pane or turning Performance off stops the app-list reader.
+
+## Stage a CPU governor or boost change
+
+In **Performance → Hardware controls**, choose a CPU policy or the whole-system CPU boost switch. **Kernel governor** and **Kernel CPU boost** show the driver’s current value. Choosing a setting saves a draft for this machine. It survives Refresh and closing the panel. **CryoManager → Controls → CPU governors and boost** opens the same draft.
+
+Review every listed change before **Apply CPU draft**. Each row shows the current value followed by the proposed value. If another editor, the driver or Performance changes the reviewed settings, refresh and compare again. **Update draft to current hardware** keeps the choices that can still be staged. **Review CPU Undo** shows the previous values. Restoring releases the controls held by that operation and preserves independent changes.
+
+The native Performance helper owns the driver settings. The shell invokes the desktop editor’s headless CPU command on demand and watches its private draft while Hardware controls is open. A standalone shell without the shared editor keeps its existing direct hardware controls.
+
 ## December 3 panel and native changes
 
 The Performance, Memory Tools and Build Quota pickers stay inside the sidebar surface. Larger lists support search, natural name sorting, scrolling and keyboard selection. Build lists retain the selected usage order by default. Performance status accepts each fresh CryoD sample in one update so a status-file replacement keeps an open picker enabled.
